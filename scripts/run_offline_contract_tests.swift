@@ -844,6 +844,166 @@ struct OfflineContractTestRunner {
             try expectEqual(TurnSpeechController.detectSpeechLocale(text: "Hello", hint: "zh_Hans"), "zh-CN")
         }
 
+        runTest("lmdx rich tag parser (<Image>, <GenerateWidget>, <ElicitationsGroup>, streaming & code safety)") {
+            let fourierSample = """
+            ## 1. 本质不是“近似拟合”，而是“无损拆解”
+
+            <Image alt="傅里叶变换三维示意图" caption="时域方波拆解为多个正弦波与频域图像" src="image_agent_tag_18306716411224817166"/>
+
+            看这张经典的三维视角图：
+
+            ```xml
+            <Image src="inside_code_fence_must_stay"/>
+            ```
+
+            <GenerateWidget component_placeholder_id="im_eb10dabc59e717af" height="600px" type="inline_visualization">
+            <skills>chart</skills>
+
+            **Idea:** 交互式方波傅里叶级数逼近模拟器，让用户通过拖动谐波项数滑块观察逼近效果。
+            **Visual type:** 双面板交互式数学折线图与柱状图
+            </GenerateWidget>
+
+            <ElicitationsGroup message="如果想继续深入这个概念：">
+              <Elicitation label="从线性代数（向量点积）的角度理解傅里叶变换" query="请从线性代数和向量点积的角度，通俗解释一下傅里叶变换的本质是什么？"/>
+              <Elicitation label="看看傅里叶变换在机器学习里的实际用法" query="傅里叶变换在机器学习和深度学习中具体有哪些常见应用场景？"/>
+            </ElicitationsGroup>
+            """
+
+            let parsed = LmdxParser.parse(fourierSample)
+            try expectEqual(parsed.segments.count, 4)
+
+            if case .imageTag(let img) = parsed.segments[1] {
+                try expectEqual(img.src, "image_agent_tag_18306716411224817166")
+                try expectEqual(img.caption, "时域方波拆解为多个正弦波与频域图像")
+                try expectEqual(img.alt, "傅里叶变换三维示意图")
+                try expectEqual(img.isComplete, true)
+            } else {
+                throw TestFailure(message: "Expected segment[1] to be .imageTag")
+            }
+
+            if case .markdown(let middleMD) = parsed.segments[2] {
+                try expect(middleMD.contains("inside_code_fence_must_stay"), "Fenced XML example must remain intact")
+            } else {
+                throw TestFailure(message: "Expected segment[2] to be .markdown")
+            }
+
+            if case .widgetTag(let widget) = parsed.segments[3] {
+                try expectEqual(widget.placeholderId, "im_eb10dabc59e717af")
+                try expectEqual(widget.heightPx, 600)
+                try expectEqual(widget.widgetType, "inline_visualization")
+                try expectEqual(widget.title, "交互式方波傅里叶级数逼近模拟器")
+                try expectEqual(widget.summary, "双面板交互式数学折线图与柱状图")
+                try expectEqual(widget.isComplete, true)
+            } else {
+                throw TestFailure(message: "Expected segment[3] to be .widgetTag")
+            }
+
+            let followUps = try unwrap(parsed.followUps, "Expected parsed follow-up group")
+            try expectEqual(followUps.message, "如果想继续深入这个概念：")
+            try expectEqual(followUps.suggestions.count, 2)
+            try expectEqual(followUps.suggestions[0].label, "从线性代数（向量点积）的角度理解傅里叶变换")
+
+            // Streaming unclosed `<GenerateWidget` must not leak raw prompt spec
+            let partialStream = "Intro text\n\n<GenerateWidget component_placeholder_id=\"im_live\" height=\"500px\" type=\"inline_visualization\">\n<skills>chart</skills>\n**Idea:** 实时波形模拟器"
+            let partialParsed = LmdxParser.parse(partialStream)
+            try expectEqual(partialParsed.segments.count, 2)
+            if case .widgetTag(let liveWidget) = partialParsed.segments[1] {
+                try expectEqual(liveWidget.placeholderId, "im_live")
+                try expectEqual(liveWidget.isComplete, false)
+                try expectEqual(liveWidget.title, "实时波形模拟器")
+            } else {
+                throw TestFailure(message: "Expected unclosed streaming GenerateWidget to parse as .widgetTag")
+            }
+
+            // TTS sanitizer must strip widget prompt spec & elicitation XML
+            let speechSanitized = TurnSpeechController.sanitizeMarkdownForSpeech(fourierSample)
+            try expect(!speechSanitized.contains("GenerateWidget"), "TTS must strip GenerateWidget")
+            try expect(!speechSanitized.contains("ElicitationsGroup"), "TTS must strip ElicitationsGroup")
+            try expect(!speechSanitized.contains("image_agent_tag"), "TTS must strip Image tag")
+        }
+
+        runTest("StructuredContent retrievedImages (field 3), MiniApp (field 49), Elicitations (field 69) & vCj0tc RPC") {
+            // Build JSPB StreamGenerateResponse with StructuredContent (JSPB [26]):
+            // - Node 0: retrievedImages at JSPB [2] (field 3) -> [null, [dhItem]]
+            // - Node 1: MiniApp at JSPB [48] (field 49) -> ["im_eb10dabc59e717af", "600px", "prompt", "<!DOCTYPE html><html><body>Chart</body></html>", 1, "offline", null, null, 1, "傅里叶级数模拟器"]
+            // - Node 2: Elicitations at JSPB [68] (field 69) -> [[[["Label A"], "Query A"]], null, ["深入探索："]]
+            var node0: [Any] = Array(repeating: NSNull(), count: 4)
+            node0[2] = [
+                NSNull(),
+                [
+                    [
+                        [["https://example.com/fourier-3d.png"], 800, 500],
+                        [["https://example.com/source"], "Wiki"],
+                        "3D Fourier",
+                        NSNull(), NSNull(), NSNull(), NSNull(),
+                        ["image_agent_tag_18306716411224817166"]
+                    ]
+                ]
+            ]
+
+            var node1: [Any] = Array(repeating: NSNull(), count: 50)
+            node1[48] = [
+                "im_eb10dabc59e717af",
+                "600px",
+                "spec",
+                "<!DOCTYPE html><html><body><canvas id='c'></canvas></body></html>",
+                1,
+                "offline",
+                NSNull(),
+                NSNull(),
+                1,
+                "傅里叶级数模拟器"
+            ]
+
+            var node2: [Any] = Array(repeating: NSNull(), count: 70)
+            node2[68] = [
+                [[["线性代数视角"], "请用线性代数解释"]],
+                NSNull(),
+                ["继续深入："]
+            ]
+
+            var streamResp: [Any] = Array(repeating: NSNull(), count: 28)
+            streamResp[1] = ["c_conv1", "r_resp1"]
+            streamResp[4] = [["rc_choice1", ["Hello <Image src=\"image_agent_tag_18306716411224817166\"/>"]]]
+            streamResp[14] = true
+            streamResp[26] = [[[node0, node1, node2]]]
+
+            let streamData = try JSONSerialization.data(withJSONObject: streamResp)
+            let streamJSON = try unwrap(JSONValue.parse(streamData), "Failed to encode synthetic StreamGenerateResponse")
+            let frame = try unwrap(GeminiPayloadParser.parseStreamGenerateResponse(json: streamJSON), "Expected ParsedStreamFrame")
+
+            try expectEqual(frame.delta.inlineImages.count, 1)
+            try expectEqual(frame.delta.inlineImages[0].url.absoluteString, "https://example.com/fourier-3d.png")
+            try expectEqual(frame.delta.inlineImages[0].tagId, "image_agent_tag_18306716411224817166")
+
+            try expectEqual(frame.delta.artifacts.count, 1)
+            try expectEqual(frame.delta.artifacts[0].id, "im_eb10dabc59e717af")
+            try expectEqual(frame.delta.artifacts[0].preferredHeightPx, 600)
+            try expectEqual(frame.delta.artifacts[0].isInlineVisualization, true)
+            try expectEqual(frame.delta.artifacts[0].supportsLiveWebPreview, true)
+
+            let parsedFollowUps = try unwrap(frame.delta.followUps, "Expected followUps in delta")
+            try expectEqual(parsedFollowUps.message, "继续深入：")
+            try expectEqual(parsedFollowUps.suggestions.count, 1)
+            try expectEqual(parsedFollowUps.suggestions[0].label, "线性代数视角")
+
+            // Test `vCj0tc` (`GetArtifactVersion` -> `_.Cu`)
+            var cuArray: [Any] = Array(repeating: NSNull(), count: 16)
+            cuArray[0] = "im_eb10dabc59e717af"
+            cuArray[2] = "方波傅里叶模拟器"
+            cuArray[14] = ["<!DOCTYPE html><html><body>Interactive</body></html>", "html"]
+            let cuData = try JSONSerialization.data(withJSONObject: cuArray)
+            let cuJSON = try unwrap(JSONValue.parse(cuData), "Failed to encode _.Cu JSON")
+            let rpcCards = GeminiPayloadParser.parseArtifactRPCResponse(
+                cuJSON,
+                rpcId: GeminiBridgeSelectors.BatchExecuteRPC.getArtifactVersion
+            )
+            try expectEqual(rpcCards.count, 1)
+            try expectEqual(rpcCards[0].id, "im_eb10dabc59e717af")
+            try expectEqual(rpcCards[0].isInlineVisualization, true)
+            try expectEqual(rpcCards[0].supportsLiveWebPreview, true)
+        }
+
         print("Offline Contract Tests Summary: \(passedTests) passed, \(failedTests) failed.")
         if failedTests > 0 {
             exit(1)

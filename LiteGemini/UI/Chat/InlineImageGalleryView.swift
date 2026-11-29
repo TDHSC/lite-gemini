@@ -137,13 +137,25 @@ struct InlineImageGalleryView: View {
     var body: some View {
         Group {
             if images.count == 1, let single = images.first {
-                InlineImageTileView(
-                    attachment: single,
-                    maxWidth: 380,
-                    maxHeight: 300,
-                    onPreview: { previewAttachment = single },
-                    onSave: { handleSave(single) }
-                )
+                VStack(alignment: .leading, spacing: 6) {
+                    InlineImageTileView(
+                        attachment: single,
+                        maxWidth: 440,
+                        maxHeight: 320,
+                        onPreview: { previewAttachment = single },
+                        onSave: { handleSave(single) }
+                    )
+
+                    if let caption = single.caption?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !caption.isEmpty {
+                        Text(caption)
+                            .font(.system(size: 11.5, weight: .regular))
+                            .foregroundStyle(.secondary)
+                            .lineSpacing(2)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: 440, alignment: .leading)
+                    }
+                }
             } else {
                 LazyVGrid(
                     columns: [GridItem(.adaptive(minimum: 150, maximum: 240), spacing: 10, alignment: .leading)],
@@ -439,5 +451,92 @@ private struct InlineImagePreviewSheet: View {
                 loadedImage = try? await AuthenticatedImageLoader.shared.loadImage(from: attachment.url)
             }
         }
+    }
+}
+
+// MARK: - InlineImagePlaceholderCardView
+
+/// Compact figure card displayed when an inline `<Image>` tag is actively resolving during
+/// streaming or when viewing an offline turn whose image URL has not yet been synced.
+struct InlineImagePlaceholderCardView: View {
+
+    let tag: LmdxImageTag
+    var isStreaming: Bool = false
+    var onOpenInWebMode: (() -> Void)? = nil
+
+    private var primaryLabel: String {
+        if let caption = tag.caption, !caption.isEmpty {
+            return caption
+        }
+        if let alt = tag.alt, !alt.isEmpty {
+            return alt
+        }
+        return isStreaming
+            ? String(localized: "Loading illustration…")
+            : String(localized: "Inline illustration")
+    }
+
+    private var secondaryDetail: String? {
+        guard tag.caption != nil, let alt = tag.alt, !alt.isEmpty, alt != tag.caption else {
+            return nil
+        }
+        return alt
+    }
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 11) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(LiquidGlassColors.sendButtonBlue.opacity(0.12))
+
+                if isStreaming {
+                    ProgressView()
+                        .controlSize(.small)
+                        .scaleEffect(0.82)
+                } else {
+                    Image(systemName: "photo")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(LiquidGlassColors.sendButtonBlue)
+                }
+            }
+            .frame(width: 32, height: 32)
+            .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(primaryLabel)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if let secondaryDetail {
+                    Text(secondaryDetail)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            if !isStreaming, let onOpenInWebMode {
+                Button(action: onOpenInWebMode) {
+                    Text("Open in Web ↗")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                .controlSize(.small)
+                .liquidGlassButtonStyle(prominent: false)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .glassCard(
+            cornerRadius: LiquidGlassMetrics.defaultCardCornerRadius,
+            variant: .clear,
+            tint: LiquidGlassColors.clearCardTint
+        )
     }
 }

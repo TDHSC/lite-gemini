@@ -664,9 +664,13 @@ nonisolated enum IncrementalMarkdownParser {
             guard !trimmed.isEmpty else {
                 return nil
             }
+            let cleaned = LmdxParser.stripToCleanMarkdown(trimmed)
+            guard !cleaned.isEmpty else {
+                return nil
+            }
             return MarkdownBlock(
                 id: "\(path)-html",
-                kind: .paragraph(runs: [MarkdownInlineRun(text: trimmed, kind: .text)])
+                kind: .paragraph(runs: [MarkdownInlineRun(text: cleaned, kind: .text)])
             )
 
         default:

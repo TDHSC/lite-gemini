@@ -501,6 +501,9 @@ final class TurnSpeechController: NSObject, AVAudioPlayerDelegate, AVSpeechSynth
         // 1. Strip fenced code blocks (backtick or tilde, closed or unclosed trailing fence).
         text = stripFencedCodeBlocks(in: text)
 
+        // 1b. Strip Gemini lmdx XML blocks (`<GenerateWidget>...</GenerateWidget>`, `<ElicitationsGroup>...</ElicitationsGroup>`, `<Image .../>`).
+        text = LmdxParser.stripToCleanMarkdown(text)
+
         // 2. Strip display math blocks (`$$...$$`).
         text = replacingMatches(
             in: text,

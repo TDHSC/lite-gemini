@@ -157,7 +157,41 @@ final class MathRenderCache {
         for (target, replacement) in replacements where s.contains(target) {
             s = s.replacingOccurrences(of: target, with: replacement)
         }
+
+        // Normalize `\operatorname{...}` and ASCII `\text{...}` / `\textrm{...}` (e.g. `\text{sgn}`)
+        // into `\mathrm{...}` so `SwiftMath` renders upright operator names cleanly.
+        if s.contains("\\operatorname{") || s.contains("\\text{") || s.contains("\\textrm{") {
+            s = normalizeTextOperators(in: s)
+        }
         return s
+    }
+
+    private nonisolated static let textOperatorPattern = try! NSRegularExpression(
+        pattern: #"\\(?:operatorname|textrm|text)\{([A-Za-z0-9 _.,+-]+)\}"#,
+        options: []
+    )
+
+    private nonisolated static func normalizeTextOperators(in input: String) -> String {
+        let range = NSRange(input.startIndex..<input.endIndex, in: input)
+        let matches = textOperatorPattern.matches(in: input, options: [], range: range)
+        guard !matches.isEmpty else {
+            return input
+        }
+        var output = ""
+        output.reserveCapacity(input.count)
+        var cursor = input.startIndex
+        for match in matches {
+            guard let fullRange = Range(match.range, in: input),
+                  let innerRange = Range(match.range(at: 1), in: input) else {
+                continue
+            }
+            output.append(contentsOf: input[cursor..<fullRange.lowerBound])
+            let body = input[innerRange].replacingOccurrences(of: " ", with: "\\,")
+            output.append("\\mathrm{\(body)}")
+            cursor = fullRange.upperBound
+        }
+        output.append(contentsOf: input[cursor..<input.endIndex])
+        return output
     }
 }
 

@@ -73,6 +73,7 @@ def build_synthetic_passing_corpus(contract: agc.SourceContract) -> dict[str, An
         "/BardFrontendService.ListConversations": ("_.wUb", "_.uUb"),
         "/BardFrontendService.ListConversationTurns": ("_.rUb", "_.oUb"),
         "/BardFrontendService.GetUserStatus": ("_.SSb", "_.QSb"),
+        "/BardFrontendService.GetArtifactVersion": ("_.Cu", "_.JNb"),
     }
     for rpc in contract.batch_rpcs:
         svc = agc._expected_service_method_from_comment(rpc.comment, rpc.name) or f"/BardFrontendService.{rpc.name}"
@@ -80,9 +81,6 @@ def build_synthetic_passing_corpus(contract: agc.SourceContract) -> dict[str, An
         closure_parts.append(
             f'var d_{rpc.name}={{kc:"{rpc.value}",rc:_.Fu?"{svc}":void 0,wc:!0,qc:{resp_c},zc:{req_c}}};'
         )
-    closure_parts.append(
-        'var d_art={kc:"ArtRpc",rc:_.Fu?"/BardFrontendService.GetArtifactVersion":void 0,wc:!0,qc:_.Cu,zc:_.JNb};'
-    )
 
     # Proto classes & decoders matching v2.0 + v2.1 wire format
     closure_parts.append(
@@ -184,7 +182,7 @@ class ContractAuditUnitTests(unittest.TestCase):
     def test_source_contract_extraction_completeness_and_line_numbers(self) -> None:
         self.assertTrue(self.contract.verified_build_label.startswith("boq_gemini-web-uiserver_"))
         self.assertGreaterEqual(len(self.contract.wiz_keys), 15)
-        self.assertEqual(len(self.contract.batch_rpcs), 13)
+        self.assertEqual(len(self.contract.batch_rpcs), 15)
         self.assertEqual(len(self.contract.graphql_operations), 5)
         self.assertEqual(len(self.contract.selector_groups), 47)
 

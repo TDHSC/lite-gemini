@@ -42,12 +42,15 @@ protocol GeminiWriteDriving: AnyObject {
     /// Clicks the `Start Research` confirmation button on a Deep Research plan card.
     func confirmDeepResearchPlan(in webView: WKWebView) async throws
 
-    /// Probes the hidden page DOM for Deep Research plans, progress status, or Canvas text.
+    /// Probes the hidden page DOM for Deep Research plans, progress status, Canvas text,
+    /// inline rendered images, and MiniApp iframe HTML.
     func probeLatestTurnDOMArtifacts(in webView: WKWebView) async -> (
         planArtifact: ArtifactCardInfo?,
         progress: DeepResearchProgress?,
         canvasText: String?,
-        canvasTitle: String?
+        canvasTitle: String?,
+        inlineImages: [ImageAttachment],
+        miniAppArtifacts: [ArtifactCardInfo]
     )
 
     /// Injects prompt text with staged quotes and attachments into the hidden page and submits.
@@ -116,9 +119,11 @@ extension GeminiWriteDriving {
         planArtifact: ArtifactCardInfo?,
         progress: DeepResearchProgress?,
         canvasText: String?,
-        canvasTitle: String?
+        canvasTitle: String?,
+        inlineImages: [ImageAttachment],
+        miniAppArtifacts: [ArtifactCardInfo]
     ) {
-        (nil, nil, nil, nil)
+        (nil, nil, nil, nil, [], [])
     }
 
     func submitPrompt(
@@ -1290,6 +1295,24 @@ final class GeminiSessionEngine: NSObject, ChatTransport, WKNavigationDelegate, 
             tryFulfillPendingConversationIfReady()
             evaluateHomeLoadCompletion()
 
+        case RPC.getArtifactVersion, RPC.batchGetLatestArtifactVersions:
+            guard frame.errorKind == nil, let innerJSON = frame.innerJSON else {
+                return
+            }
+            let cards = GeminiPayloadParser.parseArtifactRPCResponse(
+                innerJSON,
+                rpcId: resolvedRpcId ?? RPC.getArtifactVersion
+            )
+            guard !cards.isEmpty else {
+                return
+            }
+            if var session = activeStreamSession {
+                let merged = session.accumulator.merge(StreamingDelta(artifacts: cards, isFinal: false))
+                activeStreamSession = session
+                session.continuation.yield(merged)
+            }
+            onEvent?(.artifactsEnriched(cards))
+
         default:
             if let errorKind = frame.errorKind,
                errorKind == .unauthenticated {
@@ -1593,7 +1616,7 @@ final class GeminiSessionEngine: NSObject, ChatTransport, WKNavigationDelegate, 
                 return
             }
             let dom = await driver.probeLatestTurnDOMArtifacts(in: self.webView)
-            var extraArtifacts: [ArtifactCardInfo] = []
+            var extraArtifacts: [ArtifactCardInfo] = dom.miniAppArtifacts
 
             if let planArtifact = dom.planArtifact,
                !cumulative.artifacts.contains(where: { $0.isDeepResearchPlanCard }) {
@@ -1616,9 +1639,13 @@ final class GeminiSessionEngine: NSObject, ChatTransport, WKNavigationDelegate, 
                 }
             }
 
-            if !extraArtifacts.isEmpty {
+            if !extraArtifacts.isEmpty || !dom.inlineImages.isEmpty {
                 let enriched = current.accumulator.merge(
-                    StreamingDelta(artifacts: extraArtifacts, isFinal: true)
+                    StreamingDelta(
+                        inlineImages: dom.inlineImages,
+                        artifacts: extraArtifacts,
+                        isFinal: true
+                    )
                 )
                 self.activeStreamSession = current
                 current.continuation.yield(enriched)

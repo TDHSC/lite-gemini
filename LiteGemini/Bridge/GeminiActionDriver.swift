@@ -1398,23 +1398,26 @@ final class GeminiActionDriver {
     }
 
     /// Probes the hidden page DOM for Deep Research confirmation plans, live processing status,
-    /// or active Canvas immersive text to supplement wire-parsed `ArtifactCardInfo` items.
+    /// active Canvas immersive text, rendered inline images, and MiniApp visualization iframes.
     func probeLatestTurnDOMArtifacts(in webView: WKWebView) async -> (
         planArtifact: ArtifactCardInfo?,
         progress: DeepResearchProgress?,
         canvasText: String?,
-        canvasTitle: String?
+        canvasTitle: String?,
+        inlineImages: [ImageAttachment],
+        miniAppArtifacts: [ArtifactCardInfo]
     ) {
         guard let result = try? await invokeJS(
             Self.probeRichWidgetsScript,
             arguments: [
                 "widgetSelectors": GeminiBridgeSelectors.ConversationDOM.deepResearchConfirmationWidget.all,
-                "statusSelectors": GeminiBridgeSelectors.ConversationDOM.deepResearchProcessingStatus.all
+                "statusSelectors": GeminiBridgeSelectors.ConversationDOM.deepResearchProcessingStatus.all,
+                "responseSelectors": GeminiBridgeSelectors.ConversationDOM.modelResponse.all
             ],
             in: webView,
             action: "probeLatestTurnDOMArtifacts"
         ) else {
-            return (nil, nil, nil, nil)
+            return (nil, nil, nil, nil, [], [])
         }
 
         var planCard: ArtifactCardInfo?
@@ -1459,7 +1462,54 @@ final class GeminiActionDriver {
         let canvasText = ((result["canvasText"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
         let canvasTitle = ((result["canvasTitle"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
 
-        return (planCard, progress, canvasText, canvasTitle)
+        var inlineImages: [ImageAttachment] = []
+        if let rawImages = result["domImages"] as? [[String: Any]] {
+            for (idx, dict) in rawImages.enumerated() {
+                guard let src = (dict["src"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      let url = URL(string: src) else {
+                    continue
+                }
+                let alt = ((dict["alt"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+                let width = intValue(dict["width"]).flatMap { $0 > 0 ? $0 : nil }
+                let height = intValue(dict["height"]).flatMap { $0 > 0 ? $0 : nil }
+                inlineImages.append(ImageAttachment(
+                    id: "dom-image-\(idx)-\(src)",
+                    url: url,
+                    altText: alt,
+                    width: width,
+                    height: height,
+                    suggestedFilename: "gemini-image-\(idx + 1).png"
+                ))
+            }
+        }
+
+        var miniApps: [ArtifactCardInfo] = []
+        if let rawMiniApps = result["miniApps"] as? [[String: Any]] {
+            for (idx, dict) in rawMiniApps.enumerated() {
+                guard let html = (dict["html"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !html.isEmpty else {
+                    continue
+                }
+                let id = ((dict["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+                    ?? "dom-mini-app-\(idx)"
+                let title = ((dict["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+                    ?? String(localized: "Interactive Visualization")
+                let heightPx = intValue(dict["height"]).flatMap { $0 > 0 ? $0 : nil }
+                miniApps.append(ArtifactCardInfo(
+                    id: id,
+                    kind: .canvas,
+                    title: title,
+                    subtitle: "HTML",
+                    content: html,
+                    language: "html",
+                    htmlPreviewContent: html,
+                    preferredHeightPx: heightPx,
+                    isInlineVisualization: true
+                ))
+            }
+        }
+
+        return (planCard, progress, canvasText, canvasTitle, inlineImages, miniApps)
     }
 
     private struct AttachmentStatus {
@@ -2194,6 +2244,53 @@ final class GeminiActionDriver {
         }
     }
 
+    const responses = Array.isArray(responseSelectors) ? queryAllFirstGroup(responseSelectors).elements : [];
+    const latestResp = responses.length > 0 ? responses[responses.length - 1] : null;
+    if (latestResp) {
+        const imgEls = latestResp.querySelectorAll('img[src^="https://"], img[src^="http://"]');
+        const domImages = [];
+        for (let i = 0; i < imgEls.length; i += 1) {
+            const img = imgEls[i];
+            const src = String(img.currentSrc || img.src || '').trim();
+            if (!src) continue;
+            const lower = src.toLowerCase();
+            if (lower.includes('gstatic.com/images/branding') ||
+                lower.includes('gstatic.com/lamda') ||
+                lower.includes('favicon') ||
+                lower.includes('/s2/favicons')) {
+                continue;
+            }
+            const nw = img.naturalWidth || img.width || 0;
+            const nh = img.naturalHeight || img.height || 0;
+            if ((nw > 0 && nw <= 48) && (nh > 0 && nh <= 48)) continue;
+            domImages.push({
+                src: src,
+                alt: String(img.alt || '').trim(),
+                width: nw > 0 ? nw : 0,
+                height: nh > 0 ? nh : 0
+            });
+        }
+        if (domImages.length > 0) out.domImages = domImages;
+
+        const iframes = latestResp.querySelectorAll('iframe[srcdoc]');
+        const miniApps = [];
+        for (let i = 0; i < iframes.length; i += 1) {
+            const frame = iframes[i];
+            const srcdoc = String(frame.getAttribute('srcdoc') || '').trim();
+            if (!srcdoc) continue;
+            const host = frame.closest('[id^="mini-app"], [data-artifact-id], mini-app');
+            const id = host ? (host.getAttribute('data-artifact-id') || host.id || '') : '';
+            const h = parseInt(String(frame.style.height || frame.getAttribute('height') || ''), 10);
+            miniApps.push({
+                id: String(id || '').trim(),
+                title: String(frame.title || '').trim(),
+                html: srcdoc,
+                height: Number.isFinite(h) && h > 0 ? h : 0
+            });
+        }
+        if (miniApps.length > 0) out.miniApps = miniApps;
+    }
+
     return out;
     """
 
@@ -2538,7 +2635,9 @@ final class DefaultGeminiWriteDriver: GeminiWriteDriving {
         planArtifact: ArtifactCardInfo?,
         progress: DeepResearchProgress?,
         canvasText: String?,
-        canvasTitle: String?
+        canvasTitle: String?,
+        inlineImages: [ImageAttachment],
+        miniAppArtifacts: [ArtifactCardInfo]
     ) {
         await actionDriver.probeLatestTurnDOMArtifacts(in: webView)
     }

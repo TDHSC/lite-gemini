@@ -71,6 +71,7 @@ nonisolated enum ChatTransportEvent: Equatable, Sendable {
     case authStateChanged(AuthState)
     case recentConversationsUpdated([ConversationSummary])
     case conversationSynced(ConversationSnapshot)
+    case artifactsEnriched([ArtifactCardInfo])
     case conversationNotFound(conversationId: String)
     case modelsUpdated(available: [ModelOption], selectedId: String?)
     case temporaryChatStateChanged(Bool)

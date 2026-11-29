@@ -447,6 +447,7 @@ final class QuickWorkspaceController: ObservableObject {
             _session?.handleTransportEvent(event)
 
         case .conversationSynced,
+             .artifactsEnriched,
              .conversationNotFound,
              .modelsUpdated,
              .challengeEncountered,

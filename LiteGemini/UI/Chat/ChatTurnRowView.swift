@@ -42,6 +42,7 @@ struct ChatTurnRowView: View {
     var onEditResearchPlan: (() -> Void)? = nil
     var onOpenInWebMode: (() -> Void)? = nil
     var onSaveInlineImage: ((ImageAttachment) -> Void)? = nil
+    var onSelectFollowUp: ((String) -> Void)? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Namespace private var turnFooterGlassNamespace
@@ -71,8 +72,8 @@ struct ChatTurnRowView: View {
         isStreaming && turn.assistantParts.isEmpty && !hasThinkingContent
     }
 
-    private var renderedSegments: [RenderedAssistantSegment] {
-        Self.buildSegments(from: turn.assistantParts)
+    private var turnRenderPlan: TurnRenderPlan {
+        Self.buildTurnRenderPlan(for: turn)
     }
 
     private var shouldShowFooter: Bool {
@@ -255,7 +256,8 @@ struct ChatTurnRowView: View {
                         .padding(.top, 1)
                 }
 
-                ForEach(renderedSegments) { segment in
+                let plan = turnRenderPlan
+                ForEach(plan.segments) { segment in
                     switch segment {
                     case .markdown(let partIndex, let text):
                         MarkdownContentView(
@@ -270,6 +272,23 @@ struct ChatTurnRowView: View {
                             onSave: onSaveInlineImage
                         )
 
+                    case .imagePlaceholder(_, let tag):
+                        InlineImagePlaceholderCardView(
+                            tag: tag,
+                            isStreaming: isStreaming,
+                            onOpenInWebMode: onOpenInWebMode
+                        )
+
+                    case .inlineVisualization(_, let widget, let artifact):
+                        InlineVisualizationCardView(
+                            widget: widget,
+                            artifact: artifact,
+                            isStreaming: isStreaming,
+                            isQuickMode: isQuickMode,
+                            onOpenArtifact: onOpenArtifact,
+                            onOpenInWebMode: onOpenInWebMode
+                        )
+
                     case .artifact(let info):
                         ArtifactFallbackCardView(
                             artifact: info,
@@ -280,6 +299,17 @@ struct ChatTurnRowView: View {
                             onOpenInWebMode: onOpenInWebMode
                         )
                     }
+                }
+
+                if !isStreaming,
+                   let followUps = plan.followUps,
+                   !followUps.isEmpty,
+                   let onSelectFollowUp {
+                    FollowUpSuggestionsView(
+                        group: followUps,
+                        onSelect: onSelectFollowUp
+                    )
+                    .padding(.top, 2)
                 }
 
                 if shouldShowFooter {
@@ -409,10 +439,12 @@ struct ChatTurnRowView: View {
     // MARK: - Actions & Helpers
 
     private func copyAssistantResponse() {
-        let markdown = turn.assistantMarkdown
-        guard !markdown.isEmpty else {
+        let rawMarkdown = turn.assistantMarkdown
+        guard !rawMarkdown.isEmpty else {
             return
         }
+        let cleaned = LmdxParser.stripToCleanMarkdown(rawMarkdown)
+        let markdown = cleaned.isEmpty ? rawMarkdown : cleaned
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(markdown, forType: .string)
 
@@ -439,50 +471,201 @@ struct ChatTurnRowView: View {
         ByteCountFormatter.string(fromByteCount: Int64(byteCount), countStyle: .file)
     }
 
-    private static func buildSegments(from parts: [MessagePart]) -> [RenderedAssistantSegment] {
+    static func buildTurnRenderPlan(for turn: ChatTurn) -> TurnRenderPlan {
+        var imagePool: [ImageAttachment] = []
+        var artifactPool: [ArtifactCardInfo] = []
+        for part in turn.assistantParts {
+            switch part {
+            case .inlineImage(let img):
+                imagePool.append(img)
+            case .unsupportedArtifact(let card):
+                artifactPool.append(card)
+            case .markdown:
+                break
+            }
+        }
+
+        var consumedImageIndices: Set<Int> = []
+        var consumedArtifactIndices: Set<Int> = []
         var segments: [RenderedAssistantSegment] = []
-        var pendingImages: [ImageAttachment] = []
         var markdownPartIndex = 0
         var galleryIndex = 0
+        var placeholderIndex = 0
+        var vizIndex = 0
 
-        func flushImagesIfNeeded() {
-            guard !pendingImages.isEmpty else {
-                return
+        var followUpMessage: String? = turn.followUps?.message
+        var followUpItems: [FollowUpSuggestion] = turn.followUps?.suggestions ?? []
+
+        for part in turn.assistantParts {
+            guard case .markdown(let rawText) = part, !rawText.isEmpty else {
+                continue
             }
-            segments.append(.imageGallery(id: "gallery-\(galleryIndex)", images: pendingImages))
-            pendingImages.removeAll()
+
+            let parsed = LmdxParser.parse(rawText)
+            if let lmdxFollowUps = parsed.followUps {
+                if followUpMessage == nil, let msg = lmdxFollowUps.message, !msg.isEmpty {
+                    followUpMessage = msg
+                }
+                followUpItems.append(contentsOf: lmdxFollowUps.suggestions)
+            }
+
+            for item in parsed.segments {
+                switch item {
+                case .markdown(let cleanMarkdown):
+                    guard !cleanMarkdown.isEmpty else { continue }
+                    segments.append(.markdown(partIndex: markdownPartIndex, text: cleanMarkdown))
+                    markdownPartIndex += 1
+
+                case .imageTag(let imgTag):
+                    if let resolvedImage = resolveInlineImage(
+                        for: imgTag,
+                        pool: imagePool,
+                        consumedIndices: &consumedImageIndices,
+                        fallbackIndex: galleryIndex
+                    ) {
+                        segments.append(.imageGallery(id: "inline-img-\(galleryIndex)", images: [resolvedImage]))
+                        galleryIndex += 1
+                    } else {
+                        segments.append(.imagePlaceholder(id: "img-placeholder-\(placeholderIndex)", tag: imgTag))
+                        placeholderIndex += 1
+                    }
+
+                case .widgetTag(let widgetTag):
+                    let matchedArtifact = resolveWidgetArtifact(
+                        for: widgetTag,
+                        pool: artifactPool,
+                        consumedIndices: &consumedArtifactIndices
+                    )
+                    let vizId = widgetTag.placeholderId ?? matchedArtifact?.id ?? "viz-\(vizIndex)"
+                    segments.append(.inlineVisualization(id: "viz-\(vizIndex)-\(vizId)", widget: widgetTag, artifact: matchedArtifact))
+                    vizIndex += 1
+                }
+            }
+        }
+
+        // Emit any remaining unconsumed images (e.g. Imagen image generation turns without `<Image>` tags).
+        let remainingImages = imagePool.enumerated().compactMap { idx, img in
+            consumedImageIndices.contains(idx) ? nil : img
+        }
+        if !remainingImages.isEmpty {
+            segments.append(.imageGallery(id: "gallery-\(galleryIndex)", images: remainingImages))
             galleryIndex += 1
         }
 
-        for part in parts {
-            switch part {
-            case .markdown(let text):
-                flushImagesIfNeeded()
-                guard !text.isEmpty else {
-                    continue
-                }
-                segments.append(.markdown(partIndex: markdownPartIndex, text: text))
-                markdownPartIndex += 1
-
-            case .inlineImage(let attachment):
-                pendingImages.append(attachment)
-
-            case .unsupportedArtifact(let info):
-                flushImagesIfNeeded()
-                segments.append(.artifact(info))
+        // Emit any remaining unconsumed artifacts (Canvas, Deep Research Plan/Progress/Report, Extensions).
+        for (idx, artifact) in artifactPool.enumerated() where !consumedArtifactIndices.contains(idx) {
+            if artifact.isInlineVisualization == true && artifact.supportsLiveWebPreview {
+                segments.append(.inlineVisualization(id: "viz-\(vizIndex)-\(artifact.id)", widget: nil, artifact: artifact))
+                vizIndex += 1
+            } else {
+                segments.append(.artifact(artifact))
             }
         }
 
-        flushImagesIfNeeded()
-        return segments
+        var seenQueries: Set<String> = []
+        let dedupSuggestions = followUpItems.filter { seenQueries.insert($0.query).inserted }
+        let resolvedFollowUps = dedupSuggestions.isEmpty
+            ? nil
+            : FollowUpGroup(message: followUpMessage, suggestions: dedupSuggestions)
+
+        return TurnRenderPlan(segments: segments, followUps: resolvedFollowUps)
+    }
+
+    private static func resolveInlineImage(
+        for tag: LmdxImageTag,
+        pool: [ImageAttachment],
+        consumedIndices: inout Set<Int>,
+        fallbackIndex: Int
+    ) -> ImageAttachment? {
+        var matched: ImageAttachment?
+
+        if let src = tag.src, !src.isEmpty {
+            // 1. Exact `tagId` match (e.g. `image_agent_tag_18306716411224817166`).
+            if let exactIdx = pool.indices.first(where: { !consumedIndices.contains($0) && pool[$0].tagId == src }) {
+                consumedIndices.insert(exactIdx)
+                matched = pool[exactIdx]
+            } else if let urlIdx = pool.indices.first(where: { !consumedIndices.contains($0) && pool[$0].url.absoluteString == src }) {
+                consumedIndices.insert(urlIdx)
+                matched = pool[urlIdx]
+            } else {
+                let lower = src.lowercased()
+                if (lower.hasPrefix("https://") || lower.hasPrefix("http://") || lower.hasPrefix("data:image/")),
+                   let directURL = URL(string: src) {
+                    matched = ImageAttachment(
+                        id: "lmdx-direct-\(fallbackIndex)-\(src)",
+                        url: directURL,
+                        altText: tag.alt,
+                        width: nil,
+                        height: nil,
+                        suggestedFilename: "gemini-image-\(fallbackIndex + 1).png",
+                        caption: tag.caption
+                    )
+                }
+            }
+        }
+
+        // 2. Positional match against the next unconsumed retrieved/inline image in the turn.
+        if matched == nil,
+           let nextIdx = pool.indices.first(where: { !consumedIndices.contains($0) }) {
+            consumedIndices.insert(nextIdx)
+            matched = pool[nextIdx]
+        }
+
+        guard var resolved = matched else {
+            return nil
+        }
+        if let caption = tag.caption, !caption.isEmpty {
+            resolved.caption = caption
+        }
+        if resolved.altText == nil, let alt = tag.alt, !alt.isEmpty {
+            resolved = ImageAttachment(
+                id: resolved.id,
+                url: resolved.url,
+                altText: alt,
+                width: resolved.width,
+                height: resolved.height,
+                suggestedFilename: resolved.suggestedFilename,
+                caption: resolved.caption,
+                tagId: resolved.tagId,
+                sourceURL: resolved.sourceURL,
+                sourceTitle: resolved.sourceTitle
+            )
+        }
+        return resolved
+    }
+
+    private static func resolveWidgetArtifact(
+        for widget: LmdxWidgetTag,
+        pool: [ArtifactCardInfo],
+        consumedIndices: inout Set<Int>
+    ) -> ArtifactCardInfo? {
+        if let placeholderId = widget.placeholderId,
+           let exactIdx = pool.indices.first(where: { !consumedIndices.contains($0) && pool[$0].id == placeholderId }) {
+            consumedIndices.insert(exactIdx)
+            return pool[exactIdx]
+        }
+        if let fallbackVizIdx = pool.indices.first(where: {
+            !consumedIndices.contains($0) && (pool[$0].isInlineVisualization == true || pool[$0].id.hasPrefix("im_"))
+        }) {
+            consumedIndices.insert(fallbackVizIdx)
+            return pool[fallbackVizIdx]
+        }
+        return nil
     }
 }
 
-// MARK: - RenderedAssistantSegment
+// MARK: - TurnRenderPlan & RenderedAssistantSegment
 
-private enum RenderedAssistantSegment: Identifiable {
+struct TurnRenderPlan {
+    let segments: [RenderedAssistantSegment]
+    let followUps: FollowUpGroup?
+}
+
+enum RenderedAssistantSegment: Identifiable {
     case markdown(partIndex: Int, text: String)
     case imageGallery(id: String, images: [ImageAttachment])
+    case imagePlaceholder(id: String, tag: LmdxImageTag)
+    case inlineVisualization(id: String, widget: LmdxWidgetTag?, artifact: ArtifactCardInfo?)
     case artifact(ArtifactCardInfo)
 
     var id: String {
@@ -491,9 +674,89 @@ private enum RenderedAssistantSegment: Identifiable {
             return "md-\(partIndex)"
         case .imageGallery(let id, _):
             return id
+        case .imagePlaceholder(let id, _):
+            return id
+        case .inlineVisualization(let id, _, _):
+            return id
         case .artifact(let info):
             return "artifact-\(info.id)"
         }
+    }
+}
+
+// MARK: - FollowUpSuggestionsView
+
+/// Renders Gemini `<ElicitationsGroup>` follow-up prompt suggestions as interactive Liquid Glass pills.
+private struct FollowUpSuggestionsView: View {
+
+    let group: FollowUpGroup
+    let onSelect: (String) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            if let header = group.message?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !header.isEmpty {
+                Text(header)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.leading, 2)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(group.suggestions) { suggestion in
+                    FollowUpSuggestionRowButton(
+                        suggestion: suggestion,
+                        onSelect: { onSelect(suggestion.query) }
+                    )
+                }
+            }
+        }
+    }
+}
+
+private struct FollowUpSuggestionRowButton: View {
+
+    let suggestion: FollowUpSuggestion
+    let onSelect: () -> Void
+
+    @State private var isHovering = false
+
+    var body: some View {
+        Button(action: onSelect) {
+            HStack(alignment: .center, spacing: 8) {
+                Image(systemName: "arrow.turn.down.right")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(LiquidGlassColors.sendButtonBlue)
+                    .accessibilityHidden(true)
+
+                Text(suggestion.label)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(Color.primary.opacity(isHovering ? 0.96 : 0.86))
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Spacer(minLength: 4)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(LiquidGlassColors.recessedCodeSurface.opacity(isHovering ? 0.92 : 0.65))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(LiquidGlassColors.subtleHairline, lineWidth: LiquidGlassMetrics.hairlineWidth)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            withAnimation(.easeInOut(duration: 0.14)) {
+                isHovering = hovering
+            }
+        }
+        .help(suggestion.query)
+        .accessibilityLabel(Text(suggestion.label))
     }
 }
 

@@ -269,7 +269,10 @@ struct ConversationTimelineView: View {
             },
             onEditResearchPlan: { store.beginEditingLastTurn() },
             onOpenInWebMode: openInWebAction,
-            onSaveInlineImage: onSaveInlineImage
+            onSaveInlineImage: onSaveInlineImage,
+            onSelectFollowUp: { query in
+                Task { await store.sendFollowUpPrompt(query) }
+            }
         )
         .padding(.bottom, isLatest ? contentBottomPadding : 24)
         .id(turn.id)

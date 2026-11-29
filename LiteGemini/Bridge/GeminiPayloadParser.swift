@@ -500,6 +500,7 @@ nonisolated struct StreamingDeltaAccumulator: Sendable {
     private var inlineImages: [ImageAttachment] = []
     private var citations: [CitationLink] = []
     private var artifacts: [ArtifactCardInfo] = []
+    private var followUps: FollowUpGroup?
     private var isFinal: Bool = false
 
     mutating func reset() {
@@ -512,6 +513,7 @@ nonisolated struct StreamingDeltaAccumulator: Sendable {
         inlineImages = []
         citations = []
         artifacts = []
+        followUps = nil
         isFinal = false
     }
 
@@ -533,13 +535,16 @@ nonisolated struct StreamingDeltaAccumulator: Sendable {
             markdownSnapshot = incoming.markdownSnapshot
         }
         if !incoming.inlineImages.isEmpty {
-            inlineImages = Self.mergeUnique(existing: inlineImages, incoming: incoming.inlineImages, key: { $0.url.absoluteString })
+            inlineImages = GeminiPayloadParser.mergeImages(existing: inlineImages, incoming: incoming.inlineImages)
         }
         if !incoming.citations.isEmpty {
             citations = Self.mergeUnique(existing: citations, incoming: incoming.citations, key: { $0.url.absoluteString })
         }
         if !incoming.artifacts.isEmpty {
-            artifacts = Self.mergeUnique(existing: artifacts, incoming: incoming.artifacts, key: { "\($0.kind.rawValue):\($0.id)" })
+            artifacts = GeminiPayloadParser.mergeArtifacts(existing: artifacts, incoming: incoming.artifacts)
+        }
+        if let incomingFollowUps = incoming.followUps, !incomingFollowUps.isEmpty {
+            followUps = incomingFollowUps
         }
 
         if incoming.isFinal {
@@ -561,6 +566,7 @@ nonisolated struct StreamingDeltaAccumulator: Sendable {
             inlineImages: inlineImages,
             citations: citations,
             artifacts: artifacts,
+            followUps: followUps,
             isFinal: isFinal
         )
     }
@@ -911,9 +917,10 @@ nonisolated enum GeminiPayloadParser {
             isFinal: isFinal
         )
 
-        let images = deduplicateImages(structuredResult.images + (parsedCandidate?.images ?? []))
+        let images = mergeImages(existing: structuredResult.images, incoming: parsedCandidate?.images ?? [])
         let citations = parsedCandidate?.citations ?? []
-        let artifacts = parsedCandidate?.artifacts ?? []
+        let artifacts = mergeArtifacts(existing: structuredResult.artifacts, incoming: parsedCandidate?.artifacts ?? [])
+        let followUps = structuredResult.followUps
 
         // Require at least one recognizable `StreamGenerateResponse` signal before emitting a frame.
         let hasSignal = conversationId != nil
@@ -924,6 +931,7 @@ nonisolated enum GeminiPayloadParser {
             || !images.isEmpty
             || !citations.isEmpty
             || !artifacts.isEmpty
+            || followUps != nil
             || generatedTitle != nil
             || isFinal
             || modeId != nil
@@ -943,6 +951,7 @@ nonisolated enum GeminiPayloadParser {
             inlineImages: images,
             citations: citations,
             artifacts: artifacts,
+            followUps: followUps,
             isFinal: isFinal
         )
 
@@ -1004,9 +1013,10 @@ nonisolated enum GeminiPayloadParser {
             isFinal: isFinal
         )
 
-        let images = deduplicateImages(structuredResult.images + (primaryCandidate?.images ?? []))
+        let images = mergeImages(existing: structuredResult.images, incoming: primaryCandidate?.images ?? [])
         let citations = primaryCandidate?.citations ?? []
-        let artifacts = primaryCandidate?.artifacts ?? []
+        let artifacts = mergeArtifacts(existing: structuredResult.artifacts, incoming: primaryCandidate?.artifacts ?? [])
+        let followUps = structuredResult.followUps
 
         let hasSignal = conversationId != nil
             || responseId != nil
@@ -1016,6 +1026,7 @@ nonisolated enum GeminiPayloadParser {
             || !images.isEmpty
             || !citations.isEmpty
             || !artifacts.isEmpty
+            || followUps != nil
             || generatedTitle != nil
             || isFinal
             || modeId != nil
@@ -1035,6 +1046,7 @@ nonisolated enum GeminiPayloadParser {
             inlineImages: images,
             citations: citations,
             artifacts: artifacts,
+            followUps: followUps,
             isFinal: isFinal
         )
 
@@ -1188,9 +1200,10 @@ nonisolated enum GeminiPayloadParser {
 
             let structuredResult = extractStructuredContent(json: structuredNode)
             let markdown = firstNonEmpty(selectedCandidate?.markdown, structuredResult.fallbackMarkdown) ?? ""
-            let images = deduplicateImages(structuredResult.images + (selectedCandidate?.images ?? []))
-            let artifacts = selectedCandidate?.artifacts ?? []
+            let images = mergeImages(existing: structuredResult.images, incoming: selectedCandidate?.images ?? [])
+            let artifacts = mergeArtifacts(existing: structuredResult.artifacts, incoming: selectedCandidate?.artifacts ?? [])
             let citations = selectedCandidate?.citations ?? []
+            let followUps = structuredResult.followUps
 
             var parts: [MessagePart] = []
             if !markdown.isEmpty {
@@ -1215,6 +1228,7 @@ nonisolated enum GeminiPayloadParser {
                 thinkingText: selectedCandidate?.thinkingText,
                 isThinkingComplete: isFinal,
                 citations: citations,
+                followUps: followUps,
                 metadata: TurnResponseMetadata(
                     responseId: responseId,
                     choiceId: selectedCandidate?.choiceId ?? selectedChoiceId,
@@ -1673,6 +1687,8 @@ nonisolated enum GeminiPayloadParser {
     private struct StructuredContentResult {
         let fallbackMarkdown: String?
         let images: [ImageAttachment]
+        let artifacts: [ArtifactCardInfo]
+        let followUps: FollowUpGroup?
     }
 
     private static func parseCandidate(proto candidate: ProtoWireMessage) -> ParsedCandidate {
@@ -1711,7 +1727,26 @@ nonisolated enum GeminiPayloadParser {
                 artifacts.append(planCard)
             }
 
-            if let dynamicView = attachmentsMsg.firstSubmessage(77) ?? attachmentsMsg.firstString(77).map({ _ in ProtoWireMessage(fields: []) }) {
+            let dynamicViews = attachmentsMsg.allSubmessages(77)
+            if !dynamicViews.isEmpty {
+                for (dynIdx, dynamicView) in dynamicViews.enumerated() {
+                    let dynId = nonEmptyTrimmed(dynamicView.firstString(1)) ?? "dynamic-view-\(choiceId ?? "0")-\(dynIdx)"
+                    let heightPx = positiveImageDimension(dynamicView.firstInt(3))
+                    let htmlData = usableMiniAppHTML(dynamicView.firstString(4))
+                    let isInlineViz = dynId.hasPrefix("im_") || htmlData != nil
+                    artifacts.append(ArtifactCardInfo(
+                        id: dynId,
+                        kind: isInlineViz ? .canvas : .extensionWidget,
+                        title: isInlineViz ? String(localized: "Interactive Visualization") : (nonEmptyTrimmed(dynamicView.firstString(2)) ?? "Interactive View"),
+                        subtitle: htmlData != nil ? "HTML" : "Interactive Gemini content",
+                        content: htmlData,
+                        language: htmlData != nil ? "html" : nil,
+                        htmlPreviewContent: htmlData,
+                        preferredHeightPx: heightPx,
+                        isInlineVisualization: isInlineViz ? true : nil
+                    ))
+                }
+            } else if let dynamicView = attachmentsMsg.firstSubmessage(77) ?? attachmentsMsg.firstString(77).map({ _ in ProtoWireMessage(fields: []) }) {
                 let dynamicTitle = nonEmptyTrimmed(dynamicView.firstString(1)) ?? "Interactive View"
                 artifacts.append(ArtifactCardInfo(
                     id: "dynamic-view-\(choiceId ?? "0")",
@@ -1791,19 +1826,38 @@ nonisolated enum GeminiPayloadParser {
                 artifacts.append(planCard)
             }
             if let dynamicView = attachmentsNode[76], !dynamicView.isNull {
-                let hasContent: Bool = switch dynamicView {
-                case .string(let value): !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                case .array(let items): !items.isEmpty
-                case .object(let dict): !dict.isEmpty
-                default: false
+                let entries: [JSONValue]
+                if let items = dynamicView.arrayValue, !items.isEmpty, items.first?.arrayValue != nil {
+                    entries = items
+                } else {
+                    entries = [dynamicView]
                 }
-                if hasContent {
-                    let title = firstReadableTitle(in: dynamicView) ?? "Interactive View"
+                for (dynIdx, entry) in entries.enumerated() {
+                    let hasContent: Bool = switch entry {
+                    case .string(let value): !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    case .array(let items): !items.isEmpty
+                    case .object(let dict): !dict.isEmpty
+                    default: false
+                    }
+                    guard hasContent else { continue }
+                    let rawId = entry[0]?.nonEmptyStringValue
+                    let heightPx = positiveImageDimension(entry[2]?.intValue ?? parsePixelHeight(entry[1]?.stringValue))
+                    let htmlData = usableMiniAppHTML(entry[3]?.stringValue)
+                    let isInlineViz = (rawId?.hasPrefix("im_") == true) || htmlData != nil
+                    let resolvedId = rawId ?? "dynamic-view-\(choiceId ?? "0")-\(dynIdx)"
+                    let title = isInlineViz
+                        ? (entry[9]?.nonEmptyStringValue ?? String(localized: "Interactive Visualization"))
+                        : (firstReadableTitle(in: entry) ?? "Interactive View")
                     artifacts.append(ArtifactCardInfo(
-                        id: "dynamic-view-\(choiceId ?? "0")",
-                        kind: .extensionWidget,
+                        id: resolvedId,
+                        kind: isInlineViz ? .canvas : .extensionWidget,
                         title: title,
-                        subtitle: "Interactive Gemini content"
+                        subtitle: htmlData != nil ? "HTML" : "Interactive Gemini content",
+                        content: htmlData,
+                        language: htmlData != nil ? "html" : nil,
+                        htmlPreviewContent: htmlData,
+                        preferredHeightPx: heightPx,
+                        isInlineVisualization: isInlineViz ? true : nil
                     ))
                 }
             }
@@ -1904,11 +1958,29 @@ nonisolated enum GeminiPayloadParser {
 
         var markdownSegments: [String] = []
         var images: [ImageAttachment] = []
+        var artifacts: [ArtifactCardInfo] = []
+        var followUpMessage: String?
+        var followUpSuggestions: [FollowUpSuggestion] = []
 
-        func inspectNode(_ node: ProtoWireMessage) {
-            if let md = nonEmptyTrimmed(node.firstString(NodeField.markdownText.rawValue)) {
-                markdownSegments.append(md)
+        func inspectNode(_ node: ProtoWireMessage, depth: Int) {
+            guard depth < 6 else { return }
+
+            let mdText = nonEmptyTrimmed(node.firstSubmessage(NodeField.markdownText.rawValue)?.firstString(1))
+                ?? nonEmptyTrimmed(node.firstString(NodeField.markdownText.rawValue))
+            if let mdText {
+                markdownSegments.append(mdText)
             }
+
+            // Field 3 (`RH` -> repeated `field 2` `_.DH`): retrieved / spontaneous inline web images (`<Image src="image_agent_tag_..."/>`)
+            for retrievedContainer in node.allSubmessages(NodeField.retrievedImages.rawValue) {
+                for dhMsg in retrievedContainer.allSubmessages(2) {
+                    if let attachment = extractRetrievedImage(proto: dhMsg, index: images.count) {
+                        images.append(attachment)
+                    }
+                }
+            }
+
+            // Field 10 (`XEd` -> repeated `field 1` `_.TH`): generated images
             for generatedContainer in node.allSubmessages(NodeField.generatedImages.rawValue) {
                 for imageMsg in generatedContainer.allSubmessages(1) {
                     if let attachment = extractImage(proto: imageMsg, index: images.count, prefix: "gemini-generated") {
@@ -1916,6 +1988,8 @@ nonisolated enum GeminiPayloadParser {
                     }
                 }
             }
+
+            // Field 21 (`_.pUd` -> repeated `field 1` `_.JVd`): web / media images
             for webContainer in node.allSubmessages(NodeField.webImages.rawValue) {
                 for imageMsg in webContainer.allSubmessages(1) {
                     if let attachment = extractImage(proto: imageMsg, index: images.count, prefix: "gemini-image") {
@@ -1923,35 +1997,134 @@ nonisolated enum GeminiPayloadParser {
                     }
                 }
             }
+
+            // Field 55 (`_.fVd` -> repeated `field 3` `_.LWd`): captioned masonry grid tiles
+            for masonryMsg in node.allSubmessages(NodeField.masonryGrid.rawValue) {
+                for tileMsg in masonryMsg.allSubmessages(3) {
+                    let tileCaption = nonEmptyTrimmed(tileMsg.firstSubmessage(2)?.firstString(1))
+                        ?? nonEmptyTrimmed(tileMsg.firstString(2))
+                    if let itemNode = tileMsg.firstSubmessage(1) {
+                        let countBefore = images.count
+                        inspectNode(itemNode, depth: depth + 1)
+                        if let tileCaption, images.count > countBefore, images[countBefore].caption == nil {
+                            images[countBefore].caption = tileCaption
+                        }
+                    }
+                }
+            }
+
+            // Field 49 (`_.oUd`): direct MiniApp / inline visualization
+            for miniAppMsg in node.allSubmessages(NodeField.miniApp.rawValue) {
+                if let card = extractMiniAppArtifact(proto: miniAppMsg, headerTitle: nil, index: artifacts.count) {
+                    artifacts.append(card)
+                }
+            }
+
+            // Field 92 (`_.n3d` -> `field 1` headerTitle, `field 2` `_.oUd`): StatefulContent wrapping MiniApp
+            for statefulMsg in node.allSubmessages(NodeField.statefulContent.rawValue) {
+                let headerTitle = nonEmptyTrimmed(statefulMsg.firstString(1))
+                if let miniAppMsg = statefulMsg.firstSubmessage(2),
+                   let card = extractMiniAppArtifact(proto: miniAppMsg, headerTitle: headerTitle, index: artifacts.count) {
+                    artifacts.append(card)
+                }
+            }
+
+            // Field 81 (`P2d`) & Field 87 (`p2d`): direct Generative UI HTML blocks
+            for protoHTMLField in [NodeField.nichePrototypeHTML.rawValue, NodeField.genUIHTML.rawValue] {
+                for htmlMsg in node.allSubmessages(protoHTMLField) {
+                    if let html = usableMiniAppHTML(htmlMsg.firstString(1)) {
+                        artifacts.append(ArtifactCardInfo(
+                            id: "gen-ui-html-\(artifacts.count)",
+                            kind: .canvas,
+                            title: String(localized: "Interactive Visualization"),
+                            subtitle: "HTML",
+                            content: html,
+                            language: "html",
+                            htmlPreviewContent: html,
+                            isInlineVisualization: true
+                        ))
+                    }
+                }
+            }
+
+            // Field 69 (`QUd`): follow-up elicitations (`<ElicitationsGroup>`)
+            for elicMsg in node.allSubmessages(NodeField.elicitations.rawValue) {
+                let header = nonEmptyTrimmed(elicMsg.firstSubmessage(3)?.firstString(1))
+                    ?? nonEmptyTrimmed(elicMsg.firstString(3))
+                if let header, followUpMessage == nil {
+                    followUpMessage = header
+                }
+                for itemMsg in elicMsg.allSubmessages(1) {
+                    let label = nonEmptyTrimmed(itemMsg.firstSubmessage(1)?.firstString(1))
+                        ?? nonEmptyTrimmed(itemMsg.firstString(1))
+                    let query = nonEmptyTrimmed(itemMsg.firstString(2))
+                        ?? nonEmptyTrimmed(itemMsg.firstSubmessage(2)?.firstString(1))
+                    if let label, let query {
+                        followUpSuggestions.append(FollowUpSuggestion(label: label, query: query))
+                    }
+                }
+            }
+
+            // Traverse common layout container child lists (`16` flex/group, `60` flex, `68` accordion, `73` quote, `58` callout)
+            for containerField in [15, 16, 60] {
+                for container in node.allSubmessages(containerField) {
+                    for child in container.allSubmessages(1) {
+                        inspectNode(child, depth: depth + 1)
+                    }
+                }
+            }
         }
 
         for content in messages {
-            inspectNode(content)
+            inspectNode(content, depth: 0)
             for child in content.allSubmessages(1) {
-                inspectNode(child)
+                inspectNode(child, depth: 1)
             }
         }
 
         let fallback = markdownSegments.isEmpty ? nil : markdownSegments.joined(separator: "\n\n")
-        return StructuredContentResult(fallbackMarkdown: fallback, images: deduplicateImages(images))
+        let followUps = buildDeduplicatedFollowUpGroup(message: followUpMessage, suggestions: followUpSuggestions)
+        return StructuredContentResult(
+            fallbackMarkdown: fallback,
+            images: deduplicateImages(images),
+            artifacts: deduplicateArtifacts(artifacts),
+            followUps: followUps
+        )
     }
 
     private static func extractStructuredContent(json structuredNode: JSONValue?) -> StructuredContentResult {
         guard let structuredNode, !structuredNode.isNull else {
-            return StructuredContentResult(fallbackMarkdown: nil, images: [])
+            return StructuredContentResult(fallbackMarkdown: nil, images: [], artifacts: [], followUps: nil)
         }
         typealias NodeField = GeminiBridgeSelectors.WireFormat.StructuredNodeField
 
         var markdownSegments: [String] = []
         var images: [ImageAttachment] = []
+        var artifacts: [ArtifactCardInfo] = []
+        var followUpMessage: String?
+        var followUpSuggestions: [FollowUpSuggestion] = []
 
-        func inspectNode(_ node: JSONValue) {
-            guard node.arrayValue != nil else {
+        func inspectNode(_ node: JSONValue, depth: Int) {
+            guard depth < 6, node.arrayValue != nil else {
                 return
             }
-            if let md = node[jspbIndex(NodeField.markdownText)]?.nonEmptyStringValue {
+
+            let mdNode = node[jspbIndex(NodeField.markdownText)]
+            if let md = mdNode?[0]?.nonEmptyStringValue ?? mdNode?.nonEmptyStringValue {
                 markdownSegments.append(md)
             }
+
+            // Field 3 (`JSPB [2]`): `RH` -> `[1]` repeated `_.DH` retrieved / spontaneous inline web images
+            if let retrievedContainer = node[jspbIndex(NodeField.retrievedImages)], !retrievedContainer.isNull {
+                let dhItems = retrievedContainer[1]?.arrayValue ?? retrievedContainer[0]?.arrayValue ?? []
+                for dhItem in dhItems {
+                    if let attachment = extractRetrievedImage(json: dhItem, index: images.count) {
+                        images.append(attachment)
+                    }
+                }
+            }
+
+            // Field 10 (`JSPB [9]`): generated images
             if let generatedContainer = node[jspbIndex(NodeField.generatedImages)] {
                 let items = generatedContainer[0]?.arrayValue ?? generatedContainer.arrayValue ?? []
                 for item in items {
@@ -1960,6 +2133,8 @@ nonisolated enum GeminiPayloadParser {
                     }
                 }
             }
+
+            // Field 21 (`JSPB [20]`): web / media images
             if let webContainer = node[jspbIndex(NodeField.webImages)] {
                 let items = webContainer[0]?.arrayValue ?? webContainer.arrayValue ?? []
                 for item in items {
@@ -1968,21 +2143,307 @@ nonisolated enum GeminiPayloadParser {
                     }
                 }
             }
+
+            // Field 55 (`JSPB [54]`): captioned masonry grid tiles (`[2]` repeated `_.LWd`)
+            if let masonryNode = node[jspbIndex(NodeField.masonryGrid)], !masonryNode.isNull {
+                let tiles = masonryNode[2]?.arrayValue ?? []
+                for tile in tiles {
+                    let tileCaption = tile[1]?[0]?.nonEmptyStringValue ?? tile[1]?.nonEmptyStringValue
+                    if let itemNode = tile[0] {
+                        let countBefore = images.count
+                        inspectNode(itemNode, depth: depth + 1)
+                        if let tileCaption, images.count > countBefore, images[countBefore].caption == nil {
+                            images[countBefore].caption = tileCaption
+                        }
+                    }
+                }
+            }
+
+            // Field 49 (`JSPB [48]`): direct MiniApp (`_.oUd`)
+            if let miniAppNode = node[jspbIndex(NodeField.miniApp)], !miniAppNode.isNull {
+                if let card = extractMiniAppArtifact(json: miniAppNode, headerTitle: nil, index: artifacts.count) {
+                    artifacts.append(card)
+                }
+            }
+
+            // Field 92 (`JSPB [91]`): StatefulContent (`[0]` headerTitle, `[1]` `_.oUd`)
+            if let statefulNode = node[jspbIndex(NodeField.statefulContent)], !statefulNode.isNull {
+                let headerTitle = statefulNode[0]?.nonEmptyStringValue
+                if let miniAppNode = statefulNode[1],
+                   let card = extractMiniAppArtifact(json: miniAppNode, headerTitle: headerTitle, index: artifacts.count) {
+                    artifacts.append(card)
+                }
+            }
+
+            // Field 81 (`JSPB [80]`) & Field 87 (`JSPB [86]`): direct Generative UI HTML blocks
+            for htmlField in [NodeField.nichePrototypeHTML, NodeField.genUIHTML] {
+                if let htmlNode = node[jspbIndex(htmlField)],
+                   let html = usableMiniAppHTML(htmlNode[0]?.stringValue ?? htmlNode.stringValue) {
+                    artifacts.append(ArtifactCardInfo(
+                        id: "gen-ui-html-\(artifacts.count)",
+                        kind: .canvas,
+                        title: String(localized: "Interactive Visualization"),
+                        subtitle: "HTML",
+                        content: html,
+                        language: "html",
+                        htmlPreviewContent: html,
+                        isInlineVisualization: true
+                    ))
+                }
+            }
+
+            // Field 69 (`JSPB [68]`): follow-up elicitations (`QUd`)
+            if let elicNode = node[jspbIndex(NodeField.elicitations)], !elicNode.isNull {
+                let header = elicNode[2]?[0]?.nonEmptyStringValue ?? elicNode[2]?.nonEmptyStringValue
+                if let header, followUpMessage == nil {
+                    followUpMessage = header
+                }
+                let rawItems = elicNode[0]?.arrayValue ?? []
+                for item in rawItems {
+                    let label = item[0]?[0]?.nonEmptyStringValue ?? item[0]?.nonEmptyStringValue
+                    let query = item[1]?.nonEmptyStringValue ?? item[1]?[0]?.nonEmptyStringValue
+                    if let label, let query {
+                        followUpSuggestions.append(FollowUpSuggestion(label: label, query: query))
+                    }
+                }
+            }
+
+            // Traverse common layout container child lists (`15`, `16`, `60` -> JSPB `14`, `15`, `59`)
+            for containerIdx in [14, 15, 59] {
+                if let children = node[containerIdx]?[0]?.arrayValue {
+                    for child in children {
+                        inspectNode(child, depth: depth + 1)
+                    }
+                }
+            }
         }
 
         if let outerEntries = structuredNode.arrayValue {
             for entry in outerEntries {
-                inspectNode(entry)
+                inspectNode(entry, depth: 0)
                 if let nestedNodes = entry[0]?.arrayValue {
                     for child in nestedNodes {
-                        inspectNode(child)
+                        inspectNode(child, depth: 1)
                     }
                 }
             }
         }
 
         let fallback = markdownSegments.isEmpty ? nil : markdownSegments.joined(separator: "\n\n")
-        return StructuredContentResult(fallbackMarkdown: fallback, images: deduplicateImages(images))
+        let followUps = buildDeduplicatedFollowUpGroup(message: followUpMessage, suggestions: followUpSuggestions)
+        return StructuredContentResult(
+            fallbackMarkdown: fallback,
+            images: deduplicateImages(images),
+            artifacts: deduplicateArtifacts(artifacts),
+            followUps: followUps
+        )
+    }
+
+    private static func extractRetrievedImage(proto dhMsg: ProtoWireMessage, index: Int) -> ImageAttachment? {
+        let fullImageMsg = dhMsg.firstSubmessage(1)
+        let thumbMsg = dhMsg.firstSubmessage(4)
+        let attributionMsg = dhMsg.firstSubmessage(2)
+        let tagMetaMsg = dhMsg.firstSubmessage(8)
+
+        let fullURLStr = firstHTTPURLString([
+            fullImageMsg?.firstSubmessage(1)?.firstString(1),
+            fullImageMsg?.firstString(1),
+            thumbMsg?.firstSubmessage(1)?.firstString(1),
+            thumbMsg?.firstString(1)
+        ])
+        guard let fullURLStr, let url = URL(string: fullURLStr) else {
+            return nil
+        }
+
+        let width = positiveImageDimension(
+            fullImageMsg?.firstInt(2) ?? fullImageMsg?.firstInt(3) ?? thumbMsg?.firstInt(2)
+        )
+        let height = positiveImageDimension(
+            fullImageMsg?.firstInt(3) ?? fullImageMsg?.firstInt(4) ?? thumbMsg?.firstInt(3)
+        )
+        let altText = firstNonURLString([
+            fullImageMsg?.firstString(10),
+            dhMsg.firstString(3),
+            attributionMsg?.firstString(2),
+            attributionMsg?.firstString(3)
+        ])
+        let sourceTitle = nonEmptyTrimmed(attributionMsg?.firstString(2))
+        let sourceURL = firstHTTPURLString([
+            attributionMsg?.firstSubmessage(1)?.firstString(1),
+            attributionMsg?.firstString(1)
+        ]).flatMap { URL(string: $0) }
+        let tagId = nonEmptyTrimmed(tagMetaMsg?.firstString(1))
+        let filename = suggestedImageFilename(for: url, fallbackPrefix: "gemini-retrieved", index: index)
+
+        return ImageAttachment(
+            id: "gemini-retrieved-\(index)-\(url.absoluteString)",
+            url: url,
+            altText: altText,
+            width: width,
+            height: height,
+            suggestedFilename: filename,
+            caption: nil,
+            tagId: tagId,
+            sourceURL: sourceURL,
+            sourceTitle: sourceTitle
+        )
+    }
+
+    private static func extractRetrievedImage(json dhNode: JSONValue, index: Int) -> ImageAttachment? {
+        let fullNode = dhNode[0]
+        let attributionNode = dhNode[1]
+        let thumbNode = dhNode[3]
+        let tagMetaNode = dhNode[7]
+
+        let urlString = firstHTTPURLString([
+            fullNode?[0]?[0]?.stringValue,
+            fullNode?[0]?.stringValue,
+            thumbNode?[0]?[0]?.stringValue,
+            thumbNode?[0]?.stringValue,
+            findFirstHTTPURL(in: dhNode, depth: 0)
+        ])
+        guard let urlString, let url = URL(string: urlString) else {
+            return nil
+        }
+
+        let width = positiveImageDimension(
+            fullNode?[1]?.intValue ?? fullNode?[2]?.intValue ?? thumbNode?[1]?.intValue
+        )
+        let height = positiveImageDimension(
+            fullNode?[2]?.intValue ?? fullNode?[3]?.intValue ?? thumbNode?[2]?.intValue
+        )
+        let altText = firstNonURLString([
+            fullNode?[9]?.stringValue,
+            dhNode[2]?.stringValue,
+            attributionNode?[1]?.stringValue,
+            attributionNode?[2]?.stringValue
+        ])
+        let sourceTitle = attributionNode?[1]?.nonEmptyStringValue
+        let sourceURL = firstHTTPURLString([
+            attributionNode?[0]?[0]?.stringValue,
+            attributionNode?[0]?.stringValue
+        ]).flatMap { URL(string: $0) }
+        let tagId = tagMetaNode?[0]?.nonEmptyStringValue
+        let filename = suggestedImageFilename(for: url, fallbackPrefix: "gemini-retrieved", index: index)
+
+        return ImageAttachment(
+            id: "gemini-retrieved-\(index)-\(url.absoluteString)",
+            url: url,
+            altText: altText,
+            width: width,
+            height: height,
+            suggestedFilename: filename,
+            caption: nil,
+            tagId: tagId,
+            sourceURL: sourceURL,
+            sourceTitle: sourceTitle
+        )
+    }
+
+    private static func extractMiniAppArtifact(
+        proto miniAppMsg: ProtoWireMessage,
+        headerTitle: String?,
+        index: Int
+    ) -> ArtifactCardInfo? {
+        let rawId = nonEmptyTrimmed(miniAppMsg.firstString(1))
+            ?? nonEmptyTrimmed(miniAppMsg.firstSubmessage(11)?.firstString(1))
+        let heightPx = parsePixelHeight(miniAppMsg.firstString(2))
+        let htmlData = usableMiniAppHTML(miniAppMsg.firstString(4))
+        let subType = miniAppMsg.firstInt(9)
+        guard rawId != nil || htmlData != nil else {
+            return nil
+        }
+        let id = rawId ?? "mini-app-\(index)"
+        let title = firstNonEmpty(
+            headerTitle,
+            miniAppMsg.firstString(10),
+            miniAppMsg.firstSubmessage(11)?.firstString(3),
+            String(localized: "Interactive Visualization")
+        ) ?? String(localized: "Interactive Visualization")
+        let isInlineViz = subType == 1 || id.hasPrefix("im_") || htmlData != nil
+
+        return ArtifactCardInfo(
+            id: id,
+            kind: .canvas,
+            title: title,
+            subtitle: htmlData != nil ? "HTML" : String(localized: "Interactive Visualization"),
+            content: htmlData,
+            language: htmlData != nil ? "html" : nil,
+            htmlPreviewContent: htmlData,
+            preferredHeightPx: heightPx,
+            isInlineVisualization: isInlineViz ? true : nil
+        )
+    }
+
+    private static func extractMiniAppArtifact(
+        json miniAppNode: JSONValue,
+        headerTitle: String?,
+        index: Int
+    ) -> ArtifactCardInfo? {
+        let rawId = miniAppNode[0]?.nonEmptyStringValue
+            ?? miniAppNode[10]?[0]?.nonEmptyStringValue
+        let heightPx = parsePixelHeight(miniAppNode[1]?.stringValue) ?? positiveImageDimension(miniAppNode[1]?.intValue)
+        let htmlData = usableMiniAppHTML(miniAppNode[3]?.stringValue)
+        let subType = miniAppNode[8]?.intValue
+        guard rawId != nil || htmlData != nil else {
+            return nil
+        }
+        let id = rawId ?? "mini-app-\(index)"
+        let title = firstNonEmpty(
+            headerTitle,
+            miniAppNode[9]?.nonEmptyStringValue,
+            miniAppNode[10]?[2]?.nonEmptyStringValue,
+            String(localized: "Interactive Visualization")
+        ) ?? String(localized: "Interactive Visualization")
+        let isInlineViz = subType == 1 || id.hasPrefix("im_") || htmlData != nil
+
+        return ArtifactCardInfo(
+            id: id,
+            kind: .canvas,
+            title: title,
+            subtitle: htmlData != nil ? "HTML" : String(localized: "Interactive Visualization"),
+            content: htmlData,
+            language: htmlData != nil ? "html" : nil,
+            htmlPreviewContent: htmlData,
+            preferredHeightPx: heightPx,
+            isInlineVisualization: isInlineViz ? true : nil
+        )
+    }
+
+    private static func usableMiniAppHTML(_ raw: String?) -> String? {
+        guard let trimmed = nonEmptyTrimmed(raw) else {
+            return nil
+        }
+        if trimmed.lowercased().hasPrefix("error:") || trimmed == "Failed to generate visual" || trimmed.hasPrefix("rrc-url:") {
+            return nil
+        }
+        if let unwrapped = ArtifactCardInfo.unwrapSingleCodeFence(trimmed) {
+            return unwrapped.code
+        }
+        return trimmed
+    }
+
+    private static func parsePixelHeight(_ raw: String?) -> Int? {
+        guard let trimmed = nonEmptyTrimmed(raw)?.lowercased() else {
+            return nil
+        }
+        let digits = trimmed.replacingOccurrences(of: "px", with: "").trimmingCharacters(in: .whitespaces)
+        if let val = Int(digits), val > 0, val <= 4096 {
+            return val
+        }
+        return nil
+    }
+
+    private static func buildDeduplicatedFollowUpGroup(
+        message: String?,
+        suggestions: [FollowUpSuggestion]
+    ) -> FollowUpGroup? {
+        var seen: Set<String> = []
+        let unique = suggestions.filter { seen.insert($0.query).inserted }
+        guard !unique.isEmpty else {
+            return nil
+        }
+        return FollowUpGroup(message: message, suggestions: unique)
     }
 
     private static func extractImage(
@@ -2219,6 +2680,21 @@ nonisolated enum GeminiPayloadParser {
             )
         }
 
+        let isInlineViz = id.hasPrefix("im_")
+        if let rawContent = resolvedContent,
+           let unwrapped = ArtifactCardInfo.unwrapSingleCodeFence(rawContent),
+           (isInlineViz || unwrapped.language == "html" || unwrapped.language == "svg") {
+            resolvedContent = unwrapped.code
+            if resolvedLanguage == nil {
+                resolvedLanguage = unwrapped.language
+            }
+        }
+        if isInlineViz && resolvedHTMLPreview == nil,
+           let content = resolvedContent,
+           (resolvedLanguage?.lowercased() == "html" || content.lowercased().contains("<html") || content.lowercased().contains("<!doctype")) {
+            resolvedHTMLPreview = content
+        }
+
         return ArtifactCardInfo(
             id: id,
             kind: kind,
@@ -2226,7 +2702,8 @@ nonisolated enum GeminiPayloadParser {
             subtitle: subtitle,
             content: resolvedContent,
             language: resolvedLanguage,
-            htmlPreviewContent: resolvedHTMLPreview
+            htmlPreviewContent: resolvedHTMLPreview,
+            isInlineVisualization: isInlineViz ? true : nil
         )
     }
 
@@ -2299,6 +2776,21 @@ nonisolated enum GeminiPayloadParser {
             )
         }
 
+        let isInlineViz = id.hasPrefix("im_")
+        if let rawContent = resolvedContent,
+           let unwrapped = ArtifactCardInfo.unwrapSingleCodeFence(rawContent),
+           (isInlineViz || unwrapped.language == "html" || unwrapped.language == "svg") {
+            resolvedContent = unwrapped.code
+            if resolvedLanguage == nil {
+                resolvedLanguage = unwrapped.language
+            }
+        }
+        if isInlineViz && resolvedHTMLPreview == nil,
+           let content = resolvedContent,
+           (resolvedLanguage?.lowercased() == "html" || content.lowercased().contains("<html") || content.lowercased().contains("<!doctype")) {
+            resolvedHTMLPreview = content
+        }
+
         return ArtifactCardInfo(
             id: id,
             kind: kind,
@@ -2306,8 +2798,35 @@ nonisolated enum GeminiPayloadParser {
             subtitle: subtitle,
             content: resolvedContent,
             language: resolvedLanguage,
-            htmlPreviewContent: resolvedHTMLPreview
+            htmlPreviewContent: resolvedHTMLPreview,
+            isInlineVisualization: isInlineViz ? true : nil
         )
+    }
+
+    /// Parses `vCj0tc` (`GetArtifactVersion`, returning `_.Cu`) or `TqnaG` (`BatchGetLatestArtifactVersions`,
+    /// returning `[repeated _.Cu]`) `batchexecute` responses into `[ArtifactCardInfo]`.
+    static func parseArtifactRPCResponse(_ innerJSON: JSONValue, rpcId: String) -> [ArtifactCardInfo] {
+        typealias RPC = GeminiBridgeSelectors.BatchExecuteRPC
+        guard !innerJSON.isNull else {
+            return []
+        }
+
+        var cards: [ArtifactCardInfo] = []
+        if rpcId == RPC.batchGetLatestArtifactVersions {
+            let entries = innerJSON[0]?.arrayValue ?? innerJSON.arrayValue ?? []
+            for (idx, item) in entries.enumerated() {
+                if let card = extractArtifact(json: item, index: idx), card.hasNativeContent {
+                    cards.append(card)
+                }
+            }
+        } else {
+            if let direct = extractArtifact(json: innerJSON, index: 0), direct.hasNativeContent {
+                cards.append(direct)
+            } else if let wrapped = innerJSON[0], let unwrapped = extractArtifact(json: wrapped, index: 0), unwrapped.hasNativeContent {
+                cards.append(unwrapped)
+            }
+        }
+        return deduplicateArtifacts(cards)
     }
 
     private static func extractDeepResearchPlanArtifact(
@@ -2751,9 +3270,39 @@ nonisolated enum GeminiPayloadParser {
         return "\(fallbackPrefix)-\(index + 1).png"
     }
 
+    static func mergeImages(existing: [ImageAttachment], incoming: [ImageAttachment]) -> [ImageAttachment] {
+        deduplicateImages(existing + incoming)
+    }
+
+    static func mergeArtifacts(existing: [ArtifactCardInfo], incoming: [ArtifactCardInfo]) -> [ArtifactCardInfo] {
+        deduplicateArtifacts(existing + incoming)
+    }
+
     private static func deduplicateImages(_ images: [ImageAttachment]) -> [ImageAttachment] {
-        var seen: Set<String> = []
-        return images.filter { seen.insert($0.url.absoluteString).inserted }
+        var result: [ImageAttachment] = []
+        var indexByURL: [String: Int] = [:]
+        for image in images {
+            let key = image.url.absoluteString
+            if let idx = indexByURL[key] {
+                let prev = result[idx]
+                result[idx] = ImageAttachment(
+                    id: prev.id,
+                    url: image.url,
+                    altText: image.altText ?? prev.altText,
+                    width: image.width ?? prev.width,
+                    height: image.height ?? prev.height,
+                    suggestedFilename: prev.suggestedFilename,
+                    caption: image.caption ?? prev.caption,
+                    tagId: image.tagId ?? prev.tagId,
+                    sourceURL: image.sourceURL ?? prev.sourceURL,
+                    sourceTitle: image.sourceTitle ?? prev.sourceTitle
+                )
+            } else {
+                indexByURL[key] = result.count
+                result.append(image)
+            }
+        }
+        return result
     }
 
     private static func deduplicateCitations(_ citations: [CitationLink]) -> [CitationLink] {
@@ -2762,7 +3311,47 @@ nonisolated enum GeminiPayloadParser {
     }
 
     private static func deduplicateArtifacts(_ artifacts: [ArtifactCardInfo]) -> [ArtifactCardInfo] {
-        var seen: Set<String> = []
-        return artifacts.filter { seen.insert("\($0.kind.rawValue):\($0.id)").inserted }
+        var result: [ArtifactCardInfo] = []
+        var indexById: [String: Int] = [:]
+        let genericTitles: Set<String> = [
+            "Canvas", "Deep Research", "Gem", "Extension", "Interactive View",
+            String(localized: "Interactive Visualization")
+        ]
+
+        for artifact in artifacts {
+            let key = artifact.id
+            if let idx = indexById[key] {
+                let prev = result[idx]
+                let resolvedKind: ArtifactKind = (artifact.hasNativeContent || prev.kind == .extensionWidget || prev.kind == .unknown)
+                    ? (artifact.kind != .unknown && artifact.kind != .extensionWidget ? artifact.kind : prev.kind)
+                    : prev.kind
+                let resolvedTitle: String
+                if !artifact.title.isEmpty && !genericTitles.contains(artifact.title) {
+                    resolvedTitle = artifact.title
+                } else if !prev.title.isEmpty && !genericTitles.contains(prev.title) {
+                    resolvedTitle = prev.title
+                } else {
+                    resolvedTitle = artifact.title.isEmpty ? prev.title : artifact.title
+                }
+
+                result[idx] = ArtifactCardInfo(
+                    id: prev.id,
+                    kind: resolvedKind,
+                    title: resolvedTitle,
+                    subtitle: artifact.hasNativeContent ? (artifact.subtitle ?? prev.subtitle) : (prev.subtitle ?? artifact.subtitle),
+                    content: firstNonEmpty(artifact.content, prev.content),
+                    language: firstNonEmpty(artifact.language, prev.language),
+                    htmlPreviewContent: firstNonEmpty(artifact.htmlPreviewContent, prev.htmlPreviewContent),
+                    preferredHeightPx: artifact.preferredHeightPx ?? prev.preferredHeightPx,
+                    isInlineVisualization: (artifact.isInlineVisualization == true || prev.isInlineVisualization == true) ? true : nil,
+                    plan: artifact.plan ?? prev.plan,
+                    progress: artifact.progress ?? prev.progress
+                )
+            } else {
+                indexById[key] = result.count
+                result.append(artifact)
+            }
+        }
+        return result
     }
 }

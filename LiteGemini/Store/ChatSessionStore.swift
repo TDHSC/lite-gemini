@@ -294,6 +294,19 @@ final class ChatSessionStore: ObservableObject {
         )
     }
 
+    /// Submits a follow-up suggestion query (`<Elicitation>` chip) directly as a new user turn.
+    func sendFollowUpPrompt(_ query: String) async {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !isStreaming else {
+            return
+        }
+        if draft.isEditing {
+            draft.cancelEditing()
+        }
+        draft.text = trimmed
+        await send()
+    }
+
     /// Sets or clears the active composer tool mode (`Canvas` or `Deep Research`) and syncs the transport.
     func setToolMode(_ mode: ComposerToolMode?) async {
         draft.activeToolMode = mode
@@ -597,7 +610,8 @@ final class ChatSessionStore: ObservableObject {
         let exportTitle = resolvedExportTitle
         let markdownText: String
         if let turn {
-            markdownText = turn.assistantMarkdown
+            let cleaned = LmdxParser.stripToCleanMarkdown(turn.assistantMarkdown)
+            markdownText = cleaned.isEmpty ? turn.assistantMarkdown : cleaned
         } else {
             markdownText = ConversationDocumentExporter.formatConversationMarkdown(
                 title: exportTitle,
@@ -861,6 +875,9 @@ final class ChatSessionStore: ObservableObject {
                 applySnapshot(snapshot, persistToCache: true)
             }
 
+        case .artifactsEnriched(let enrichedCards):
+            applyEnrichedArtifacts(enrichedCards)
+
         case .conversationNotFound(let missingId):
             cache?.evictConversation(accountScopeId: accountScopeId, conversationId: missingId)
             if conversationId == missingId {
@@ -886,6 +903,70 @@ final class ChatSessionStore: ObservableObject {
 
         case .authStateChanged, .recentConversationsUpdated:
             break
+        }
+    }
+
+    private func applyEnrichedArtifacts(_ enrichedCards: [ArtifactCardInfo]) {
+        guard !enrichedCards.isEmpty, !turns.isEmpty else {
+            return
+        }
+        var didMutate = false
+
+        for card in enrichedCards {
+            var matchedTurnIndex: Int?
+            for idx in turns.indices.reversed() {
+                let turn = turns[idx]
+                let hasArtifactId = turn.assistantParts.contains {
+                    if case .unsupportedArtifact(let existing) = $0 {
+                        return existing.id == card.id
+                    }
+                    return false
+                }
+                let referencesPlaceholder = !card.id.isEmpty && turn.assistantMarkdown.contains(card.id)
+                if hasArtifactId || referencesPlaceholder {
+                    matchedTurnIndex = idx
+                    break
+                }
+            }
+
+            let targetIdx = matchedTurnIndex ?? (turns.count - 1)
+            var existingArtifacts: [ArtifactCardInfo] = []
+            var nonArtifactParts: [MessagePart] = []
+            for part in turns[targetIdx].assistantParts {
+                if case .unsupportedArtifact(let existing) = part {
+                    existingArtifacts.append(existing)
+                } else {
+                    nonArtifactParts.append(part)
+                }
+            }
+
+            let mergedArtifacts = GeminiPayloadParser.mergeArtifacts(existing: existingArtifacts, incoming: [card])
+            if mergedArtifacts != existingArtifacts {
+                turns[targetIdx].assistantParts = nonArtifactParts + mergedArtifacts.map { .unsupportedArtifact($0) }
+                didMutate = true
+            }
+
+            if let activeSelected = selectedArtifact,
+               let updatedSelected = mergedArtifacts.first(where: { $0.id == activeSelected.id && $0.hasNativeContent }) {
+                selectedArtifact = updatedSelected
+            }
+        }
+
+        if didMutate,
+           !isTemporaryChat,
+           !isStreaming,
+           let scopeId = accountScopeId,
+           let convId = conversationId,
+           !convId.isEmpty {
+            let snapshot = ConversationSnapshot(
+                accountScopeId: scopeId,
+                conversationId: convId,
+                title: title,
+                modelId: selectedModelId,
+                updatedAt: turns.last?.createdAt ?? Date(),
+                turns: turns
+            )
+            cache?.saveConversation(snapshot, isTemporaryChat: false)
         }
     }
 
@@ -1070,6 +1151,9 @@ final class ChatSessionStore: ObservableObject {
         turns[turnIndex].thinkingText = delta.thinkingText
         turns[turnIndex].isThinkingComplete = delta.isThinkingComplete
         turns[turnIndex].citations = delta.citations
+        if let followUps = delta.followUps, !followUps.isEmpty {
+            turns[turnIndex].followUps = followUps
+        }
         turns[turnIndex].metadata = TurnResponseMetadata(
             responseId: delta.responseId ?? turns[turnIndex].metadata.responseId,
             choiceId: delta.choiceId ?? turns[turnIndex].metadata.choiceId,
@@ -1093,7 +1177,7 @@ final class ChatSessionStore: ObservableObject {
             selectedArtifact = updatedMatch
         } else if autoOpenNativeArtifacts,
                   selectedArtifact == nil,
-                  let firstRich = delta.artifacts.first(where: { ($0.kind == .canvas || $0.kind == .deepResearch) && $0.hasNativeContent }) {
+                  let firstRich = delta.artifacts.first(where: { ($0.kind == .canvas || $0.kind == .deepResearch) && $0.isInlineVisualization != true && $0.hasNativeContent }) {
             selectedArtifact = firstRich
         }
 
@@ -1145,6 +1229,7 @@ final class ChatSessionStore: ObservableObject {
                 thinkingText: currentTurn.thinkingText,
                 isThinkingComplete: true,
                 citations: currentTurn.citations,
+                followUps: finalDelta?.followUps ?? currentTurn.followUps,
                 metadata: TurnResponseMetadata(
                     responseId: finalDelta?.responseId ?? currentTurn.metadata.responseId,
                     choiceId: finalDelta?.choiceId ?? currentTurn.metadata.choiceId,

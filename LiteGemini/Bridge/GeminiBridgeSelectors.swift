@@ -157,6 +157,10 @@ nonisolated enum GeminiBridgeSelectors: Sendable {
         static let updateConversation = "MUAZcd"
         /// `BardFrontendService.DeleteConversation` — deletes a conversation
         static let deleteConversation = "GzXR5e"
+        /// `BardFrontendService.GetArtifactVersion` — fetches single Spark/Canvas/MiniApp artifact (`_.Cu`)
+        static let getArtifactVersion = "vCj0tc"
+        /// `BardFrontendService.BatchGetLatestArtifactVersions` — batch fetches latest Spark/MiniApp artifacts
+        static let batchGetLatestArtifactVersions = "TqnaG"
     }
 
     // MARK: - Omakase GraphQL HTTP Gateway
@@ -280,14 +284,30 @@ nonisolated enum GeminiBridgeSelectors: Sendable {
             case secondaryArtifacts = 42
         }
 
-        /// 1-based protobuf field numbers for `StructuredContent` (`_.WH`) child nodes
+        /// 1-based protobuf field numbers for `StructuredContent` (`_.WH`) child nodes (`_.UH`)
         nonisolated enum StructuredNodeField: Int, Sendable {
-            /// Markdown text segment
+            /// Markdown text segment (`_.OH`)
             case markdownText = 2
+            /// Retrieved / spontaneous inline web images (`RH` -> `field 2` repeated `_.DH`)
+            case retrievedImages = 3
             /// Generated image container (`XEd` -> `field 1` repeated `_.TH`)
             case generatedImages = 10
-            /// Web / inline image container (`_.pUd` -> `field 1` repeated `_.JVd`)
+            /// Web / inline media container (`_.pUd` -> `field 1` repeated `_.JVd`)
             case webImages = 21
+            /// Single inline file/image attachment (`B2d` -> `A2d` -> `_.su`)
+            case inlineMediaFile = 38
+            /// Interactive MiniApp / inline visualization (`_.oUd`: `1` id, `2` height, `4` data HTML, `10` title)
+            case miniApp = 49
+            /// Captioned image masonry grid (`_.fVd` -> `field 3` repeated `_.LWd`)
+            case masonryGrid = 55
+            /// Follow-up prompt elicitations (`QUd` -> `field 1` items, `field 3` header message)
+            case elicitations = 69
+            /// Niche prototype inline HTML (`P2d` -> `field 1` html)
+            case nichePrototypeHTML = 81
+            /// Generative UI inline HTML (`p2d` -> `field 1` htmlContent)
+            case genUIHTML = 87
+            /// StatefulContent wrapping MiniApp (`_.n3d` -> `field 1` headerTitle, `field 2` `_.oUd`)
+            case statefulContent = 92
         }
 
         /// 0-based JSPB array indices for `ListConversations` (`MaZiqc`) response

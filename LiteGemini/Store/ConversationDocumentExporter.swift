@@ -531,7 +531,8 @@ enum ConversationDocumentExporter {
         for part in turn.assistantParts {
             switch part {
             case .markdown(let text):
-                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                let cleaned = LmdxParser.stripToCleanMarkdown(text)
+                let trimmed = (cleaned.isEmpty ? text : cleaned).trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty {
                     assistantSegments.append(trimmed)
                 }
@@ -617,7 +618,8 @@ enum ConversationDocumentExporter {
         for part in turn.assistantParts {
             switch part {
             case .markdown(let markdown):
-                let blocks = IncrementalMarkdownParser.parse(markdown)
+                let cleaned = LmdxParser.stripToCleanMarkdown(markdown)
+                let blocks = IncrementalMarkdownParser.parse(cleaned)
                 assistantBodyHTML += renderMarkdownBlocksHTML(blocks)
 
             case .inlineImage(let image):

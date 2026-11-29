@@ -934,7 +934,7 @@ final class MainWorkspaceStore: ObservableObject {
                 upsertRecentSummary(from: snapshot)
             }
 
-        case .modelsUpdated, .temporaryChatStateChanged, .challengeEncountered, .challengeCleared:
+        case .modelsUpdated, .artifactsEnriched, .temporaryChatStateChanged, .challengeEncountered, .challengeCleared:
             session.handleTransportEvent(event)
         }
     }

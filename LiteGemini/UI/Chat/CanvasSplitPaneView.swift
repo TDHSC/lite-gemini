@@ -53,10 +53,10 @@ struct CanvasSplitPaneView: View {
     }
 
     private var rawSourceText: String {
-        if let content = artifact.content, !content.isEmpty {
+        if let content = artifact.unwrappedContent, !content.isEmpty {
             return content
         }
-        return artifact.htmlPreviewContent ?? ""
+        return artifact.resolvedPreviewMarkup ?? ""
     }
 
     var body: some View {
@@ -256,7 +256,7 @@ struct CanvasSplitPaneView: View {
         switch selectedTab {
         case .preview:
             SandboxedHTMLPreviewView(
-                htmlOrSVG: artifact.htmlPreviewContent ?? rawSourceText,
+                htmlOrSVG: artifact.resolvedPreviewMarkup ?? rawSourceText,
                 language: artifact.normalizedLanguage,
                 isDark: colorScheme == .dark
             )
@@ -346,53 +346,201 @@ struct SandboxedHTMLPreviewView: NSViewRepresentable {
     let htmlOrSVG: String
     let language: String?
     let isDark: Bool
+    var passthroughVerticalScroll: Bool = false
+    var onContentHeightChange: ((CGFloat) -> Void)? = nil
+
+    private static let sizeHandlerName = "lgSizeReporter"
 
     func makeCoordinator() -> Coordinator {
-        Coordinator()
+        Coordinator(onContentHeightChange: onContentHeightChange)
     }
 
     func makeNSView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
         config.defaultWebpagePreferences.allowsContentJavaScript = true
+        config.userContentController.add(
+            WeakSizeScriptMessageHandler(target: context.coordinator),
+            name: Self.sizeHandlerName
+        )
 
-        let webView = WKWebView(frame: .zero, configuration: config)
+        let webView: WKWebView = passthroughVerticalScroll
+            ? ScrollPassthroughWKWebView(frame: .zero, configuration: config)
+            : WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = context.coordinator
         webView.setValue(false, forKey: "drawsBackground")
 
         let document = Self.wrapDocument(raw: htmlOrSVG, language: language, isDark: isDark)
-        context.coordinator.lastLoadedHTML = document
+        context.coordinator.lastRawContent = htmlOrSVG
+        context.coordinator.lastLanguage = language
+        context.coordinator.lastIsDark = isDark
         webView.loadHTMLString(document, baseURL: URL(string: "about:blank"))
         return webView
     }
 
+    static func dismantleNSView(_ webView: WKWebView, coordinator: Coordinator) {
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: sizeHandlerName)
+    }
+
     func updateNSView(_ webView: WKWebView, context: Context) {
-        let document = Self.wrapDocument(raw: htmlOrSVG, language: language, isDark: isDark)
-        guard context.coordinator.lastLoadedHTML != document else {
+        context.coordinator.onContentHeightChange = onContentHeightChange
+        if context.coordinator.lastRawContent == htmlOrSVG,
+           context.coordinator.lastLanguage == language {
+            if context.coordinator.lastIsDark != isDark {
+                context.coordinator.lastIsDark = isDark
+                let themeToken = isDark ? "dark" : "light"
+                webView.evaluateJavaScript(
+                    "window.postMessage({ type: 'APPLY_THEME', theme: '\(themeToken)' }, '*');",
+                    completionHandler: nil
+                )
+            }
             return
         }
-        context.coordinator.lastLoadedHTML = document
+
+        let document = Self.wrapDocument(raw: htmlOrSVG, language: language, isDark: isDark)
+        context.coordinator.lastRawContent = htmlOrSVG
+        context.coordinator.lastLanguage = language
+        context.coordinator.lastIsDark = isDark
         webView.loadHTMLString(document, baseURL: URL(string: "about:blank"))
+    }
+
+    private static func themeBootstrapScript(isDark: Bool) -> String {
+        let initialTheme = isDark ? "\"dark\"" : "\"light\""
+        return """
+        <style data-lg-surface-harmony="true">
+          html, body {
+            background: transparent !important;
+          }
+          :root[data-theme="dark"],
+          :root[data-theme="dark"] body {
+            --body-bg: transparent !important;
+            --lumi-sys-color--surface: rgba(18, 19, 23, 0.56) !important;
+            --lumi-sys-color--surface-dim: rgba(18, 19, 23, 0.52) !important;
+            --lumi-sys-color--surface-bright: rgba(20, 22, 27, 0.58) !important;
+            --lumi-sys-color--surface-container: rgba(18, 19, 23, 0.54) !important;
+            --lumi-sys-color--surface-container-high: rgba(28, 30, 36, 0.68) !important;
+            --lumi-sys-color--stroke-default: rgba(255, 255, 255, 0.08) !important;
+            --surface-dim: rgba(18, 19, 23, 0.52) !important;
+            --surface-bright: rgba(20, 22, 27, 0.58) !important;
+            --surface-container: rgba(18, 19, 23, 0.54) !important;
+            --surface-container-high: rgba(28, 30, 36, 0.68) !important;
+            --stroke-default: rgba(255, 255, 255, 0.08) !important;
+          }
+          :root[data-theme="dark"] .metrics-deck,
+          :root[data-theme="dark"] .chart-panel,
+          :root[data-theme="dark"] .control-deck {
+            border: 0.5px solid rgba(255, 255, 255, 0.08);
+          }
+          :root[data-theme="dark"] .control-deck button:not(.active):not(.is-active):not(.selected):not([aria-pressed="true"]) {
+            background-color: rgba(255, 255, 255, 0.06) !important;
+          }
+          :root[data-theme="light"],
+          :root[data-theme="light"] body {
+            --body-bg: transparent !important;
+            --lumi-sys-color--surface: rgba(246, 247, 250, 0.72) !important;
+            --lumi-sys-color--surface-dim: rgba(243, 245, 249, 0.72) !important;
+            --lumi-sys-color--surface-bright: rgba(255, 255, 255, 0.78) !important;
+            --lumi-sys-color--surface-container: rgba(244, 246, 250, 0.74) !important;
+            --surface-dim: rgba(243, 245, 249, 0.72) !important;
+            --surface-bright: rgba(255, 255, 255, 0.78) !important;
+          }
+          :root[data-theme="light"] .metrics-deck,
+          :root[data-theme="light"] .chart-panel,
+          :root[data-theme="light"] .control-deck {
+            border: 0.5px solid rgba(0, 0, 0, 0.07);
+          }
+        </style>
+        <script data-lg-theme-bridge="true">
+        (function() {
+          function applyTheme(theme) {
+            if (theme !== "dark" && theme !== "light") return;
+            var root = document.documentElement;
+            if (root) {
+              root.dataset.theme = theme;
+              root.style.colorScheme = theme;
+              root.classList.toggle("dark-theme", theme === "dark");
+              root.classList.toggle("light-theme", theme === "light");
+            }
+            if (document.body) {
+              document.body.classList.toggle("dark-theme", theme === "dark");
+              document.body.classList.toggle("light-theme", theme === "light");
+            }
+          }
+          function reportHeight() {
+            try {
+              var b = document.body;
+              var d = document.documentElement;
+              var h = Math.ceil(Math.max(
+                b ? b.scrollHeight : 0,
+                b ? b.offsetHeight : 0,
+                d ? d.offsetHeight : 0
+              ));
+              if (h > 40 && window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.lgSizeReporter) {
+                window.webkit.messageHandlers.lgSizeReporter.postMessage(h);
+              }
+            } catch (_) {}
+          }
+          applyTheme(\(initialTheme));
+          window.addEventListener("DOMContentLoaded", function() {
+            var current = (document.documentElement && document.documentElement.dataset.theme) || \(initialTheme);
+            applyTheme(current);
+            reportHeight();
+            if (typeof ResizeObserver === "function" && document.body) {
+              new ResizeObserver(reportHeight).observe(document.body);
+            }
+          }, { once: true });
+          window.addEventListener("load", function() {
+            reportHeight();
+            setTimeout(reportHeight, 260);
+            setTimeout(reportHeight, 820);
+          });
+          window.addEventListener("message", function(event) {
+            var data = event.data;
+            if (typeof data === "string" && (data === "dark" || data === "light")) {
+              applyTheme(data);
+              return;
+            }
+            if (data && typeof data === "object" && (data.type === "APPLY_THEME" || data.type === "theme-change" || data.type === "theme")) {
+              applyTheme(data.theme || data.mode || (data.dark === true ? "dark" : data.dark === false ? "light" : ""));
+            }
+          });
+        })();
+        </script>
+        """
     }
 
     private static func wrapDocument(raw: String, language: String?, isDark: Bool) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         let lower = trimmed.lowercased()
+        let themeScript = themeBootstrapScript(isDark: isDark)
+
         if lower.hasPrefix("<!doctype html") || lower.hasPrefix("<html") {
-            return raw
+            if let headRange = raw.range(of: #"<head(\s[^>]*)?>"#, options: [.regularExpression, .caseInsensitive]) {
+                var injected = raw
+                injected.insert(contentsOf: "\n\(themeScript)\n", at: headRange.upperBound)
+                return injected
+            }
+            if let htmlRange = raw.range(of: #"<html(\s[^>]*)?>"#, options: [.regularExpression, .caseInsensitive]) {
+                var injected = raw
+                injected.insert(contentsOf: "\n<head>\(themeScript)</head>\n", at: htmlRange.upperBound)
+                return injected
+            }
+            return "<head>\(themeScript)</head>\n\(raw)"
         }
 
         let bg = isDark ? "#16171a" : "#ffffff"
         let fg = isDark ? "#eceef2" : "#181a1f"
+        let themeToken = isDark ? "dark" : "light"
         let isSVG = language == "svg" || lower.hasPrefix("<svg")
 
         if isSVG {
             return """
             <!DOCTYPE html>
-            <html>
+            <html data-theme="\(themeToken)" style="color-scheme: \(themeToken);">
             <head>
             <meta charset="utf-8">
             <meta name="viewport" content="width=device-width, initial-scale=1">
+            \(themeScript)
             <style>
               html, body {
                 margin: 0; padding: 16px; min-height: 100%;
@@ -410,10 +558,11 @@ struct SandboxedHTMLPreviewView: NSViewRepresentable {
 
         return """
         <!DOCTYPE html>
-        <html>
+        <html data-theme="\(themeToken)" style="color-scheme: \(themeToken);">
         <head>
         <meta charset="utf-8">
         <meta name="viewport" content="width=device-width, initial-scale=1">
+        \(themeScript)
         <style>
           html, body {
             margin: 0; padding: 16px;
@@ -428,9 +577,28 @@ struct SandboxedHTMLPreviewView: NSViewRepresentable {
     }
 
     @MainActor
-    final class Coordinator: NSObject, WKNavigationDelegate {
+    final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
 
-        var lastLoadedHTML: String = ""
+        var lastRawContent: String = ""
+        var lastLanguage: String?
+        var lastIsDark: Bool = false
+        var onContentHeightChange: ((CGFloat) -> Void)?
+
+        init(onContentHeightChange: ((CGFloat) -> Void)?) {
+            self.onContentHeightChange = onContentHeightChange
+        }
+
+        func userContentController(
+            _ userContentController: WKUserContentController,
+            didReceive message: WKScriptMessage
+        ) {
+            if let number = message.body as? NSNumber {
+                let height = CGFloat(number.doubleValue)
+                if height > 40 {
+                    onContentHeightChange?(height)
+                }
+            }
+        }
 
         func webView(
             _ webView: WKWebView,
@@ -452,5 +620,28 @@ struct SandboxedHTMLPreviewView: NSViewRepresentable {
             }
             decisionHandler(.cancel)
         }
+    }
+}
+
+private final class WeakSizeScriptMessageHandler: NSObject, WKScriptMessageHandler {
+
+    weak var target: SandboxedHTMLPreviewView.Coordinator?
+
+    init(target: SandboxedHTMLPreviewView.Coordinator) {
+        self.target = target
+    }
+
+    func userContentController(
+        _ userContentController: WKUserContentController,
+        didReceive message: WKScriptMessage
+    ) {
+        target?.userContentController(userContentController, didReceive: message)
+    }
+}
+
+private final class ScrollPassthroughWKWebView: WKWebView {
+
+    override func scrollWheel(with event: NSEvent) {
+        nextResponder?.scrollWheel(with: event)
     }
 }
