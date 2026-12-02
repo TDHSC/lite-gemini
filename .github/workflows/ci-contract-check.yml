@@ -141,16 +141,24 @@ jobs:
           sudo xcode-select -s /Applications/Xcode_27.0.app || sudo xcode-select -s /Applications/Xcode.app
           xcodebuild -version
 
-      - name: Build Full App Target & Verify Live-Smoke CLI Entrypoint
+      # Debug, not Release: this job checks that the app compiles and the
+      # CLI entry point exists. Release adds whole-module optimization
+      # (about 3x slower) and is still built on every release tag by
+      # build.yml before the draft release is created. The only
+      # Release-only code is the #else branch of one constant in
+      # ClassicWebScripts.swift. The index store is only for IDE features,
+      # so it is turned off.
+      - name: Build Full App Target (Debug) & Verify Live-Smoke CLI Entrypoint
         run: |
           DERIVED_DIR="${RUNNER_TEMP}/lg-ci-build"
           trap 'rm -rf "$DERIVED_DIR"' EXIT
           xcodebuild \
             -project LiteGemini.xcodeproj \
             -scheme "Lite Gemini" \
-            -configuration Release \
+            -configuration Debug \
             -derivedDataPath "$DERIVED_DIR" \
             ONLY_ACTIVE_ARCH=YES \
             CODE_SIGNING_ALLOWED=NO \
+            COMPILER_INDEX_STORE_ENABLE=NO \
             build
-          "$DERIVED_DIR/Build/Products/Release/Lite Gemini.app/Contents/MacOS/Lite Gemini" --live-smoke --help
+          "$DERIVED_DIR/Build/Products/Debug/Lite Gemini.app/Contents/MacOS/Lite Gemini" --live-smoke --help
