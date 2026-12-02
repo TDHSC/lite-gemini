@@ -24,56 +24,31 @@ nonisolated struct CachedConversationSearchMatch: Identifiable, Equatable, Hasha
         self.snippet = snippet
         self.updatedAt = updatedAt
     }
-
-    init(
-        conversationId: String,
-        title: String,
-        snippet: String? = nil,
-        updatedAt: Date
-    ) {
-        self.init(
-            id: conversationId,
-            conversationId: conversationId,
-            title: title,
-            snippet: snippet,
-            updatedAt: updatedAt
-        )
-    }
 }
 
 // MARK: - SWRConversationCache Local Search
 
 extension SWRConversationCache {
 
-    /// Searches cached conversations and turn payloads for `accountKey` without mutating LRU metadata.
+    /// Searches cached conversations and turn payloads for `accountScopeId` without mutating LRU metadata.
     ///
     /// Matches conversation titles and decoded turn `userPrompt` / `assistantMarkdown` payloads
     /// case-insensitively, extracts a centered ~120-character single-line snippet when turn content
     /// matches, and sorts title matches ahead of body-only matches ordered by `updatedAt` descending.
-    func searchConversations(
-        accountKey: String,
-        query: String,
-        limit: Int = 20
-    ) -> [CachedConversationSearchMatch] {
-        Self.searchCachedConversations(
-            in: baseDirectory,
-            accountScopeId: accountKey,
-            query: query,
-            limit: limit
-        )
-    }
-
-    /// Account-scope convenience overload accepting an optional `accountScopeId`.
+    /// When `recentConversations` is supplied, it is reused directly instead of re-reading `recent.json`.
     func searchConversations(
         accountScopeId: String?,
         query: String,
-        limit: Int = 20
+        limit: Int = 20,
+        recentConversations: [ConversationSummary]? = nil
     ) -> [CachedConversationSearchMatch] {
-        Self.searchCachedConversations(
-            in: baseDirectory,
-            accountScopeId: accountScopeId,
+        Self.performSearch(
+            scopeDirectory: accountDirectory(for: accountScopeId),
             query: query,
-            limit: limit
+            limit: limit,
+            recentConversations: recentConversations,
+            decoder: decoder,
+            fileManager: fileManager
         )
     }
 
@@ -84,36 +59,62 @@ extension SWRConversationCache {
         accountScopeId: String?,
         query: String,
         limit: Int = 20,
+        recentConversations: [ConversationSummary]? = nil,
         fileManager: FileManager = .default
+    ) -> [CachedConversationSearchMatch] {
+        performSearch(
+            scopeDirectory: accountDirectory(in: baseDirectory, for: accountScopeId),
+            query: query,
+            limit: limit,
+            recentConversations: recentConversations,
+            decoder: makeDecoder(),
+            fileManager: fileManager
+        )
+    }
+
+    private nonisolated static func performSearch(
+        scopeDirectory: URL?,
+        query: String,
+        limit: Int,
+        recentConversations: [ConversationSummary]?,
+        decoder: JSONDecoder,
+        fileManager: FileManager
     ) -> [CachedConversationSearchMatch] {
         let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedQuery.isEmpty, limit > 0 else {
             return []
         }
 
-        guard let rawScope = accountScopeId?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !rawScope.isEmpty else {
+        let scopeDirExists = scopeDirectory.map { fileManager.fileExists(atPath: $0.path) } ?? false
+        guard scopeDirExists || (recentConversations?.isEmpty == false) else {
             return []
         }
 
-        let scopeDir = baseDirectory.appendingPathComponent(
-            sanitizeFilenameComponent(rawScope),
-            isDirectory: true
-        )
-        guard fileManager.fileExists(atPath: scopeDir.path) else {
-            return []
-        }
-
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .secondsSince1970
-
-        var recentById: [String: ConversationSummary] = [:]
-        let recentURL = scopeDir.appendingPathComponent("recent.json", isDirectory: false)
-        if let recentData = try? Data(contentsOf: recentURL),
-           let summaries = try? decoder.decode([ConversationSummary].self, from: recentData) {
-            for summary in summaries {
-                recentById[summary.id] = summary
+        var recentByLookupKey: [String: ConversationSummary] = [:]
+        let resolvedRecentSummaries: [ConversationSummary]
+        if let recentConversations {
+            resolvedRecentSummaries = recentConversations
+        } else if scopeDirExists, let scopeDir = scopeDirectory {
+            let recentURL = scopeDir.appendingPathComponent("recent.json", isDirectory: false)
+            if let recentData = try? Data(contentsOf: recentURL),
+               let summaries = try? decoder.decode([ConversationSummary].self, from: recentData) {
+                resolvedRecentSummaries = summaries
+            } else {
+                resolvedRecentSummaries = []
             }
+        } else {
+            resolvedRecentSummaries = []
+        }
+
+        for summary in resolvedRecentSummaries {
+            let lookupKey = normalizedConversationLookupKey(summary.id)
+            guard !lookupKey.isEmpty else {
+                continue
+            }
+            if let existing = recentByLookupKey[lookupKey], existing.updatedAt >= summary.updatedAt {
+                continue
+            }
+            recentByLookupKey[lookupKey] = summary
         }
 
         struct RankedCandidate {
@@ -122,14 +123,15 @@ extension SWRConversationCache {
         }
 
         var candidates: [RankedCandidate] = []
-        var seenConversationIds: Set<String> = []
+        var seenLookupKeys: Set<String> = []
 
-        let conversationsDir = scopeDir.appendingPathComponent("conversations", isDirectory: true)
-        if let fileURLs = try? fileManager.contentsOfDirectory(
-            at: conversationsDir,
-            includingPropertiesForKeys: nil,
-            options: [.skipsHiddenFiles]
-        ) {
+        if scopeDirExists,
+           let scopeDir = scopeDirectory,
+           let fileURLs = try? fileManager.contentsOfDirectory(
+               at: conversationsDirectory(in: scopeDir),
+               includingPropertiesForKeys: nil,
+               options: [.skipsHiddenFiles]
+           ) {
             for fileURL in fileURLs where fileURL.pathExtension.lowercased() == "json" {
                 guard let data = try? Data(contentsOf: fileURL),
                       let snapshot = try? decoder.decode(ConversationSnapshot.self, from: data),
@@ -138,9 +140,12 @@ extension SWRConversationCache {
                 }
 
                 let convId = snapshot.conversationId
-                seenConversationIds.insert(convId)
+                let lookupKey = normalizedConversationLookupKey(convId)
+                guard !lookupKey.isEmpty, seenLookupKeys.insert(lookupKey).inserted else {
+                    continue
+                }
 
-                let recentSummary = recentById[convId]
+                let recentSummary = recentByLookupKey[lookupKey]
                 let resolvedTitle = resolvedConversationTitle(
                     primary: snapshot.title,
                     fallback: recentSummary?.title
@@ -172,7 +177,7 @@ extension SWRConversationCache {
             }
         }
 
-        for summary in recentById.values where !seenConversationIds.contains(summary.id) {
+        for (lookupKey, summary) in recentByLookupKey where !seenLookupKeys.contains(lookupKey) {
             let resolvedTitle = resolvedConversationTitle(primary: summary.title, fallback: nil)
             guard resolvedTitle.range(of: trimmedQuery, options: .caseInsensitive) != nil else {
                 continue

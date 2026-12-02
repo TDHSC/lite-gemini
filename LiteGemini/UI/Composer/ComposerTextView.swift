@@ -407,6 +407,156 @@ nonisolated struct ComposerWrapCalculator: Equatable, Sendable {
     }
 }
 
+// MARK: - PromptEditorConfiguration
+
+/// Visual and behavioral configuration shared across `ComposerTextView` hosts
+/// (Main/Quick `AdaptiveComposerView` and compact `BtwPopoverPanelView`).
+@MainActor
+struct PromptEditorConfiguration: Equatable {
+
+    let font: NSFont
+    let lineSpacing: CGFloat
+    let singleLineHeight: CGFloat
+    let maxVisibleHeight: CGFloat
+    let verticalTextInset: CGFloat
+    let tracksScrollFade: Bool
+    let tracksSingleRowWrap: Bool
+    let supportsAttachmentPasteAndDrop: Bool
+
+    /// Standard 1-to-7 line native composer configuration (`14pt` body, scroll-fade & wrap tracking, attachments).
+    static let composer = PromptEditorConfiguration(
+        font: .systemFont(ofSize: 14, weight: .regular),
+        lineSpacing: 4,
+        singleLineHeight: 22,
+        maxVisibleHeight: 154,
+        verticalTextInset: 2,
+        tracksScrollFade: true,
+        tracksSingleRowWrap: true,
+        supportsAttachmentPasteAndDrop: true
+    )
+
+    /// Compact side-question editor configuration used inside `BtwPopoverPanelView`.
+    static let btwCompact = PromptEditorConfiguration(
+        font: .systemFont(ofSize: 13, weight: .regular),
+        lineSpacing: 3,
+        singleLineHeight: 20,
+        maxVisibleHeight: 80,
+        verticalTextInset: 2,
+        tracksScrollFade: false,
+        tracksSingleRowWrap: false,
+        supportsAttachmentPasteAndDrop: false
+    )
+}
+
+// MARK: - ComposerFocusPolicy
+
+/// Evaluates whether a composer `NSTextView` should claim first responder in its hosting `NSWindow`
+/// without stealing focus from modal sheets, child popovers, or other editable text inputs.
+enum ComposerFocusPolicy {
+
+    /// Returns `true` when `responder` is an editable text control other than `targetTextView`
+    /// (such as `BtwPopoverPanelView`'s editor or `ConversationSearchModalView`'s field editor).
+    static func isAnotherEditableTextInput(
+        _ responder: NSResponder?,
+        excluding targetTextView: NSTextView
+    ) -> Bool {
+        guard let responder, responder !== targetTextView else {
+            return false
+        }
+        if let textView = responder as? NSTextView {
+            return textView.isEditable
+        }
+        if let textField = responder as? NSTextField {
+            return textField.isEditable
+        }
+        return false
+    }
+
+    /// Returns `true` when `window` currently has an active sheet, modal panel, or key child popover
+    /// that must retain keyboard focus.
+    static func hasBlockingModalOrChildWindow(
+        in window: NSWindow,
+        modalWindow: NSWindow? = NSApp?.modalWindow
+    ) -> Bool {
+        if window.attachedSheet != nil {
+            return true
+        }
+        if let modalWindow, modalWindow !== window {
+            return true
+        }
+        if let childWindows = window.childWindows,
+           childWindows.contains(where: { $0.isVisible && $0.isKeyWindow }) {
+            return true
+        }
+        return false
+    }
+
+    /// Pure, window-server-free focus evaluator shared by runtime focus checks and headless tests.
+    nonisolated static func shouldFocus(
+        isEditable: Bool,
+        isHidden: Bool,
+        isWindowMiniaturized: Bool,
+        hasBlockingModalOrChild: Bool,
+        hasDifferentActiveKeyWindow: Bool,
+        forced: Bool,
+        allowsAutoFocus: Bool,
+        isWindowVisible: Bool,
+        isWindowKey: Bool,
+        firstResponderIsAnotherEditableInput: Bool
+    ) -> Bool {
+        guard isEditable, !isHidden else {
+            return false
+        }
+        guard !isWindowMiniaturized else {
+            return false
+        }
+        guard !hasBlockingModalOrChild else {
+            return false
+        }
+        guard !hasDifferentActiveKeyWindow else {
+            return false
+        }
+
+        if forced {
+            return true
+        }
+
+        guard allowsAutoFocus, isWindowVisible, isWindowKey else {
+            return false
+        }
+        guard !firstResponderIsAnotherEditableInput else {
+            return false
+        }
+        return true
+    }
+
+    /// Evaluates whether `textView` should become first responder in `window`.
+    static func shouldFocus(
+        textView: NSTextView,
+        in window: NSWindow,
+        forced: Bool,
+        allowsAutoFocus: Bool,
+        activeKeyWindow: NSWindow? = NSApp?.keyWindow,
+        modalWindow: NSWindow? = NSApp?.modalWindow
+    ) -> Bool {
+        shouldFocus(
+            isEditable: textView.isEditable,
+            isHidden: textView.isHiddenOrHasHiddenAncestor,
+            isWindowMiniaturized: window.isMiniaturized,
+            hasBlockingModalOrChild: hasBlockingModalOrChildWindow(in: window, modalWindow: modalWindow),
+            hasDifferentActiveKeyWindow: activeKeyWindow != nil && activeKeyWindow !== window,
+            forced: forced,
+            allowsAutoFocus: allowsAutoFocus,
+            isWindowVisible: window.isVisible,
+            isWindowKey: window.isKeyWindow,
+            firstResponderIsAnotherEditableInput: isAnotherEditableTextInput(
+                window.firstResponder,
+                excluding: textView
+            )
+        )
+    }
+}
+
 // MARK: - ComposerNSTextView
 
 /// AppKit `NSTextView` subclass powering Lite Gemini's native composer with synchronous CJK IME
@@ -437,9 +587,45 @@ class ComposerNSTextView: NSTextView {
     /// Invoked when the text view gains or resigns first-responder focus.
     var onFocusChanged: ((Bool) -> Void)?
 
+    /// Invoked when IME marked-text composition starts, updates, or ends.
+    var onMarkedTextChanged: ((Bool) -> Void)?
+
+    /// Invoked when the text view attaches to or detaches from a hosting `NSWindow`.
+    var onWindowChanged: ((NSWindow?) -> Void)?
+
+    /// Controls whether clipboard paste and drag-and-drop intercept file/image attachments.
+    var allowsAttachmentPasteAndDrop: Bool = true {
+        didSet {
+            guard allowsAttachmentPasteAndDrop != oldValue else {
+                return
+            }
+            if allowsAttachmentPasteAndDrop {
+                registerForDraggedTypes([.fileURL, .png, .tiff, .string])
+            } else {
+                unregisterDraggedTypes()
+            }
+        }
+    }
+
     /// Injectable modifier-flags provider allowing deterministic headless `Shift+Return` testing.
     var currentModifierFlagsProvider: () -> NSEvent.ModifierFlags = {
         NSApp?.currentEvent?.modifierFlags ?? NSEvent.modifierFlags
+    }
+
+    // MARK: - IME State
+
+    /// Guards nested `setMarkedText` / `insertText` invocations inside `unmarkText()` so intermediate
+    /// empty-marked states never flicker before committed text is inserted.
+    private var markedTextMutationDepth: Int = 0
+    private var lastReportedHasMarkedText: Bool = false
+
+    /// Whether the text view currently displays non-empty IME pre-edit (marked) text.
+    var hasVisibleMarkedText: Bool {
+        guard hasMarkedText() else {
+            return false
+        }
+        let range = markedRange()
+        return range.location != NSNotFound && range.length > 0
     }
 
     // MARK: - Initialization
@@ -491,6 +677,7 @@ class ComposerNSTextView: NSTextView {
         let resigned = super.resignFirstResponder()
         if resigned {
             onFocusChanged?(false)
+            syncMarkedTextStateIfChanged()
         }
         return resigned
     }
@@ -499,7 +686,48 @@ class ComposerNSTextView: NSTextView {
         super.viewDidMoveToWindow()
         if window == nil {
             onFocusChanged?(false)
+            syncMarkedTextStateIfChanged()
         }
+        onWindowChanged?(window)
+    }
+
+    override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        markedTextMutationDepth += 1
+        super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
+        markedTextMutationDepth -= 1
+        if markedTextMutationDepth == 0 {
+            let hasMarked = hasVisibleMarkedText
+            lastReportedHasMarkedText = hasMarked
+            onMarkedTextChanged?(hasMarked)
+        }
+    }
+
+    override func unmarkText() {
+        markedTextMutationDepth += 1
+        super.unmarkText()
+        markedTextMutationDepth -= 1
+        if markedTextMutationDepth == 0 {
+            syncMarkedTextStateIfChanged()
+        }
+    }
+
+    override func insertText(_ string: Any, replacementRange: NSRange) {
+        markedTextMutationDepth += 1
+        super.insertText(string, replacementRange: replacementRange)
+        markedTextMutationDepth -= 1
+        if markedTextMutationDepth == 0 {
+            syncMarkedTextStateIfChanged()
+        }
+    }
+
+    /// Synchronizes `lastReportedHasMarkedText` and notifies `onMarkedTextChanged` only on transitions.
+    func syncMarkedTextStateIfChanged() {
+        let hasMarked = hasVisibleMarkedText
+        guard hasMarked != lastReportedHasMarkedText else {
+            return
+        }
+        lastReportedHasMarkedText = hasMarked
+        onMarkedTextChanged?(hasMarked)
     }
 
     // MARK: - Key Command & IME Routing
@@ -524,8 +752,8 @@ class ComposerNSTextView: NSTextView {
         }
 
         if commandSelector == #selector(NSResponder.moveUp(_:)) {
-            if !composing && string.isEmpty {
-                onEditLastTurn?()
+            if !composing && string.isEmpty, let onEditLastTurn {
+                onEditLastTurn()
                 return
             }
             super.doCommand(by: commandSelector)
@@ -551,6 +779,7 @@ class ComposerNSTextView: NSTextView {
         // Ensure Cmd+V stays enabled when the clipboard carries only screenshot/image or file payloads.
         if item.action == #selector(paste(_:)),
            isEditable,
+           allowsAttachmentPasteAndDrop,
            PasteboardAttachmentClassifier.canReadSupportedAttachment(from: .general) {
             return true
         }
@@ -567,6 +796,10 @@ class ComposerNSTextView: NSTextView {
     /// `fallbackToSuper` for plain text. Returns `true` when attachment payload was intercepted.
     @discardableResult
     func handlePaste(from pasteboard: NSPasteboard, fallbackToSuper: (() -> Void)? = nil) -> Bool {
+        guard allowsAttachmentPasteAndDrop else {
+            fallbackToSuper?()
+            return false
+        }
         let result = PasteboardAttachmentClassifier.classifyPasteboard(pasteboard)
         if result.hasAttachmentPayload {
             dispatchClassification(result)
@@ -579,7 +812,8 @@ class ComposerNSTextView: NSTextView {
     // MARK: - NSDraggingDestination
 
     override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
-        if PasteboardAttachmentClassifier.canReadSupportedAttachment(from: sender.draggingPasteboard) {
+        if allowsAttachmentPasteAndDrop,
+           PasteboardAttachmentClassifier.canReadSupportedAttachment(from: sender.draggingPasteboard) {
             onDragTargetingChanged?(true)
             return .copy
         }
@@ -587,7 +821,8 @@ class ComposerNSTextView: NSTextView {
     }
 
     override func draggingUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation {
-        if PasteboardAttachmentClassifier.canReadSupportedAttachment(from: sender.draggingPasteboard) {
+        if allowsAttachmentPasteAndDrop,
+           PasteboardAttachmentClassifier.canReadSupportedAttachment(from: sender.draggingPasteboard) {
             return .copy
         }
         return super.draggingUpdated(sender)
@@ -599,7 +834,8 @@ class ComposerNSTextView: NSTextView {
     }
 
     override func prepareForDragOperation(_ sender: any NSDraggingInfo) -> Bool {
-        if PasteboardAttachmentClassifier.canReadSupportedAttachment(from: sender.draggingPasteboard) {
+        if allowsAttachmentPasteAndDrop,
+           PasteboardAttachmentClassifier.canReadSupportedAttachment(from: sender.draggingPasteboard) {
             return true
         }
         return super.prepareForDragOperation(sender)
@@ -607,10 +843,12 @@ class ComposerNSTextView: NSTextView {
 
     override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
         onDragTargetingChanged?(false)
-        let result = PasteboardAttachmentClassifier.classifyPasteboard(sender.draggingPasteboard)
-        if result.hasAttachmentPayload {
-            dispatchClassification(result)
-            return true
+        if allowsAttachmentPasteAndDrop {
+            let result = PasteboardAttachmentClassifier.classifyPasteboard(sender.draggingPasteboard)
+            if result.hasAttachmentPayload {
+                dispatchClassification(result)
+                return true
+            }
         }
         return super.performDragOperation(sender)
     }
@@ -635,26 +873,27 @@ class ComposerNSTextView: NSTextView {
 // MARK: - ComposerTextView
 
 /// SwiftUI `NSViewRepresentable` wrapping `ComposerNSTextView` inside a borderless `NSScrollView`
-/// with 1-to-7 line auto-sizing, scroll-offset tracking for top fade masks, single-row wrap
-/// hysteresis reporting, and programmatic focus triggers.
+/// with configurable line metrics (`PromptEditorConfiguration`), auto-sizing, optional scroll-fade
+/// and single-row wrap hysteresis tracking, and programmatic focus triggers.
 struct ComposerTextView: NSViewRepresentable {
 
     // MARK: - Layout Constants
 
-    /// Single-line text editor height (`~22pt`).
-    static let singleLineHeight: CGFloat = 22
+    /// Single-line text editor height for the standard composer (`~22pt`).
+    static var singleLineHeight: CGFloat { PromptEditorConfiguration.composer.singleLineHeight }
     /// Maximum visible text editor height before internal vertical scrolling (`7 lines × 22pt`).
-    static let maxVisibleHeight: CGFloat = 154
+    static var maxVisibleHeight: CGFloat { PromptEditorConfiguration.composer.maxVisibleHeight }
     /// Top and bottom text container inset centering a single 14pt line inside `22pt`.
-    static let verticalTextInset: CGFloat = 2
+    static var verticalTextInset: CGFloat { PromptEditorConfiguration.composer.verticalTextInset }
     /// Inter-line spacing matching `22pt` vertical cadence across Latin and CJK glyphs.
-    static let lineSpacing: CGFloat = 4
+    static var lineSpacing: CGFloat { PromptEditorConfiguration.composer.lineSpacing }
     /// Native composer body font shared with hysteresis width calculation.
-    static let composerFont: NSFont = .systemFont(ofSize: 14, weight: .regular)
+    static var composerFont: NSFont { PromptEditorConfiguration.composer.font }
 
     // MARK: - Properties
 
     @Binding var text: String
+    @Binding var hasMarkedText: Bool
     @Binding var measuredHeight: CGFloat
     @Binding var wrapsSingleRow: Bool
     @Binding var isScrolledDown: Bool
@@ -662,13 +901,53 @@ struct ComposerTextView: NSViewRepresentable {
     let singleRowAvailableWidth: CGFloat
     let focusTrigger: Int
     let isEditable: Bool
+    let configuration: PromptEditorConfiguration
+    let shouldAutoFocusOnWindowKey: () -> Bool
     let onSubmit: () -> Void
-    let onEditLastTurn: () -> Void
+    let onEditLastTurn: (() -> Void)?
     let onCancelContext: () -> Void
-    let onAttachmentsAdded: ([StagedAttachment]) -> Void
-    let onDirectoryDropped: () -> Void
-    let onDragTargetingChanged: (Bool) -> Void
-    var onFocusChanged: ((Bool) -> Void)? = nil
+    let onAttachmentsAdded: (([StagedAttachment]) -> Void)?
+    let onDirectoryDropped: (() -> Void)?
+    let onDragTargetingChanged: ((Bool) -> Void)?
+    let onFocusChanged: ((Bool) -> Void)?
+
+    init(
+        text: Binding<String>,
+        hasMarkedText: Binding<Bool> = .constant(false),
+        measuredHeight: Binding<CGFloat>,
+        wrapsSingleRow: Binding<Bool> = .constant(false),
+        isScrolledDown: Binding<Bool> = .constant(false),
+        singleRowAvailableWidth: CGFloat = 0,
+        focusTrigger: Int,
+        isEditable: Bool = true,
+        configuration: PromptEditorConfiguration = .composer,
+        shouldAutoFocusOnWindowKey: @escaping () -> Bool = { true },
+        onSubmit: @escaping () -> Void,
+        onEditLastTurn: (() -> Void)? = nil,
+        onCancelContext: @escaping () -> Void,
+        onAttachmentsAdded: (([StagedAttachment]) -> Void)? = nil,
+        onDirectoryDropped: (() -> Void)? = nil,
+        onDragTargetingChanged: ((Bool) -> Void)? = nil,
+        onFocusChanged: ((Bool) -> Void)? = nil
+    ) {
+        self._text = text
+        self._hasMarkedText = hasMarkedText
+        self._measuredHeight = measuredHeight
+        self._wrapsSingleRow = wrapsSingleRow
+        self._isScrolledDown = isScrolledDown
+        self.singleRowAvailableWidth = singleRowAvailableWidth
+        self.focusTrigger = focusTrigger
+        self.isEditable = isEditable
+        self.configuration = configuration
+        self.shouldAutoFocusOnWindowKey = shouldAutoFocusOnWindowKey
+        self.onSubmit = onSubmit
+        self.onEditLastTurn = onEditLastTurn
+        self.onCancelContext = onCancelContext
+        self.onAttachmentsAdded = onAttachmentsAdded
+        self.onDirectoryDropped = onDirectoryDropped
+        self.onDragTargetingChanged = onDragTargetingChanged
+        self.onFocusChanged = onFocusChanged
+    }
 
     // MARK: - NSViewRepresentable
 
@@ -684,7 +963,7 @@ struct ComposerTextView: NSViewRepresentable {
         scrollView.hasHorizontalScroller = false
         scrollView.autohidesScrollers = true
         scrollView.scrollerStyle = .overlay
-        scrollView.contentView.postsBoundsChangedNotifications = true
+        scrollView.contentView.postsBoundsChangedNotifications = configuration.tracksScrollFade
 
         let textStorage = NSTextStorage()
         let layoutManager = NSLayoutManager()
@@ -698,23 +977,29 @@ struct ComposerTextView: NSViewRepresentable {
         layoutManager.addTextContainer(textContainer)
 
         let textView = ComposerNSTextView(frame: .zero, textContainer: textContainer)
-        textView.delegate = context.coordinator
-        textView.minSize = NSSize(width: 0, height: Self.singleLineHeight)
+        let coordinator = context.coordinator
+        coordinator.isUpdatingFromSwiftUI = true
+        defer { coordinator.isUpdatingFromSwiftUI = false }
+
+        textView.delegate = coordinator
+        textView.minSize = NSSize(width: 0, height: configuration.singleLineHeight)
         textView.maxSize = NSSize(
             width: CGFloat.greatestFiniteMagnitude,
             height: CGFloat.greatestFiniteMagnitude
         )
         textView.autoresizingMask = [.width]
+        textView.textContainerInset = NSSize(width: 0, height: configuration.verticalTextInset)
+        textView.allowsAttachmentPasteAndDrop = configuration.supportsAttachmentPasteAndDrop
 
         let paragraphStyle = NSMutableParagraphStyle()
-        paragraphStyle.lineSpacing = Self.lineSpacing
+        paragraphStyle.lineSpacing = configuration.lineSpacing
 
-        textView.font = Self.composerFont
+        textView.font = configuration.font
         textView.defaultParagraphStyle = paragraphStyle
         textView.textColor = .labelColor
         textView.insertionPointColor = .labelColor
         textView.typingAttributes = [
-            .font: Self.composerFont,
+            .font: configuration.font,
             .foregroundColor: NSColor.labelColor,
             .paragraphStyle: paragraphStyle
         ]
@@ -724,17 +1009,18 @@ struct ComposerTextView: NSViewRepresentable {
 
         scrollView.documentView = textView
 
-        context.coordinator.scrollView = scrollView
-        context.coordinator.textView = textView
-        context.coordinator.bindCallbacks(on: textView)
-        context.coordinator.registerScrollObserver(for: scrollView)
+        coordinator.scrollView = scrollView
+        coordinator.textView = textView
+        coordinator.bindCallbacks(on: textView)
+        coordinator.registerScrollObserver(for: scrollView)
+        coordinator.handleWindowChanged(textView.window)
 
         if focusTrigger > 0 {
-            context.coordinator.lastHandledFocusTrigger = focusTrigger
-            context.coordinator.focusTextViewAsync()
+            coordinator.lastHandledFocusTrigger = focusTrigger
+            coordinator.requestFocus()
         }
 
-        context.coordinator.scheduleMetricsSync()
+        coordinator.scheduleMetricsSync()
         return scrollView
     }
 
@@ -746,36 +1032,56 @@ struct ComposerTextView: NSViewRepresentable {
             return
         }
 
+        coordinator.isUpdatingFromSwiftUI = true
+        defer { coordinator.isUpdatingFromSwiftUI = false }
+
         coordinator.bindCallbacks(on: textView)
 
         if textView.isEditable != isEditable {
             textView.isEditable = isEditable
         }
+        if textView.allowsAttachmentPasteAndDrop != configuration.supportsAttachmentPasteAndDrop {
+            textView.allowsAttachmentPasteAndDrop = configuration.supportsAttachmentPasteAndDrop
+        }
 
-        // Preserve active IME marked text unless the draft was externally cleared (e.g., on send/cancel).
+        // Preserve active IME marked text unless the draft changed externally (send/cancel/edit/Btw).
         let isComposing = textView.hasMarkedText()
         if textView.string != text {
             if !isComposing {
                 textView.string = text
                 let endLocation = (text as NSString).length
                 textView.setSelectedRange(NSRange(location: endLocation, length: 0))
-            } else if text.isEmpty && !coordinator.lastReportedText.isEmpty {
+                coordinator.lastReportedText = text
+            } else if text != coordinator.lastReportedText {
                 textView.unmarkText()
-                textView.string = ""
+                textView.string = text
+                let endLocation = (text as NSString).length
+                textView.setSelectedRange(NSRange(location: endLocation, length: 0))
+                coordinator.lastReportedText = text
             }
-            coordinator.lastReportedText = text
         }
 
         if focusTrigger != coordinator.lastHandledFocusTrigger {
             coordinator.lastHandledFocusTrigger = focusTrigger
-            coordinator.focusTextViewAsync()
+            coordinator.requestFocus()
         }
 
         coordinator.scheduleMetricsSync()
     }
 
     static func dismantleNSView(_ scrollView: NSScrollView, coordinator: Coordinator) {
-        coordinator.unregisterScrollObserver()
+        if let textView = coordinator.textView {
+            textView.onSubmit = nil
+            textView.onEditLastTurn = nil
+            textView.onCancelContext = nil
+            textView.onAttachmentsAdded = nil
+            textView.onDirectoryDropped = nil
+            textView.onDragTargetingChanged = nil
+            textView.onFocusChanged = nil
+            textView.onMarkedTextChanged = nil
+            textView.onWindowChanged = nil
+        }
+        coordinator.unregisterObservers()
     }
 
     // MARK: - Coordinator
@@ -788,7 +1094,11 @@ struct ComposerTextView: NSViewRepresentable {
         weak var textView: ComposerNSTextView?
         var lastHandledFocusTrigger: Int = 0
         var lastReportedText: String
-        private var isMetricsSyncScheduled = false
+        var isUpdatingFromSwiftUI: Bool = false
+        private var pendingFocusRequest: Bool = false
+        private var isFocusAttemptScheduled: Bool = false
+        private var isMetricsSyncScheduled: Bool = false
+        private weak var observedWindow: NSWindow?
 
         init(parent: ComposerTextView) {
             self.parent = parent
@@ -799,33 +1109,60 @@ struct ComposerTextView: NSViewRepresentable {
             textView.onSubmit = { [weak self] in
                 self?.parent.onSubmit()
             }
-            textView.onEditLastTurn = { [weak self] in
-                self?.parent.onEditLastTurn()
-            }
             textView.onCancelContext = { [weak self] in
                 self?.parent.onCancelContext()
             }
-            textView.onAttachmentsAdded = { [weak self] attachments in
-                self?.parent.onAttachmentsAdded(attachments)
+            textView.onEditLastTurn = parent.onEditLastTurn == nil ? nil : { [weak self] in
+                self?.parent.onEditLastTurn?()
             }
-            textView.onDirectoryDropped = { [weak self] in
-                self?.parent.onDirectoryDropped()
+            textView.onAttachmentsAdded = parent.onAttachmentsAdded == nil ? nil : { [weak self] attachments in
+                self?.parent.onAttachmentsAdded?(attachments)
             }
-            textView.onDragTargetingChanged = { [weak self] targeted in
-                self?.parent.onDragTargetingChanged(targeted)
+            textView.onDirectoryDropped = parent.onDirectoryDropped == nil ? nil : { [weak self] in
+                self?.parent.onDirectoryDropped?()
             }
-            textView.onFocusChanged = { [weak self] focused in
-                self?.parent.onFocusChanged?(focused)
+            textView.onDragTargetingChanged = parent.onDragTargetingChanged == nil ? nil : { [weak self] targeted in
+                self?.parent.onDragTargetingChanged?(targeted)
+            }
+            textView.onFocusChanged = parent.onFocusChanged == nil ? nil : { [weak self] focused in
+                guard let self else {
+                    return
+                }
+                if self.isUpdatingFromSwiftUI || self.textView?.window == nil {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.parent.onFocusChanged?(focused)
+                    }
+                    return
+                }
+                self.parent.onFocusChanged?(focused)
+            }
+            textView.onMarkedTextChanged = { [weak self] hasMarked in
+                guard let self else {
+                    return
+                }
+                if self.isUpdatingFromSwiftUI || self.textView?.window == nil {
+                    self.scheduleMetricsSync()
+                    return
+                }
+                if self.parent.hasMarkedText != hasMarked {
+                    self.parent.hasMarkedText = hasMarked
+                }
+                self.syncMetricsImmediately()
+            }
+            textView.onWindowChanged = { [weak self] window in
+                self?.handleWindowChanged(window)
             }
         }
 
         func registerScrollObserver(for scrollView: NSScrollView) {
-            NotificationCenter.default.addObserver(
-                self,
-                selector: #selector(clipViewBoundsDidChange(_:)),
-                name: NSView.boundsDidChangeNotification,
-                object: scrollView.contentView
-            )
+            if parent.configuration.tracksScrollFade {
+                NotificationCenter.default.addObserver(
+                    self,
+                    selector: #selector(clipViewBoundsDidChange(_:)),
+                    name: NSView.boundsDidChangeNotification,
+                    object: scrollView.contentView
+                )
+            }
             NotificationCenter.default.addObserver(
                 self,
                 selector: #selector(scrollViewFrameDidChange(_:)),
@@ -835,26 +1172,97 @@ struct ComposerTextView: NSViewRepresentable {
             scrollView.postsFrameChangedNotifications = true
         }
 
-        func unregisterScrollObserver() {
+        func unregisterObservers() {
+            observedWindow = nil
             NotificationCenter.default.removeObserver(self)
         }
 
-        func focusTextViewAsync() {
+        func handleWindowChanged(_ window: NSWindow?) {
+            if observedWindow !== window {
+                if let previousWindow = observedWindow {
+                    NotificationCenter.default.removeObserver(
+                        self,
+                        name: NSWindow.didBecomeKeyNotification,
+                        object: previousWindow
+                    )
+                    NotificationCenter.default.removeObserver(
+                        self,
+                        name: NSWindow.didDeminiaturizeNotification,
+                        object: previousWindow
+                    )
+                }
+                observedWindow = window
+                if let window {
+                    NotificationCenter.default.addObserver(
+                        self,
+                        selector: #selector(windowDidBecomeKey(_:)),
+                        name: NSWindow.didBecomeKeyNotification,
+                        object: window
+                    )
+                    NotificationCenter.default.addObserver(
+                        self,
+                        selector: #selector(windowDidDeminiaturize(_:)),
+                        name: NSWindow.didDeminiaturizeNotification,
+                        object: window
+                    )
+                }
+            }
+
+            if window != nil {
+                scheduleFocusAttempt()
+            }
+        }
+
+        func requestFocus() {
+            pendingFocusRequest = true
+            scheduleFocusAttempt()
+        }
+
+        func scheduleFocusAttempt() {
+            guard !isFocusAttemptScheduled else {
+                return
+            }
+            isFocusAttemptScheduled = true
             DispatchQueue.main.async { [weak self] in
-                guard let textView = self?.textView,
-                      let window = textView.window else {
+                guard let self else {
                     return
                 }
-                if window.firstResponder !== textView {
-                    window.makeFirstResponder(textView)
+                self.isFocusAttemptScheduled = false
+                self.attemptFocusIfReady(forced: self.pendingFocusRequest)
+            }
+        }
+
+        func attemptFocusIfReady(forced: Bool) {
+            guard let textView, let window = textView.window else {
+                return
+            }
+
+            let allowsAutoFocus = parent.shouldAutoFocusOnWindowKey()
+            guard ComposerFocusPolicy.shouldFocus(
+                textView: textView,
+                in: window,
+                forced: forced,
+                allowsAutoFocus: allowsAutoFocus
+            ) else {
+                if forced && ComposerFocusPolicy.hasBlockingModalOrChildWindow(in: window) {
+                    pendingFocusRequest = false
                 }
+                return
+            }
+
+            if window.firstResponder !== textView {
+                window.makeFirstResponder(textView)
+            }
+
+            if window.firstResponder === textView && window.isKeyWindow {
+                pendingFocusRequest = false
             }
         }
 
         // MARK: - NSTextViewDelegate
 
         func textDidChange(_ notification: Notification) {
-            guard let textView else {
+            guard !isUpdatingFromSwiftUI, let textView else {
                 return
             }
 
@@ -863,11 +1271,27 @@ struct ComposerTextView: NSViewRepresentable {
             if parent.text != updatedText {
                 parent.text = updatedText
             }
+            let hasMarked = textView.hasVisibleMarkedText
+            if parent.hasMarkedText != hasMarked {
+                parent.hasMarkedText = hasMarked
+            }
 
             syncMetricsImmediately()
         }
 
         // MARK: - Notifications
+
+        @objc
+        func windowDidBecomeKey(_ notification: Notification) {
+            // Focus synchronously so any mouseDown that activated the window still dispatches
+            // to its target control or text selection after default composer focus is set.
+            attemptFocusIfReady(forced: pendingFocusRequest)
+        }
+
+        @objc
+        func windowDidDeminiaturize(_ notification: Notification) {
+            scheduleFocusAttempt()
+        }
 
         @objc
         func clipViewBoundsDidChange(_ notification: Notification) {
@@ -899,36 +1323,48 @@ struct ComposerTextView: NSViewRepresentable {
             guard let textView, let scrollView else {
                 return
             }
+            let config = parent.configuration
 
-            let liveText = textView.string
-            let nextWrapped = ComposerWrapCalculator.default.evaluate(
-                currentlyWrapped: parent.wrapsSingleRow,
-                text: liveText,
-                font: ComposerTextView.composerFont,
-                singleRowAvailableWidth: parent.singleRowAvailableWidth
-            )
-            if parent.wrapsSingleRow != nextWrapped {
-                parent.wrapsSingleRow = nextWrapped
+            let hasMarked = textView.hasVisibleMarkedText
+            if parent.hasMarkedText != hasMarked {
+                parent.hasMarkedText = hasMarked
             }
 
-            let nextHeight = computeVisibleHeight(for: textView)
+            if config.tracksSingleRowWrap {
+                let liveText = textView.string
+                let nextWrapped = ComposerWrapCalculator.default.evaluate(
+                    currentlyWrapped: parent.wrapsSingleRow,
+                    text: liveText,
+                    font: config.font,
+                    singleRowAvailableWidth: parent.singleRowAvailableWidth
+                )
+                if parent.wrapsSingleRow != nextWrapped {
+                    parent.wrapsSingleRow = nextWrapped
+                }
+            }
+
+            let nextHeight = computeVisibleHeight(for: textView, config: config)
             if abs(parent.measuredHeight - nextHeight) > 0.5 {
                 parent.measuredHeight = nextHeight
             }
 
-            if nextHeight < ComposerTextView.maxVisibleHeight,
-               scrollView.contentView.bounds.origin.y > 0 {
-                scrollView.contentView.scroll(to: .zero)
-                scrollView.reflectScrolledClipView(scrollView.contentView)
+            if config.tracksScrollFade {
+                if nextHeight < config.maxVisibleHeight,
+                   scrollView.contentView.bounds.origin.y > 0 {
+                    scrollView.contentView.scroll(to: .zero)
+                    scrollView.reflectScrolledClipView(scrollView.contentView)
+                }
+                updateScrollFadeState()
             }
-
-            updateScrollFadeState()
         }
 
-        private func computeVisibleHeight(for textView: ComposerNSTextView) -> CGFloat {
+        private func computeVisibleHeight(
+            for textView: ComposerNSTextView,
+            config: PromptEditorConfiguration
+        ) -> CGFloat {
             guard let layoutManager = textView.layoutManager,
                   let textContainer = textView.textContainer else {
-                return ComposerTextView.singleLineHeight
+                return config.singleLineHeight
             }
 
             let availableContainerWidth = scrollView?.contentSize.width ?? textView.bounds.width
@@ -947,7 +1383,7 @@ struct ComposerTextView: NSViewRepresentable {
             layoutManager.ensureLayout(for: textContainer)
             var usedHeight = layoutManager.usedRect(for: textContainer).height
             if usedHeight < 1 {
-                usedHeight = layoutManager.defaultLineHeight(for: ComposerTextView.composerFont)
+                usedHeight = layoutManager.defaultLineHeight(for: config.font)
             }
 
             let extraRect = layoutManager.extraLineFragmentRect
@@ -957,13 +1393,13 @@ struct ComposerTextView: NSViewRepresentable {
 
             let rawTotal = ceil(usedHeight + textView.textContainerInset.height * 2)
             return min(
-                max(rawTotal, ComposerTextView.singleLineHeight),
-                ComposerTextView.maxVisibleHeight
+                max(rawTotal, config.singleLineHeight),
+                config.maxVisibleHeight
             )
         }
 
         private func updateScrollFadeState() {
-            guard let scrollView else {
+            guard parent.configuration.tracksScrollFade, let scrollView else {
                 return
             }
             let scrolledDown = scrollView.contentView.bounds.origin.y > 2

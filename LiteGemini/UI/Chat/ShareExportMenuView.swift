@@ -186,32 +186,7 @@ struct ShareExportMenuButton: View {
 
     /// Returns `true` when `markdown` contains at least one fenced Python code block (`python` / `py`).
     nonisolated static func containsPythonCode(in markdown: String) -> Bool {
-        guard markdown.contains("```") || markdown.contains("~~~") else {
-            return false
-        }
-
-        for rawLine in markdown.split(separator: "\n", omittingEmptySubsequences: true) {
-            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
-            let remainder: Substring
-            if trimmed.hasPrefix("```") {
-                remainder = trimmed.drop(while: { $0 == "`" })
-            } else if trimmed.hasPrefix("~~~") {
-                remainder = trimmed.drop(while: { $0 == "~" })
-            } else {
-                continue
-            }
-
-            let infoToken = remainder
-                .trimmingCharacters(in: .whitespaces)
-                .split(whereSeparator: { $0.isWhitespace || $0 == "," || $0 == "{" })
-                .first?
-                .lowercased()
-
-            if infoToken == "python" || infoToken == "py" || infoToken == "python3" {
-                return true
-            }
-        }
-        return false
+        IncrementalMarkdownParser.containsPythonCode(in: markdown)
     }
 }
 
@@ -228,9 +203,7 @@ struct ShareLinkBannerPillView: View {
     var onOpenInBrowser: ((URL) -> Void)? = nil
 
     @Environment(\.colorScheme) private var colorScheme
-    @State private var isHoveringPill = false
-    @State private var didCopy = false
-    @State private var copyResetTask: Task<Void, Never>?
+    @State private var copyFeedback = CopyFeedbackController()
 
     private var displayURLText: String {
         let absolute = url.absoluteString
@@ -262,12 +235,12 @@ struct ShareLinkBannerPillView: View {
                 HStack(spacing: 6) {
                     Button(action: copyURL) {
                         HStack(spacing: 4) {
-                            Image(systemName: didCopy ? "checkmark" : "doc.on.doc")
+                            Image(systemName: copyFeedback.didCopy ? "checkmark" : "doc.on.doc")
                                 .font(.system(size: 10.5, weight: .semibold))
-                                .foregroundStyle(didCopy ? Color.green : Color.primary.opacity(0.86))
+                                .foregroundStyle(copyFeedback.didCopy ? Color.green : Color.primary.opacity(0.86))
                                 .contentTransition(.symbolEffect(.replace))
 
-                            Text(didCopy ? "Copied" : "Copy")
+                            Text(copyFeedback.didCopy ? "Copied" : "Copy")
                                 .font(.system(size: 11, weight: .semibold))
                                 .lineLimit(1)
                                 .fixedSize(horizontal: true, vertical: false)
@@ -275,7 +248,7 @@ struct ShareLinkBannerPillView: View {
                     }
                     .controlSize(.small)
                     .liquidGlassButtonStyle(prominent: false)
-                    .accessibilityLabel(didCopy ? Text("Copied") : Text("Copy Share Link"))
+                    .accessibilityLabel(copyFeedback.didCopy ? Text("Copied") : Text("Copy Share Link"))
 
                     Button(action: openInBrowser) {
                         HStack(spacing: 4) {
@@ -311,37 +284,10 @@ struct ShareLinkBannerPillView: View {
         .padding(.trailing, 8)
         .padding(.vertical, 7)
         .glassCapsule(variant: .clear, tint: LiquidGlassColors.clearCardTint)
-        .onHover { hovering in
-            isHoveringPill = hovering
-        }
         .onDisappear {
-            copyResetTask?.cancel()
-            copyResetTask = nil
+            copyFeedback.cancel()
         }
-        .task(id: url) {
-            guard let autoDismissDuration else {
-                return
-            }
-            var remaining = autoDismissDuration
-            let tick: Duration = .milliseconds(100)
-            while remaining > .zero {
-                do {
-                    try await Task.sleep(for: tick)
-                } catch {
-                    return
-                }
-                guard !Task.isCancelled else {
-                    return
-                }
-                if !isHoveringPill {
-                    remaining -= tick
-                }
-            }
-            guard !Task.isCancelled else {
-                return
-            }
-            onDismiss()
-        }
+        .autoDismissPausingOnHover(id: url, after: autoDismissDuration, onDismiss: onDismiss)
     }
 
     // MARK: - Actions
@@ -349,27 +295,9 @@ struct ShareLinkBannerPillView: View {
     private func copyURL() {
         if let onCopy {
             onCopy(url)
+            copyFeedback.triggerCopiedFeedback()
         } else {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(url.absoluteString, forType: .string)
-        }
-
-        copyResetTask?.cancel()
-        withAnimation(.easeInOut(duration: 0.14)) {
-            didCopy = true
-        }
-        copyResetTask = Task {
-            do {
-                try await Task.sleep(for: .milliseconds(1600))
-            } catch {
-                return
-            }
-            guard !Task.isCancelled else {
-                return
-            }
-            withAnimation(.easeInOut(duration: 0.18)) {
-                didCopy = false
-            }
+            copyFeedback.copy(url.absoluteString)
         }
     }
 

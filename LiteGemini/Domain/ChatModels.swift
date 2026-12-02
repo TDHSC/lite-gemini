@@ -260,39 +260,82 @@ nonisolated struct ArtifactCardInfo: Codable, Equatable, Hashable, Identifiable,
         kind == .deepResearch && plan != nil && !hasNativeContent
     }
 
-    /// Unwraps a single outer Markdown code fence (e.g. ```` ```html\n<!DOCTYPE html>...\n``` ````)
+    /// Unwraps a single outer Markdown code fence (backtick ```` ``` ```` or tilde `~~~`)
     /// that Gemini's `_.Cu` `im_*` visualization artifacts wrap around generated HTML/SVG payloads.
     static func unwrapSingleCodeFence(_ raw: String) -> (code: String, language: String?)? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.hasPrefix("```") else {
+        let normalized = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let trimmed = normalized.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let fenceChar = trimmed.first, fenceChar == "`" || fenceChar == "~" else {
             return nil
         }
-        guard let firstNewline = trimmed.firstIndex(of: "\n") else {
+
+        var openCount = 0
+        var openEnd = trimmed.startIndex
+        while openEnd < trimmed.endIndex && trimmed[openEnd] == fenceChar {
+            openCount += 1
+            openEnd = trimmed.index(after: openEnd)
+        }
+        guard openCount >= 3,
+              let firstNewline = trimmed[openEnd...].firstIndex(of: "\n") else {
             return nil
         }
-        let fenceLang = trimmed[trimmed.index(trimmed.startIndex, offsetBy: 3)..<firstNewline]
+
+        let infoString = trimmed[openEnd..<firstNewline]
             .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-        let afterHeader = trimmed[trimmed.index(after: firstNewline)...]
-        guard afterHeader.hasSuffix("```") else {
+        if fenceChar == "`", infoString.contains("`") {
             return nil
         }
-        let body = String(afterHeader.dropLast(3)).trimmingCharacters(in: .whitespacesAndNewlines)
+        let fenceLang = infoString
+            .split(whereSeparator: { $0.isWhitespace })
+            .first
+            .map { $0.lowercased() } ?? ""
+
+        let afterHeader = trimmed[trimmed.index(after: firstNewline)...]
+        let bodySlice: Substring
+        if let lastNewline = afterHeader.lastIndex(of: "\n") {
+            let lastLine = afterHeader[afterHeader.index(after: lastNewline)...]
+                .trimmingCharacters(in: .whitespaces)
+            guard lastLine.count >= openCount,
+                  lastLine.allSatisfy({ $0 == fenceChar }) else {
+                return nil
+            }
+            bodySlice = afterHeader[..<lastNewline]
+            for line in bodySlice.split(separator: "\n", omittingEmptySubsequences: false) {
+                let candidate = line.trimmingCharacters(in: .whitespaces)
+                if candidate.count >= openCount, candidate.allSatisfy({ $0 == fenceChar }) {
+                    return nil
+                }
+            }
+        } else {
+            let closingFence = String(repeating: fenceChar, count: openCount)
+            guard afterHeader.hasSuffix(closingFence) else {
+                return nil
+            }
+            bodySlice = afterHeader.dropLast(openCount)
+        }
+
+        let body = String(bodySlice).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !body.isEmpty else {
             return nil
         }
         return (body, fenceLang.isEmpty ? nil : fenceLang)
     }
 
-    /// Clean source or HTML string with any single outer ```` ```html ... ``` ```` wrapper unwrapped.
+    /// Clean source or HTML string with any single outer code fence wrapper unwrapped.
     var unwrappedContent: String? {
         guard let content else {
             return nil
         }
-        if let unwrapped = Self.unwrapSingleCodeFence(content),
-           let lang = unwrapped.language,
-           (lang == "html" || lang == "htm" || lang == "svg" || id.hasPrefix("im_")) {
-            return unwrapped.code
+        if let unwrapped = Self.unwrapSingleCodeFence(content) {
+            if let lang = unwrapped.language,
+               (lang == "html" || lang == "htm" || lang == "svg" || id.hasPrefix("im_")) {
+                return unwrapped.code
+            }
+            if isCodeWorkspace {
+                return unwrapped.code
+            }
         }
         return content
     }
@@ -709,6 +752,41 @@ nonisolated enum LmdxParser {
         options: [.caseInsensitive]
     )
 
+    private static let stepPattern = try! NSRegularExpression(
+        pattern: #"<Step\b((?:[^>"']|"[^"]*"|'[^']*')*)(?:/>|>([\s\S]*?)</Step\s*>)"#,
+        options: []
+    )
+
+    private static let eventPattern = try! NSRegularExpression(
+        pattern: #"<TimelineEvent\b((?:[^>"']|"[^"]*"|'[^']*')*)(?:/>|>([\s\S]*?)</TimelineEvent\s*>)"#,
+        options: []
+    )
+
+    private static let pascalPattern = try! NSRegularExpression(
+        pattern: #"</?[A-Z][A-Za-z0-9]*(?:\s(?:[^>"']|"[^"]*"|'[^']*')*)?\s*/?>"#,
+        options: []
+    )
+
+    private static let skillsTagPattern = try! NSRegularExpression(
+        pattern: #"<skills>[\s\S]*?</skills>"#,
+        options: []
+    )
+
+    private static let blankWhitespaceLinePattern = try! NSRegularExpression(
+        pattern: #"\n[ \t]+\n"#,
+        options: []
+    )
+
+    private static let excessNewlinesPattern = try! NSRegularExpression(
+        pattern: #"\n{3,}"#,
+        options: []
+    )
+
+    private static let htmlEntityPattern = try! NSRegularExpression(
+        pattern: #"&(quot|apos|lt|gt|amp|nbsp|#[xX][\da-fA-F]+|#\d+);"#,
+        options: []
+    )
+
     /// Parses a raw Gemini response string into ordered `.markdown`, `.imageTag`, and `.widgetTag`
     /// segments plus any extracted `<ElicitationsGroup>` follow-up suggestions.
     static func parse(_ raw: String) -> LmdxParseResult {
@@ -861,6 +939,33 @@ nonisolated enum LmdxParser {
         return parts.joined(separator: "\n\n")
     }
 
+    /// Decodes named and numeric HTML/XML character references in a single pass without double-decoding.
+    static func decodeHTMLEntities(_ text: String) -> String {
+        guard text.contains("&") else { return text }
+        return replaceRegex(htmlEntityPattern, in: text) { match, src in
+            let token = substring(src, range: match.range(at: 1))
+            switch token {
+            case "quot": return "\""
+            case "apos": return "'"
+            case "lt": return "<"
+            case "gt": return ">"
+            case "amp": return "&"
+            case "nbsp": return "\u{00A0}"
+            default:
+                if token.hasPrefix("#") {
+                    let payload = token.dropFirst()
+                    let codePoint: UInt32? = (payload.first == "x" || payload.first == "X")
+                        ? UInt32(payload.dropFirst(), radix: 16)
+                        : UInt32(payload, radix: 10)
+                    if let cp = codePoint, let scalar = UnicodeScalar(cp) {
+                        return String(scalar)
+                    }
+                }
+                return substring(src, range: match.range)
+            }
+        }
+    }
+
     // MARK: - Private Helpers
 
     private static func buildWidgetTag(
@@ -890,10 +995,12 @@ nonisolated enum LmdxParser {
     }
 
     private static func summarizeWidgetSpec(_ rawBody: String, widgetType: String?) -> (title: String, summary: String?) {
-        let withoutSkills = rawBody.replacingOccurrences(
-            of: #"<skills>[\s\S]*?</skills>"#,
-            with: "",
-            options: .regularExpression
+        let skillsRange = NSRange(rawBody.startIndex..<rawBody.endIndex, in: rawBody)
+        let withoutSkills = skillsTagPattern.stringByReplacingMatches(
+            in: rawBody,
+            options: [],
+            range: skillsRange,
+            withTemplate: ""
         )
         let lines = withoutSkills
             .components(separatedBy: .newlines)
@@ -961,10 +1068,6 @@ nonisolated enum LmdxParser {
     }
 
     private static func formatSteps(_ inner: String) -> String {
-        let stepPattern = try! NSRegularExpression(
-            pattern: #"<Step\b((?:[^>"']|"[^"]*"|'[^']*')*)(?:/>|>([\s\S]*?)</Step\s*>)"#,
-            options: []
-        )
         let range = NSRange(inner.startIndex..<inner.endIndex, in: inner)
         let matches = stepPattern.matches(in: inner, options: [], range: range)
         guard !matches.isEmpty else {
@@ -983,10 +1086,6 @@ nonisolated enum LmdxParser {
     }
 
     private static func formatTimeline(_ inner: String) -> String {
-        let eventPattern = try! NSRegularExpression(
-            pattern: #"<TimelineEvent\b((?:[^>"']|"[^"]*"|'[^']*')*)(?:/>|>([\s\S]*?)</TimelineEvent\s*>)"#,
-            options: []
-        )
         let range = NSRange(inner.startIndex..<inner.endIndex, in: inner)
         let matches = eventPattern.matches(in: inner, options: [], range: range)
         guard !matches.isEmpty else {
@@ -1003,10 +1102,6 @@ nonisolated enum LmdxParser {
     }
 
     private static func stripAnyPascalTags(_ input: String) -> String {
-        let pascalPattern = try! NSRegularExpression(
-            pattern: #"</?[A-Z][A-Za-z0-9]*(?:\s(?:[^>"']|"[^"]*"|'[^']*')*)?\s*/?>"#,
-            options: []
-        )
         let range = NSRange(input.startIndex..<input.endIndex, in: input)
         return pascalPattern.stringByReplacingMatches(in: input, options: [], range: range, withTemplate: "")
     }
@@ -1019,10 +1114,21 @@ nonisolated enum LmdxParser {
             range: range,
             withTemplate: ""
         )
-        let collapsed = stripped
-            .replacingOccurrences(of: #"\n[ \t]+\n"#, with: "\n\n", options: .regularExpression)
-            .replacingOccurrences(of: #"\n{3,}"#, with: "\n\n", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let blankRange = NSRange(stripped.startIndex..<stripped.endIndex, in: stripped)
+        let withoutBlankLines = blankWhitespaceLinePattern.stringByReplacingMatches(
+            in: stripped,
+            options: [],
+            range: blankRange,
+            withTemplate: "\n\n"
+        )
+        let excessRange = NSRange(withoutBlankLines.startIndex..<withoutBlankLines.endIndex, in: withoutBlankLines)
+        let collapsed = excessNewlinesPattern.stringByReplacingMatches(
+            in: withoutBlankLines,
+            options: [],
+            range: excessRange,
+            withTemplate: "\n\n"
+        )
+        .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !collapsed.isEmpty else {
             return ""
         }
@@ -1058,32 +1164,9 @@ nonisolated enum LmdxParser {
             let val = match.range(at: 2).location != NSNotFound
                 ? substring(rawAttrs, range: match.range(at: 2))
                 : substring(rawAttrs, range: match.range(at: 3))
-            map[key] = decodeEntities(val.trimmingCharacters(in: .whitespacesAndNewlines))
+            map[key] = decodeHTMLEntities(val.trimmingCharacters(in: .whitespacesAndNewlines))
         }
         return map
-    }
-
-    private static func decodeEntities(_ text: String) -> String {
-        guard text.contains("&") else { return text }
-        var out = text
-            .replacingOccurrences(of: "&quot;", with: "\"")
-            .replacingOccurrences(of: "&apos;", with: "'")
-            .replacingOccurrences(of: "&#39;", with: "'")
-            .replacingOccurrences(of: "&lt;", with: "<")
-            .replacingOccurrences(of: "&gt;", with: ">")
-            .replacingOccurrences(of: "&amp;", with: "&")
-        let numericPattern = try! NSRegularExpression(pattern: #"&#(x[\da-fA-F]+|\d+);"#, options: [])
-        out = replaceRegex(numericPattern, in: out) { match, src in
-            let token = substring(src, range: match.range(at: 1))
-            let codePoint: UInt32? = token.lowercased().hasPrefix("x")
-                ? UInt32(token.dropFirst(), radix: 16)
-                : UInt32(token, radix: 10)
-            if let cp = codePoint, let scalar = UnicodeScalar(cp) {
-                return String(scalar)
-            }
-            return substring(src, range: match.range)
-        }
-        return out
     }
 
     private static func substring(_ source: String, range: NSRange) -> String {

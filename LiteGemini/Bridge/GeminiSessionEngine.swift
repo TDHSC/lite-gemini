@@ -27,6 +27,9 @@ protocol GeminiWriteDriving: AnyObject {
     /// Replaces the most recent user turn's prompt in the hidden page and submits the edit.
     func editLastTurn(in webView: WKWebView, newText: String) async throws
 
+    /// Closes any open inline edit field on the latest user turn in the hidden page.
+    func cancelPendingEdit(in webView: WKWebView) async
+
     /// Triggers Regenerate / Redo on the latest assistant turn in the hidden page.
     func regenerateLastTurn(in webView: WKWebView) async throws
 
@@ -107,9 +110,14 @@ protocol GeminiWriteDriving: AnyObject {
         text: String,
         locale: String
     ) async -> Data?
+
+    /// Captures a non-sensitive structural DOM snapshot for debugging and smoke-test failure reports.
+    func captureDOMDiagnostics(in webView: WKWebView) async -> [String: Any]
 }
 
 extension GeminiWriteDriving {
+
+    func cancelPendingEdit(in webView: WKWebView) async {}
 
     func setComposerTool(in webView: WKWebView, tool: ComposerToolMode?) async throws {}
 
@@ -194,25 +202,9 @@ extension GeminiWriteDriving {
     ) async -> Data? {
         nil
     }
-}
 
-// MARK: - WeakBridgeMessageHandler
-
-/// Breaks retain cycles because `WKUserContentController` retains message handlers strongly.
-@MainActor
-private final class WeakBridgeMessageHandler: NSObject, WKScriptMessageHandler {
-
-    weak var delegate: (any WKScriptMessageHandler)?
-
-    init(_ delegate: any WKScriptMessageHandler) {
-        self.delegate = delegate
-    }
-
-    func userContentController(
-        _ userContentController: WKUserContentController,
-        didReceive message: WKScriptMessage
-    ) {
-        delegate?.userContentController(userContentController, didReceive: message)
+    func captureDOMDiagnostics(in webView: WKWebView) async -> [String: Any] {
+        [:]
     }
 }
 
@@ -284,10 +276,10 @@ private final class PendingRequest<Value: Sendable> {
 
 /// Hidden `WKWebView` Session Bridge conforming to `ChatTransport`.
 ///
-/// Owns a `GeminiBaseWebView` configured with both `ClassicWebScripts` (so the same WebView
-/// serves Classic Web Mode directly during dual-mode handoffs) and `GeminiBridgeScript` (for
-/// passive read-tap observation of WebChannel, SSE, legacy Boq, `batchexecute`, and auth state).
-/// Shares `WKWebsiteDataStore`, `PopupCoordinator`, `DownloadManager`, and `TemporaryChatController`.
+/// Owns a headless `GeminiBaseWebView` configured via `GeminiWebViewFactory.Profile.headlessSessionBridge`
+/// with `GeminiBridgeScript` (passive read-tap observation of WebChannel, SSE, legacy Boq,
+/// `batchexecute`, and auth state) and `TemporaryChatController`.
+/// Shares `WKWebsiteDataStore`, `PopupCoordinator`, and `DownloadManager`.
 @MainActor
 final class GeminiSessionEngine: NSObject, ChatTransport, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
 
@@ -305,8 +297,11 @@ final class GeminiSessionEngine: NSObject, ChatTransport, WKNavigationDelegate, 
         let preexistingRequestIds: Set<String>
         var accumulator = StreamingDeltaAccumulator()
         var boundRequestId: String?
+        var receivedAnyFrame: Bool = false
+        var isFinalizing: Bool = false
         var driverTask: Task<Void, Never>?
         var progressPollTask: Task<Void, Never>?
+        var backchannelGraceTask: Task<Void, Never>?
     }
 
     private struct HomeLoadCollector {
@@ -340,9 +335,7 @@ final class GeminiSessionEngine: NSObject, ChatTransport, WKNavigationDelegate, 
 
     private enum ScriptHandlerName {
         static let bridge = GeminiBridgeScript.messageHandlerName
-        static let imeEnterFix = "imeEnterFix"
         static let temporaryChatIntent = "temporaryChatIntent"
-        static let themeColor = "themeColor"
         #if DEBUG
         static let consoleLog = "consoleLog"
         #endif
@@ -350,7 +343,7 @@ final class GeminiSessionEngine: NSObject, ChatTransport, WKNavigationDelegate, 
 
     // MARK: - Public Dependencies & Hooks
 
-    /// Underlying `WKWebView` backing both Native Mode (hidden) and Classic Web Mode (visible).
+    /// Underlying headless `WKWebView` backing this Native Mode session bridge.
     let webView: GeminiBaseWebView
 
     /// Shared popup coordinator routing sign-in, add-account, and OAuth popups via `NewWindowRouter`.
@@ -368,12 +361,6 @@ final class GeminiSessionEngine: NSObject, ChatTransport, WKNavigationDelegate, 
     /// Out-of-band `ChatTransport` event listener.
     var onEvent: (@MainActor (ChatTransportEvent) -> Void)?
 
-    /// Optional callback invoked when the page's computed background color changes (for Classic Web Mode).
-    var onPageBackgroundColorChanged: (@MainActor (NSColor) -> Void)?
-
-    /// Optional callback forwarding `DownloadManager` result notices.
-    var onDownloadNotice: (@MainActor (DownloadNotice) -> Void)?
-
     // MARK: - Observable Read State
 
     private(set) var authState: AuthState = .unknown
@@ -390,6 +377,7 @@ final class GeminiSessionEngine: NSObject, ChatTransport, WKNavigationDelegate, 
 
     private let baseURL: URL
     private let expectedHost: String
+    private let accountRegistry: AccountRegistry?
     private let requestTimeout: Duration
     private let homeSettleDelay: Duration
     private let redirectGraceDelay: Duration
@@ -414,6 +402,7 @@ final class GeminiSessionEngine: NSObject, ChatTransport, WKNavigationDelegate, 
 
     private var activeStreamSession: ActiveStreamSession?
     private var streamBuffers: [String: StreamBufferState] = [:]
+    private var listAccountsTask: Task<Void, Never>?
 
     #if DEBUG
     private var spikeSession: GeminiSpikeRecorder.Session?
@@ -432,6 +421,7 @@ final class GeminiSessionEngine: NSObject, ChatTransport, WKNavigationDelegate, 
         userAgent: String? = nil,
         surfaceBackgroundColor: NSColor? = nil,
         defaultTemporaryChat: @escaping () -> Bool = { false },
+        accountRegistry: AccountRegistry? = nil,
         baseURL: URL? = nil,
         customURLSchemeHandlers: [(scheme: String, handler: any WKURLSchemeHandler)] = [],
         requestTimeout: Duration = .seconds(15),
@@ -444,8 +434,10 @@ final class GeminiSessionEngine: NSObject, ChatTransport, WKNavigationDelegate, 
             ?? URL(fileURLWithPath: "/")
         self.baseURL = resolvedBaseURL
         self.expectedHost = resolvedBaseURL.host?.lowercased() ?? GeminiBridgeSelectors.Endpoints.geminiHost
+        self.accountRegistry = accountRegistry
         self.popupCoordinator = popupCoordinator
         self.downloadManager = downloadManager
+        self.knownAccounts = accountRegistry?.accounts ?? []
         self.requestTimeout = requestTimeout
         self.homeSettleDelay = homeSettleDelay
         self.redirectGraceDelay = redirectGraceDelay
@@ -453,62 +445,23 @@ final class GeminiSessionEngine: NSObject, ChatTransport, WKNavigationDelegate, 
         self.isRenderSuppressed = suppressRender
         self.renderSuppressor = suppressor
 
-        let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = websiteDataStore
-        configuration.defaultWebpagePreferences.allowsContentJavaScript = true
-
-        for entry in customURLSchemeHandlers {
-            configuration.setURLSchemeHandler(entry.handler, forURLScheme: entry.scheme)
-        }
-
         #if DEBUG
-        let consoleScript = WKUserScript(
-            source: ClassicWebScripts.consoleLogBridgeScript,
-            injectionTime: .atDocumentStart,
-            forMainFrameOnly: false
-        )
-        configuration.userContentController.addUserScript(consoleScript)
+        var attachedSpikeSession: GeminiSpikeRecorder.Session?
         #endif
 
-        ClassicWebScripts.installWebAuthnFallbackIfNeeded(on: configuration.userContentController)
-
-        let imeScript = WKUserScript(
-            source: ClassicWebScripts.imeFixScript,
-            injectionTime: .atDocumentStart,
-            forMainFrameOnly: false
-        )
-        configuration.userContentController.addUserScript(imeScript)
-
-        let tempChatIntentScript = WKUserScript(
-            source: TemporaryChatController.intentScriptSource,
-            injectionTime: .atDocumentStart,
-            forMainFrameOnly: true
-        )
-        configuration.userContentController.addUserScript(tempChatIntentScript)
-
-        let themeScript = WKUserScript(
-            source: ClassicWebScripts.themeSyncScript,
-            injectionTime: .atDocumentStart,
-            forMainFrameOnly: true
-        )
-        configuration.userContentController.addUserScript(themeScript)
-
-        configuration.userContentController.addUserScript(GeminiBridgeScript.makeUserScript())
-        suppressor.configureInitialUserScript(on: configuration)
-
-        #if DEBUG
-        let attachedSpikeSession = GeminiSpikeRecorder.attach(to: configuration)
-        #endif
-
-        let webView = GeminiBaseWebView(frame: .zero, configuration: configuration)
-        webView.allowsBackForwardNavigationGestures = true
-        if let userAgent, !userAgent.isEmpty {
-            webView.customUserAgent = userAgent
+        let webView = GeminiWebViewFactory.makeWebView(
+            profile: .headlessSessionBridge(
+                websiteDataStore: websiteDataStore,
+                customURLSchemeHandlers: customURLSchemeHandlers
+            ),
+            userAgent: userAgent,
+            surfaceBackgroundColor: surfaceBackgroundColor
+        ) { configuration in
+            suppressor.configureInitialUserScript(on: configuration)
+            #if DEBUG
+            attachedSpikeSession = GeminiSpikeRecorder.attach(to: configuration)
+            #endif
         }
-        if let surfaceBackgroundColor {
-            webView.underPageBackgroundColor = surfaceBackgroundColor
-        }
-        webView.setValue(false, forKey: "drawsBackground")
         self.webView = webView
         self.temporaryChatController = TemporaryChatController(
             webView: webView,
@@ -521,12 +474,10 @@ final class GeminiSessionEngine: NSObject, ChatTransport, WKNavigationDelegate, 
         self.spikeSession = attachedSpikeSession
         #endif
 
-        let weakHandler = WeakBridgeMessageHandler(self)
+        let weakHandler = WeakScriptMessageHandler(self)
         let contentController = webView.configuration.userContentController
         contentController.add(weakHandler, name: ScriptHandlerName.bridge)
-        contentController.add(weakHandler, name: ScriptHandlerName.imeEnterFix)
         contentController.add(weakHandler, name: ScriptHandlerName.temporaryChatIntent)
-        contentController.add(weakHandler, name: ScriptHandlerName.themeColor)
         #if DEBUG
         contentController.add(weakHandler, name: ScriptHandlerName.consoleLog)
         #endif
@@ -534,12 +485,16 @@ final class GeminiSessionEngine: NSObject, ChatTransport, WKNavigationDelegate, 
         webView.navigationDelegate = self
         webView.uiDelegate = self
 
-        self.downloadManager.onNotice = { [weak self] notice in
-            self?.onDownloadNotice?(notice)
-        }
         self.writeDriver = DefaultGeminiWriteDriver(
-            actionDriver: GeminiActionDriver(timeout: requestTimeout),
+            actionDriver: GeminiActionDriver(timeout: min(requestTimeout, .seconds(10))),
             temporaryChatController: self.temporaryChatController
+        )
+
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleBrowsingDataClearedNotification),
+            name: .browsingDataCleared,
+            object: nil
         )
     }
 
@@ -547,11 +502,14 @@ final class GeminiSessionEngine: NSObject, ChatTransport, WKNavigationDelegate, 
         homeSettleTask?.cancel()
         conversationRedirectCheckTask?.cancel()
         renderSuppressionTask?.cancel()
+        listAccountsTask?.cancel()
         pendingHomeLoad?.fail(with: ChatTransportError.cancelled)
         pendingConversationLoad?.fail(with: ChatTransportError.cancelled)
         pendingRecentRefresh?.fail(with: ChatTransportError.cancelled)
         if let active = activeStreamSession {
             active.driverTask?.cancel()
+            active.progressPollTask?.cancel()
+            active.backchannelGraceTask?.cancel()
             active.continuation.finish()
             activeStreamSession = nil
         }
@@ -559,18 +517,20 @@ final class GeminiSessionEngine: NSObject, ChatTransport, WKNavigationDelegate, 
 
         let contentController = webView.configuration.userContentController
         contentController.removeScriptMessageHandler(forName: ScriptHandlerName.bridge)
-        contentController.removeScriptMessageHandler(forName: ScriptHandlerName.imeEnterFix)
         contentController.removeScriptMessageHandler(forName: ScriptHandlerName.temporaryChatIntent)
-        contentController.removeScriptMessageHandler(forName: ScriptHandlerName.themeColor)
         #if DEBUG
         contentController.removeScriptMessageHandler(forName: ScriptHandlerName.consoleLog)
         spikeSession?.detach(from: contentController)
         #endif
+
+        NotificationCenter.default.removeObserver(self)
     }
 
     // MARK: - ChatTransport Read & Auth Methods
 
     func loadHome(authUser: Int?, temporaryChat: Bool) async throws -> HomeLoadResult {
+        finishActiveStream(throwing: ChatTransportError.cancelled)
+        streamBuffers.removeAll()
         cancelPendingHomeLoad()
         loadGeneration &+= 1
         let generation = loadGeneration
@@ -603,11 +563,23 @@ final class GeminiSessionEngine: NSObject, ChatTransport, WKNavigationDelegate, 
     }
 
     func loadConversation(id: String, authUser: Int?) async throws -> ConversationSnapshot {
+        try await loadConversation(id: id, authUser: authUser, cancelActiveStream: true)
+    }
+
+    private func loadConversation(
+        id: String,
+        authUser: Int?,
+        cancelActiveStream: Bool
+    ) async throws -> ConversationSnapshot {
         let trimmedId = id.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedId.isEmpty else {
             throw ChatTransportError.conversationNotFound(id: id)
         }
 
+        if cancelActiveStream {
+            finishActiveStream(throwing: ChatTransportError.cancelled)
+        }
+        streamBuffers.removeAll()
         cancelPendingConversationLoad()
         loadGeneration &+= 1
         let generation = loadGeneration
@@ -690,9 +662,23 @@ final class GeminiSessionEngine: NSObject, ChatTransport, WKNavigationDelegate, 
     }
 
     func editLastTurn(newText: String) -> AsyncThrowingStream<StreamingDelta, Error> {
+        editLastTurn(newText: newText, conversationId: nil)
+    }
+
+    func editLastTurn(
+        newText: String,
+        conversationId: String?
+    ) -> AsyncThrowingStream<StreamingDelta, Error> {
         startStreamSession { [weak self] driver in
             guard let self else { return }
+            try await self.ensureConversationReadyForMutation(conversationId: conversationId)
             try await driver.editLastTurn(in: self.webView, newText: newText)
+        }
+    }
+
+    func cancelPendingEdit() async {
+        if let driver = writeDriver {
+            await driver.cancelPendingEdit(in: webView)
         }
     }
 
@@ -755,46 +741,74 @@ final class GeminiSessionEngine: NSObject, ChatTransport, WKNavigationDelegate, 
         }
     }
 
-    func sendPrompt(
-        _ text: String,
-        quotes: [QuotedPassage],
-        attachments: [StagedAttachment]
-    ) async {
-        let stream = sendPrompt(
-            text: text,
-            quotes: quotes,
-            attachments: attachments,
-            modelId: selectedModelId,
-            isTemporaryChat: isTemporaryChat
-        )
-        do {
-            for try await _ in stream {}
-        } catch {}
-    }
-
     func regenerateLastTurn(
         variant: RegenerateVariant,
         modelId: String?
     ) -> AsyncThrowingStream<StreamingDelta, Error> {
+        regenerateLastTurn(variant: variant, modelId: modelId, conversationId: nil)
+    }
+
+    func regenerateLastTurn(
+        variant: RegenerateVariant,
+        modelId: String?,
+        conversationId: String?
+    ) -> AsyncThrowingStream<StreamingDelta, Error> {
         startStreamSession { [weak self] driver in
             guard let self else { return }
-            try await driver.regenerateLastTurn(
-                in: self.webView,
-                variant: variant,
-                modelId: modelId
-            )
-            if let modelId = modelId?.trimmingCharacters(in: .whitespacesAndNewlines), !modelId.isEmpty {
+            try await self.ensureConversationReadyForMutation(conversationId: conversationId)
+            let trimmedModel = modelId?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if variant == .tryAgain && (trimmedModel?.isEmpty ?? true) {
+                try await driver.regenerateLastTurn(in: self.webView)
+            } else {
+                try await driver.regenerateLastTurn(
+                    in: self.webView,
+                    variant: variant,
+                    modelId: modelId
+                )
+            }
+            if let modelId = trimmedModel, !modelId.isEmpty {
                 self.selectedModelId = modelId
                 self.onEvent?(.modelsUpdated(available: self.availableModels, selectedId: modelId))
             }
         }
     }
 
-    func regenerateLatestResponse(variant: RegenerateVariant, modelId: String?) async {
-        let stream = regenerateLastTurn(variant: variant, modelId: modelId)
-        do {
-            for try await _ in stream {}
-        } catch {}
+    /// Ensures `webView` has loaded `conversationId` before executing turn-scoped DOM mutations
+    /// (Regenerate / Edit) when restoring from SWR cache on cold start or adopting an external session.
+    private func ensureConversationReadyForMutation(conversationId: String?) async throws {
+        guard !isTemporaryChat,
+              let rawTarget = conversationId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawTarget.isEmpty else {
+            return
+        }
+        let targetKey = SWRConversationCache.normalizedConversationLookupKey(rawTarget)
+        guard !targetKey.isEmpty else {
+            return
+        }
+
+        if let pendingCtx = conversationLoadContext,
+           SWRConversationCache.normalizedConversationLookupKey(pendingCtx.targetId) == targetKey,
+           pendingConversationLoad?.isPending == true {
+            let waitDeadline = ContinuousClock.now + requestTimeout
+            while pendingConversationLoad?.isPending == true && ContinuousClock.now < waitDeadline {
+                try Task.checkCancellation()
+                try await Task.sleep(for: .milliseconds(40))
+            }
+        }
+
+        if let currentId = currentRouteConversationId() {
+            if SWRConversationCache.normalizedConversationLookupKey(currentId) == targetKey {
+                return
+            }
+            let authUser = authState.activeAccount?.authUserIndex ?? accountRegistry?.lastActiveAuthUserIndex
+            _ = try await loadConversation(id: rawTarget, authUser: authUser, cancelActiveStream: false)
+            return
+        }
+
+        if webView.url == nil || (webView.url.map(isNewChatRoute) ?? false) {
+            let authUser = authState.activeAccount?.authUserIndex ?? accountRegistry?.lastActiveAuthUserIndex
+            _ = try await loadConversation(id: rawTarget, authUser: authUser, cancelActiveStream: false)
+        }
     }
 
     func branchConversation(
@@ -879,6 +893,29 @@ final class GeminiSessionEngine: NSObject, ChatTransport, WKNavigationDelegate, 
         openInAppPopup(urlString: target)
     }
 
+    /// Captures non-sensitive engine and DOM diagnostics for debugging and smoke-test failure reports.
+    func captureDiagnostics() async -> [String: Any] {
+        let domDiagnostics: [String: Any]
+        if let driver = writeDriver {
+            domDiagnostics = await driver.captureDOMDiagnostics(in: webView)
+        } else {
+            domDiagnostics = [:]
+        }
+        return [
+            "urlPath": webView.url?.path ?? "",
+            "isLoading": webView.isLoading,
+            "isSignedIn": authState.isSignedIn,
+            "activeAuthUserIndex": authState.activeAccount?.authUserIndex as Any,
+            "isTemporaryChat": isTemporaryChat,
+            "availableModelsCount": availableModels.count,
+            "selectedModelId": selectedModelId ?? "",
+            "hasActiveStream": activeStreamSession != nil,
+            "activeChallengeKind": activeChallenge?.kind.rawValue ?? "",
+            "openStreamBufferCount": streamBuffers.count,
+            "dom": domDiagnostics
+        ]
+    }
+
     /// Updates the WebView's User-Agent string (takes effect on the next navigation/reload).
     func updateUserAgent(_ userAgent: String) {
         webView.customUserAgent = userAgent
@@ -887,6 +924,39 @@ final class GeminiSessionEngine: NSObject, ChatTransport, WKNavigationDelegate, 
     /// Loads a URL directly in the underlying WebView (used by Classic Web Mode handoffs).
     func loadDirectURL(_ url: URL) {
         webView.load(URLRequest(url: url))
+    }
+
+    /// Cancels in-flight work and resets cached auth/account probes after browsing data is cleared
+    /// so re-signing into the same Google account always triggers `.authStateChanged`.
+    func resetForBrowsingDataCleared() {
+        finishActiveStream(throwing: ChatTransportError.cancelled)
+        cancelPendingHomeLoad(failWith: ChatTransportError.cancelled)
+        cancelPendingConversationLoad(failWith: ChatTransportError.cancelled)
+        if let pendingRefresh = pendingRecentRefresh {
+            pendingRecentRefresh = nil
+            pendingRefresh.fail(with: ChatTransportError.cancelled)
+        }
+        listAccountsTask?.cancel()
+        listAccountsTask = nil
+        temporaryChatController.cancel()
+        streamBuffers.removeAll()
+
+        popupCoordinator.closeAll()
+        GeminiGraphQLClient.clearPersistedQueryCache()
+        webView.stopLoading()
+
+        authState = .unknown
+        latestBootSnapshot = nil
+        latestPeopleProfile = nil
+        latestUserStatus = nil
+        lastObservedRPCPermissionDenied = false
+        knownAccounts = []
+        recentConversations = []
+        activeChallenge = nil
+    }
+
+    @objc private func handleBrowsingDataClearedNotification() {
+        resetForBrowsingDataCleared()
     }
 
     /// Enables or disables hidden-WebView CSS paint suppression on this engine.
@@ -1022,23 +1092,12 @@ final class GeminiSessionEngine: NSObject, ChatTransport, WKNavigationDelegate, 
         initiatedByFrame frame: WKFrameInfo,
         completionHandler: @escaping @MainActor ([URL]?) -> Void
     ) {
-        let panel = NSOpenPanel()
-        panel.allowsMultipleSelection = parameters.allowsMultipleSelection
-        if parameters.allowsDirectories {
-            panel.canChooseDirectories = true
-            panel.canChooseFiles = false
-        } else {
-            panel.canChooseFiles = true
-            panel.canChooseDirectories = false
-        }
-
-        if let window = webView.window {
-            panel.beginSheetModal(for: window) { response in
-                completionHandler(response == .OK ? panel.urls : nil)
-            }
-        } else {
-            completionHandler(nil)
-        }
+        GeminiWebKitDelegateHelpers.presentOpenPanel(
+            parameters: parameters,
+            for: webView,
+            allowModalFallback: false,
+            completionHandler: completionHandler
+        )
     }
 
     func webView(
@@ -1048,13 +1107,7 @@ final class GeminiSessionEngine: NSObject, ChatTransport, WKNavigationDelegate, 
         type: WKMediaCaptureType,
         decisionHandler: @escaping @MainActor (WKPermissionDecision) -> Void
     ) {
-        if origin.`protocol` == "https",
-           origin.host == GeminiBridgeSelectors.Endpoints.geminiHost,
-           type == .microphone {
-            decisionHandler(.grant)
-        } else {
-            decisionHandler(.deny)
-        }
+        decisionHandler(GeminiWebKitDelegateHelpers.evaluateMediaCapturePermission(origin: origin, type: type))
     }
 
     // MARK: - WKScriptMessageHandler
@@ -1067,20 +1120,8 @@ final class GeminiSessionEngine: NSObject, ChatTransport, WKNavigationDelegate, 
         case ScriptHandlerName.bridge:
             handleBridgeMessage(message.body)
 
-        case ScriptHandlerName.imeEnterFix:
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-                self?.sendSyntheticEnterKey()
-            }
-
         case ScriptHandlerName.temporaryChatIntent:
             temporaryChatController.ensure(reason: "page")
-
-        case ScriptHandlerName.themeColor:
-            if let cssColor = message.body as? String,
-               let parsedColor = Self.parseCSSColor(cssColor) {
-                webView.underPageBackgroundColor = parsedColor
-                onPageBackgroundColorChanged?(parsedColor)
-            }
 
         #if DEBUG
         case ScriptHandlerName.consoleLog:
@@ -1178,6 +1219,9 @@ final class GeminiSessionEngine: NSObject, ChatTransport, WKNavigationDelegate, 
     private func handleBatchExecuteMessage(_ payload: JSONValue) {
         let status = payload["status"]?.intValue ?? 0
         let url = payload["url"]?.nonEmptyStringValue.flatMap { URL(string: $0) }
+        if url?.query?.contains("_lg_probe=1") == true {
+            return
+        }
         if status == 401 || status == 403 {
             let banner = challengeBanner(forHTTPStatus: status, url: url)
             handleChallengeEncountered(banner)
@@ -1436,9 +1480,24 @@ final class GeminiSessionEngine: NSObject, ChatTransport, WKNavigationDelegate, 
             processStreamOutputs(trailingOutputs, requestId: requestId)
         }
 
+        guard let active = activeStreamSession, !active.isFinalizing else {
+            return
+        }
+
         let transport = payload["transport"]?.stringValue.flatMap(GeminiBridgeScript.TransportKind.init(rawValue:))
-        if let active = activeStreamSession,
-           shouldTerminateActiveStream(active, forRequestId: requestId, transport: transport) {
+        if transport == .processSession {
+            // Closure WebChannel rotates hanging GET `/v1/processSession` sockets mid-turn;
+            // unbind so the next socket binds seamlessly, and complete cleanly if no follow-up socket arrives.
+            if active.boundRequestId == requestId {
+                activeStreamSession?.boundRequestId = nil
+                if active.receivedAnyFrame {
+                    scheduleBackchannelCompletionGrace(sessionId: active.id)
+                }
+            }
+            return
+        }
+
+        if shouldTerminateActiveStream(active, forRequestId: requestId, transport: transport) {
             finishActiveStream(throwing: nil)
         }
     }
@@ -1449,9 +1508,41 @@ final class GeminiSessionEngine: NSObject, ChatTransport, WKNavigationDelegate, 
         if let requestId {
             streamBuffers.removeValue(forKey: requestId)
         }
+
+        // Once `isFinal` has already been received (during the 80ms DOM artifact enrichment window),
+        // page-side WebChannel/XHR teardown (`xhr.abort()`) must never fail the completed turn.
+        guard let active = activeStreamSession, !active.isFinalizing else {
+            return
+        }
+
         let message = payload["message"]?.nonEmptyStringValue ?? "Stream connection failed."
-        if let active = activeStreamSession,
-           requestId.map({ shouldTerminateActiveStream(active, forRequestId: $0, transport: transport) }) ?? true {
+        let isPageAbort = message.caseInsensitiveCompare("abort") == .orderedSame
+            || message.localizedCaseInsensitiveContains("aborterror")
+
+        if isPageAbort {
+            if transport == .processSession {
+                if active.boundRequestId == requestId {
+                    activeStreamSession?.boundRequestId = nil
+                    if active.receivedAnyFrame {
+                        scheduleBackchannelCompletionGrace(sessionId: active.id)
+                    }
+                }
+                return
+            }
+            if active.boundRequestId == nil {
+                return
+            }
+            if active.boundRequestId == requestId {
+                if active.receivedAnyFrame {
+                    finishActiveStream(throwing: nil)
+                } else {
+                    activeStreamSession?.boundRequestId = nil
+                }
+                return
+            }
+        }
+
+        if requestId.map({ shouldTerminateActiveStream(active, forRequestId: $0, transport: transport) }) ?? true {
             finishActiveStream(throwing: ChatTransportError.networkError(message: message))
         }
     }
@@ -1502,21 +1593,56 @@ final class GeminiSessionEngine: NSObject, ChatTransport, WKNavigationDelegate, 
                     selectedModelId = modeId
                 }
 
-                guard var session = activeStreamSession else {
+                guard var session = activeStreamSession, !session.isFinalizing else {
                     continue
                 }
                 if session.boundRequestId == nil {
                     session.boundRequestId = requestId
                 }
+                session.receivedAnyFrame = true
+                session.backchannelGraceTask?.cancel()
+                session.backchannelGraceTask = nil
+
                 let cumulative = session.accumulator.merge(parsedFrame.delta)
+                if cumulative.isFinal {
+                    session.isFinalizing = true
+                    activeStreamSession = session
+                    session.continuation.yield(cumulative)
+                    finalizeStreamWithDOMEnrichment(sessionId: session.id, cumulative: cumulative)
+                    return
+                }
                 activeStreamSession = session
                 session.continuation.yield(cumulative)
-
-                if cumulative.isFinal {
-                    finalizeStreamWithDOMEnrichment(sessionId: session.id, cumulative: cumulative)
-                }
             }
         }
+    }
+
+    private func scheduleBackchannelCompletionGrace(sessionId: UUID) {
+        guard var session = activeStreamSession, session.id == sessionId, !session.isFinalizing else {
+            return
+        }
+        session.backchannelGraceTask?.cancel()
+        session.backchannelGraceTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(for: .milliseconds(1200))
+            } catch {
+                return
+            }
+            guard let self,
+                  var current = self.activeStreamSession,
+                  current.id == sessionId,
+                  !current.isFinalizing,
+                  current.boundRequestId == nil else {
+                return
+            }
+            let finalized = current.accumulator.merge(StreamingDelta(isThinkingComplete: true, isFinal: true))
+            current.isFinalizing = true
+            current.backchannelGraceTask = nil
+            self.activeStreamSession = current
+            current.continuation.yield(finalized)
+            self.finalizeStreamWithDOMEnrichment(sessionId: sessionId, cumulative: finalized)
+        }
+        activeStreamSession = session
     }
 
     private func makeStreamBuffer(for transport: GeminiBridgeScript.TransportKind) -> StreamBufferState {
@@ -1534,7 +1660,12 @@ final class GeminiSessionEngine: NSObject, ChatTransport, WKNavigationDelegate, 
         enableProgressPolling: Bool = false,
         driverAction: @escaping @MainActor (any GeminiWriteDriving) async throws -> Void
     ) -> AsyncThrowingStream<StreamingDelta, Error> {
+        let previousBoundRequestId = activeStreamSession?.boundRequestId
         finishActiveStream(throwing: ChatTransportError.cancelled)
+        if streamBuffers.count > 16 {
+            let retainedRequestIds: Set<String> = previousBoundRequestId.map { [$0] } ?? []
+            streamBuffers = streamBuffers.filter { retainedRequestIds.contains($0.key) }
+        }
 
         let sessionId = UUID()
         return AsyncThrowingStream { continuation in
@@ -1545,6 +1676,7 @@ final class GeminiSessionEngine: NSObject, ChatTransport, WKNavigationDelegate, 
                     }
                     self.activeStreamSession?.driverTask?.cancel()
                     self.activeStreamSession?.progressPollTask?.cancel()
+                    self.activeStreamSession?.backchannelGraceTask?.cancel()
                     self.activeStreamSession = nil
                 }
             }
@@ -1664,6 +1796,7 @@ final class GeminiSessionEngine: NSObject, ChatTransport, WKNavigationDelegate, 
         activeStreamSession = nil
         session.driverTask?.cancel()
         session.progressPollTask?.cancel()
+        session.backchannelGraceTask?.cancel()
         if let error {
             session.continuation.finish(throwing: error)
         } else {
@@ -1674,16 +1807,26 @@ final class GeminiSessionEngine: NSObject, ChatTransport, WKNavigationDelegate, 
     // MARK: - Auth & Home/Conversation Resolution
 
     private func recomputeAuthStateAndEmit() {
-        let resolved = GeminiPayloadParser.resolveAuthState(
+        let seedAccounts = accountRegistry?.accounts ?? knownAccounts
+        var resolved = GeminiPayloadParser.resolveAuthState(
             boot: latestBootSnapshot,
             peopleProfile: latestPeopleProfile,
             rpcPermissionDenied: lastObservedRPCPermissionDenied,
             userStatusCode: latestUserStatus?.statusCode,
-            existingAvailableAccounts: knownAccounts
+            existingAvailableAccounts: seedAccounts
         )
 
-        if case .signedIn(_, let available) = resolved {
-            knownAccounts = available
+        switch resolved {
+        case .signedIn(let active, let available):
+            if let accountRegistry {
+                resolved = accountRegistry.recordSignedIn(active: active, additional: available)
+            }
+            knownAccounts = resolved.availableAccounts
+        case .signedOut:
+            accountRegistry?.handleSignedOut(atAuthUserIndex: homeLoadCollector?.requestedAuthUser)
+            knownAccounts = accountRegistry?.accounts ?? []
+        case .unknown:
+            break
         }
 
         if resolved != authState {
@@ -1712,7 +1855,7 @@ final class GeminiSessionEngine: NSObject, ChatTransport, WKNavigationDelegate, 
                 peopleProfile: collector.peopleProfile,
                 rpcPermissionDenied: collector.rpcPermissionDenied,
                 userStatusCode: collector.userStatus?.statusCode,
-                existingAvailableAccounts: knownAccounts
+                existingAvailableAccounts: accountRegistry?.accounts ?? knownAccounts
             )
 
             // Immediate completion for verified signed-out sessions.
@@ -1786,6 +1929,10 @@ final class GeminiSessionEngine: NSObject, ChatTransport, WKNavigationDelegate, 
             isTemporaryChat: effectiveTempChat
         )
         pending.succeed(with: result)
+
+        if authState.isSignedIn {
+            scheduleMultiAccountCookieDiscovery()
+        }
     }
 
     private func handleParsedConversationTurns(_ turns: [ChatTurn]) {
@@ -2026,7 +2173,158 @@ final class GeminiSessionEngine: NSObject, ChatTransport, WKNavigationDelegate, 
             onEvent?(.challengeCleared)
         }
         webView.load(URLRequest(url: url))
+        scheduleMultiAccountCookieDiscovery()
     }
+
+    /// Probes signed-in Google multi-login slots (`/u/0/app`, `/u/1/app`, ...) inside WebKit's
+    /// isolated `.defaultClient` world on `https://gemini.google.com` (reusing same-origin `HttpOnly`
+    /// cookies and `GeminiPayloadParser.parsePeopleProfile`) and merges them non-destructively into
+    /// `AccountRegistry` so switching accounts never drops sibling accounts.
+    private func scheduleMultiAccountCookieDiscovery() {
+        guard expectedHost == GeminiBridgeSelectors.Endpoints.geminiHost,
+              webView.url?.host?.lowercased() == GeminiBridgeSelectors.Endpoints.geminiHost else {
+            return
+        }
+        listAccountsTask?.cancel()
+        listAccountsTask = Task { @MainActor [weak self] in
+            guard let self, !Task.isCancelled else { return }
+            typealias WizKeys = GeminiBridgeSelectors.WizGlobalDataKeys
+            let peopleRpcId = GeminiBridgeSelectors.BatchExecuteRPC.getPeople
+            let probeArguments: [String: Any] = [
+                "authUserIndexKey": WizKeys.authUserIndex,
+                "gaiaUserIdKey": WizKeys.gaiaUserId,
+                "actualUserObfuscatedIdKey": WizKeys.actualUserObfuscatedId,
+                "xsrfTokenKey": WizKeys.xsrfToken,
+                "userEmailKey": WizKeys.userEmail,
+                "rpcPrefixKey": WizKeys.rpcPrefix,
+                "getPeopleRpcId": peopleRpcId
+            ]
+            guard let rawResult = try? await self.webView.callAsyncJavaScript(
+                Self.probeSameOriginMultiAccountsScript,
+                arguments: probeArguments,
+                in: nil,
+                contentWorld: .defaultClient
+            ) as? [String: Any],
+                  let rawEntries = rawResult["accounts"] as? [[String: Any]],
+                  !Task.isCancelled else {
+                return
+            }
+
+            var discovered: [AccountScope] = []
+            for entry in rawEntries {
+                guard let idx = entry["authUserIndex"] as? Int,
+                      let gaiaId = (entry["gaiaId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !gaiaId.isEmpty else {
+                    continue
+                }
+                let wizEmail = (entry["email"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                var profile: PeopleProfile?
+                if let peopleRaw = entry["peopleRaw"] as? String, !peopleRaw.isEmpty {
+                    let frames = GeminiPayloadParser.parseBatchExecuteEnvelope(peopleRaw)
+                    if let inner = frames.first(where: { $0.rpcId == GeminiBridgeSelectors.BatchExecuteRPC.getPeople })?.innerJSON
+                        ?? frames.first?.innerJSON {
+                        profile = GeminiPayloadParser.parsePeopleProfile(inner)
+                    }
+                }
+
+                let resolvedEmail = profile?.email ?? ((wizEmail?.isEmpty == false) ? wizEmail! : "")
+                let resolvedName = profile?.displayName ?? profile?.shortName
+                let scope = AccountScope(
+                    email: resolvedEmail,
+                    gaiaId: gaiaId,
+                    displayName: resolvedName,
+                    avatarURL: profile?.avatarURL,
+                    authUserIndex: idx
+                )
+                discovered.append(scope)
+            }
+
+            guard !discovered.isEmpty else {
+                return
+            }
+
+            if let accountRegistry = self.accountRegistry {
+                _ = accountRegistry.mergeDiscoveredAccounts(discovered)
+                self.knownAccounts = accountRegistry.accounts
+            } else {
+                self.knownAccounts = AccountScope.mergeList(existing: self.knownAccounts, incoming: discovered)
+            }
+
+            if case .signedIn(let currentActive, _) = self.authState {
+                let mergedList = self.accountRegistry?.accounts ?? self.knownAccounts
+                let enrichedActive = mergedList.first(where: {
+                    $0.authUserIndex == currentActive.authUserIndex || $0.scopeId == currentActive.scopeId
+                }) ?? currentActive
+                let nextState: AuthState = .signedIn(active: enrichedActive, available: mergedList)
+                if nextState != self.authState {
+                    self.authState = nextState
+                    self.onEvent?(.authStateChanged(nextState))
+                }
+            }
+        }
+    }
+
+    private nonisolated static let probeSameOriginMultiAccountsScript = #"""
+    const discovered = [];
+    const seenGaia = new Set();
+    for (let idx = 0; idx < 5; idx += 1) {
+        let html = '';
+        try {
+            const resp = await fetch(`/u/${idx}/app?_lg_probe=1`, { credentials: 'include' });
+            if (!resp.ok) break;
+            html = await resp.text();
+        } catch (_) {
+            break;
+        }
+        const marker = 'WIZ_global_data = ';
+        const startPos = html.indexOf(marker);
+        if (startPos === -1) break;
+        const jsonStart = html.indexOf('{', startPos);
+        const scriptEnd = html.indexOf('</script>', jsonStart);
+        if (jsonStart === -1 || scriptEnd === -1) break;
+        let jsonText = html.slice(jsonStart, scriptEnd).trim();
+        if (jsonText.endsWith(';')) jsonText = jsonText.slice(0, -1).trim();
+        let wiz = null;
+        try {
+            wiz = JSON.parse(jsonText);
+        } catch (_) {
+            break;
+        }
+        const qrtx = String(wiz[authUserIndexKey] ?? '');
+        const gaiaId = String(wiz[gaiaUserIdKey] || wiz[actualUserObfuscatedIdKey] || '').trim();
+        const xsrf = String(wiz[xsrfTokenKey] || '').trim();
+        if (!gaiaId || !xsrf) break;
+        if (qrtx !== '' && Number(qrtx) !== idx) break;
+        if (seenGaia.has(gaiaId)) break;
+        seenGaia.add(gaiaId);
+
+        const email = String(wiz[userEmailKey] || '').trim();
+        let peopleRaw = '';
+        try {
+            const rpcPrefix = String(wiz[rpcPrefixKey] || `/u/${idx}/_/BardChatUi`);
+            const params = new URLSearchParams();
+            params.set('f.req', JSON.stringify([[[getPeopleRpcId, '[[null,null,null,null,null,null,null,null,null,null,null,null,null,null,1]]', null, 'generic']]]));
+            params.set('at', xsrf);
+            const pResp = await fetch(`${rpcPrefix}/data/batchexecute?rpcids=${encodeURIComponent(getPeopleRpcId)}&_lg_probe=1`, {
+                method: 'POST',
+                credentials: 'include',
+                headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
+                body: params.toString()
+            });
+            if (pResp.ok) {
+                peopleRaw = await pResp.text();
+            }
+        } catch (_) {}
+
+        discovered.push({
+            authUserIndex: idx,
+            gaiaId: gaiaId,
+            email: email,
+            peopleRaw: peopleRaw
+        });
+    }
+    return { accounts: discovered };
+    """#
 
     private func buildRouteURL(_ route: GeminiURLRoute) -> URL {
         let canonical = route.canonicalURL
@@ -2082,8 +2380,7 @@ final class GeminiSessionEngine: NSObject, ChatTransport, WKNavigationDelegate, 
     // MARK: - Navigation Failure & Waiter Cleanup
 
     private func handleNavigationFailure(_ error: Error) {
-        let nsError = error as NSError
-        if isIgnoredNavigationError(nsError) {
+        if GeminiWebKitDelegateHelpers.isIgnoredNavigationError(error) {
             return
         }
         let transportError = ChatTransportError.networkError(message: error.localizedDescription)
@@ -2093,14 +2390,6 @@ final class GeminiSessionEngine: NSObject, ChatTransport, WKNavigationDelegate, 
             pendingRecentRefresh = nil
             pendingRefresh.fail(with: transportError)
         }
-    }
-
-    private func isIgnoredNavigationError(_ error: NSError) -> Bool {
-        if error.code == NSURLErrorCancelled {
-            return true
-        }
-        return error.domain == "WebKitErrorDomain"
-            && error.code == WebKitErrorFrameLoadInterruptedByPolicyChange
     }
 
     private func cancelPendingHomeLoad(failWith error: Error? = ChatTransportError.cancelled) {
@@ -2132,40 +2421,6 @@ final class GeminiSessionEngine: NSObject, ChatTransport, WKNavigationDelegate, 
         renderSuppressionTask = Task { @MainActor [weak self] in
             guard let self, !Task.isCancelled else { return }
             await self.renderSuppressor.reconcileNavigation(in: self.webView)
-        }
-    }
-
-    // MARK: - Classic Web Mode Compatibility Helpers
-
-    private static func parseCSSColor(_ css: String) -> NSColor? {
-        let numbers = css
-            .components(separatedBy: CharacterSet(charactersIn: "0123456789.").inverted)
-            .compactMap { Double($0) }
-        guard numbers.count >= 3 else {
-            return nil
-        }
-        let r = min(max(numbers[0] / 255.0, 0), 1)
-        let g = min(max(numbers[1] / 255.0, 0), 1)
-        let b = min(max(numbers[2] / 255.0, 0), 1)
-        return NSColor(srgbRed: r, green: g, blue: b, alpha: 1.0)
-    }
-
-    private func sendSyntheticEnterKey() {
-        guard let window = webView.window,
-              let source = CGEventSource(stateID: .combinedSessionState) else {
-            return
-        }
-        if let cgDown = CGEvent(keyboardEventSource: source, virtualKey: 0x24, keyDown: true) {
-            cgDown.flags = []
-            if let nsDown = NSEvent(cgEvent: cgDown) {
-                window.sendEvent(nsDown)
-            }
-        }
-        if let cgUp = CGEvent(keyboardEventSource: source, virtualKey: 0x24, keyDown: false) {
-            cgUp.flags = []
-            if let nsUp = NSEvent(cgEvent: cgUp) {
-                window.sendEvent(nsUp)
-            }
         }
     }
 }

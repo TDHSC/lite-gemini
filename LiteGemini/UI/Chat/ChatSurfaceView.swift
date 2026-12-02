@@ -18,6 +18,7 @@ struct ChatSurfaceView<TopBar: View, EmptyState: View, Composer: View>: View {
     var isQuickMode: Bool
     var onOpenArtifact: ((ArtifactCardInfo) -> Void)?
     var onOpenInWebMode: ((String?) -> Void)?
+    var onVerifyChallenge: ((ChallengeBannerState) -> Void)?
     var onSaveInlineImage: ((ImageAttachment) -> Void)?
     var onQuoteSelection: ((String) -> Void)?
     var onAskBtwSelection: ((String) -> Void)?
@@ -26,6 +27,7 @@ struct ChatSurfaceView<TopBar: View, EmptyState: View, Composer: View>: View {
     @ViewBuilder var composer: () -> Composer
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.quickModeChallengeHandlers) private var quickModeChallengeHandlers
     @State private var measuredComposerHeight: CGFloat = 72
     @Namespace private var surfaceGlassNamespace
 
@@ -36,6 +38,7 @@ struct ChatSurfaceView<TopBar: View, EmptyState: View, Composer: View>: View {
         isQuickMode: Bool = false,
         onOpenArtifact: ((ArtifactCardInfo) -> Void)? = nil,
         onOpenInWebMode: ((String?) -> Void)? = nil,
+        onVerifyChallenge: ((ChallengeBannerState) -> Void)? = nil,
         onSaveInlineImage: ((ImageAttachment) -> Void)? = nil,
         onQuoteSelection: ((String) -> Void)? = nil,
         onAskBtwSelection: ((String) -> Void)? = nil,
@@ -49,6 +52,7 @@ struct ChatSurfaceView<TopBar: View, EmptyState: View, Composer: View>: View {
         self.isQuickMode = isQuickMode
         self.onOpenArtifact = onOpenArtifact
         self.onOpenInWebMode = onOpenInWebMode
+        self.onVerifyChallenge = onVerifyChallenge
         self.onSaveInlineImage = onSaveInlineImage
         self.onQuoteSelection = onQuoteSelection
         self.onAskBtwSelection = onAskBtwSelection
@@ -102,8 +106,32 @@ struct ChatSurfaceView<TopBar: View, EmptyState: View, Composer: View>: View {
                 )
             }
 
-            topBar()
-                .zIndex(2)
+            VStack(spacing: 0) {
+                topBar()
+
+                if isQuickMode {
+                    if store.isSyncing {
+                        IndeterminateTopSyncBar()
+                            .transition(.opacity)
+                    }
+
+                    LiquidGlassContainer(spacing: 8) {
+                        if let banner = store.challengeBanner {
+                            ChallengeBannerView(
+                                banner: banner,
+                                onVerifyInPopup: { handleQuickModeVerifyChallenge(banner) },
+                                onSwitchToWebMode: handleQuickModeSwitchToWebMode,
+                                onDismiss: { store.challengeBanner = nil }
+                            )
+                            .liquidGlassID("quick-challenge-banner", in: surfaceGlassNamespace)
+                            .liquidGlassTransitionMaterialize()
+                            .padding(.horizontal, 12)
+                            .padding(.top, 8)
+                        }
+                    }
+                }
+            }
+            .zIndex(2)
         }
         .overlay(alignment: .bottom) {
             LiquidGlassContainer(spacing: 8) {
@@ -120,7 +148,27 @@ struct ChatSurfaceView<TopBar: View, EmptyState: View, Composer: View>: View {
                 }
             }
         }
+        .animation(.easeOut(duration: 0.20), value: store.isSyncing)
+        .animation(LiquidGlassMotion.materialize(reduceMotion: reduceMotion), value: store.challengeBanner)
         .animation(LiquidGlassMotion.materialize(reduceMotion: reduceMotion), value: store.lastErrorMessage)
+    }
+
+    private func handleQuickModeVerifyChallenge(_ banner: ChallengeBannerState) {
+        if let onVerifyChallenge {
+            onVerifyChallenge(banner)
+        } else if let quickModeChallengeHandlers {
+            quickModeChallengeHandlers.onVerifyChallenge(banner)
+        } else {
+            onOpenInWebMode?(store.conversationId)
+        }
+    }
+
+    private func handleQuickModeSwitchToWebMode() {
+        if let onOpenInWebMode {
+            onOpenInWebMode(store.conversationId)
+        } else {
+            quickModeChallengeHandlers?.onSwitchToWebMode()
+        }
     }
 
     // MARK: - Constant-Identity Composer Slot
@@ -178,6 +226,27 @@ private struct InlineSurfaceErrorBanner: View {
         .padding(.vertical, 8)
         .frame(maxWidth: 560)
         .glassCard(cornerRadius: 12, variant: .clear, tint: LiquidGlassColors.warningGlassTint)
+    }
+}
+
+// MARK: - QuickModeChallengeHandlers
+
+/// Action pair injected by `QuickRootView` so Quick Mode's `ChatSurfaceView` can present and
+/// resolve `ChallengeBannerView` actions without coupling Quick panel host call sites.
+@MainActor
+struct QuickModeChallengeHandlers {
+    let onVerifyChallenge: (ChallengeBannerState) -> Void
+    let onSwitchToWebMode: () -> Void
+}
+
+private struct QuickModeChallengeHandlersKey: EnvironmentKey {
+    nonisolated static var defaultValue: QuickModeChallengeHandlers? { nil }
+}
+
+extension EnvironmentValues {
+    var quickModeChallengeHandlers: QuickModeChallengeHandlers? {
+        get { self[QuickModeChallengeHandlersKey.self] }
+        set { self[QuickModeChallengeHandlersKey.self] = newValue }
     }
 }
 

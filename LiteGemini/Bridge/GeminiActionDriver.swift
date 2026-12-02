@@ -16,7 +16,7 @@ final class GeminiActionDriver {
     // MARK: - Constants
 
     /// Default bounded timeout enforced across DOM lookup, upload readiness, and submission steps
-    static let defaultTimeout: Duration = .seconds(15)
+    static let defaultTimeout: Duration = .seconds(10)
 
     /// Wait window after synthetic `paste` before falling back to `<input type="file">`
     static let defaultPasteFallbackDelay: Duration = .milliseconds(600)
@@ -78,6 +78,60 @@ final class GeminiActionDriver {
         try await stageAttachments(attachments, in: webView, deadline: deadline)
     }
 
+    // MARK: - Transient UI Sanitization & Diagnostics
+
+    /// Dismisses stray CDK/popover overlays and/or cancels open inline `user-query` edit modes
+    /// before mutating hidden-WebView DOM controls.
+    func sanitizeTransientPageUI(
+        closeOverlays: Bool = true,
+        cancelInlineEdit: Bool = true,
+        in webView: WKWebView
+    ) async {
+        guard closeOverlays || cancelInlineEdit else { return }
+        if let result = try? await invokeJS(
+            Self.sanitizeTransientPageUIScript,
+            arguments: [
+                "closeOverlays": closeOverlays,
+                "cancelInlineEdit": cancelInlineEdit,
+                "userQuerySelectors": GeminiBridgeSelectors.ConversationDOM.userQuery.all,
+                "editCancelSelectors": GeminiBridgeSelectors.ConversationDOM.editPromptCancelButton.all,
+                "scopePrefix": GeminiBridgeSelectors.ConversationDOM.userQuery.primary + " "
+            ],
+            in: webView,
+            action: "sanitizeTransientPageUI"
+        ) {
+            let closedOverlays = boolValue(result["closedOverlays"])
+            let cancelledEdit = boolValue(result["cancelledEdit"])
+            if closedOverlays || cancelledEdit {
+                Self.logger.notice(
+                    "sanitizeTransientPageUI: closedOverlays=\(closedOverlays, privacy: .public) cancelledEdit=\(cancelledEdit, privacy: .public)"
+                )
+            }
+        }
+    }
+
+    /// Captures a zero-secret structural snapshot of the hidden WebView DOM for diagnostics.
+    func captureDOMDiagnostics(in webView: WKWebView) async -> [String: Any] {
+        (try? await invokeJS(
+            Self.captureDOMDiagnosticsScript,
+            arguments: [
+                "inputAreaSelectors": GeminiBridgeSelectors.ComposerDOM.inputArea.all,
+                "editorSelectors": GeminiBridgeSelectors.ComposerDOM.editor.all,
+                "sendButtonSelectors": GeminiBridgeSelectors.ComposerDOM.sendButton.all,
+                "userQuerySelectors": GeminiBridgeSelectors.ConversationDOM.userQuery.all,
+                "editCancelSelectors": GeminiBridgeSelectors.ConversationDOM.editPromptCancelButton.all,
+                "modelResponseSelectors": GeminiBridgeSelectors.ConversationDOM.modelResponse.all,
+                "modelResponseScopePrefix": GeminiBridgeSelectors.ConversationDOM.modelResponse.primary + " ",
+                "regenerateButtonSelectors": GeminiBridgeSelectors.ConversationDOM.regenerateButton.all,
+                "overlayMenuItemSelectors": GeminiBridgeSelectors.ConversationDOM.overlayMenuItems.all,
+                "tempChatHostSelectors": GeminiBridgeSelectors.ComposerDOM.tempChatHost.all
+            ],
+            in: webView,
+            action: "captureDOMDiagnostics",
+            ignoreCancellation: true
+        )) ?? [:]
+    }
+
     // MARK: - Prompt Submission & Stop
 
     /// Stages optional attachments, injects `text` into Gemini's composer editor, waits for
@@ -93,6 +147,8 @@ final class GeminiActionDriver {
                 reason: "Cannot submit an empty prompt without attachments."
             )
         }
+
+        await sanitizeTransientPageUI(closeOverlays: true, cancelInlineEdit: true, in: webView)
 
         let startedAt = ContinuousClock.now
         let deadline = startedAt + timeout
@@ -209,6 +265,8 @@ final class GeminiActionDriver {
             throw ChatTransportError.modelUnavailable(id: id)
         }
 
+        await sanitizeTransientPageUI(closeOverlays: false, cancelInlineEdit: true, in: webView)
+
         let startedAt = ContinuousClock.now
         let deadline = startedAt + timeout
 
@@ -240,87 +298,91 @@ final class GeminiActionDriver {
             )
         }
 
-        // Wait for the menu container and its option items to mount.
-        var sawContainer = false
-        var sawItems = false
-        var emptyItemsGraceDeadline: ContinuousClock.Instant?
+        do {
+            // Wait for the menu container and its option items to mount.
+            var sawContainer = false
+            var sawItems = false
+            var emptyItemsGraceDeadline: ContinuousClock.Instant?
 
-        while ContinuousClock.now < deadline {
-            try Task.checkCancellation()
-            let probe = try await invokeJS(
-                Self.probeModelMenuScript,
+            while ContinuousClock.now < deadline {
+                try Task.checkCancellation()
+                let probe = try await invokeJS(
+                    Self.probeModelMenuScript,
+                    arguments: [
+                        "menuSelectors": GeminiBridgeSelectors.ComposerDOM.modelMenuContainer.all,
+                        "itemSelectors": GeminiBridgeSelectors.ComposerDOM.modelMenuItem.all
+                    ],
+                    in: webView,
+                    action: "selectModel.probeMenu"
+                )
+                let hasMenu = boolValue(probe["hasMenu"])
+                let itemCount = intValue(probe["itemCount"]) ?? 0
+
+                if hasMenu {
+                    sawContainer = true
+                    if itemCount > 0 {
+                        sawItems = true
+                        break
+                    }
+                    if emptyItemsGraceDeadline == nil {
+                        emptyItemsGraceDeadline = min(deadline, ContinuousClock.now + .milliseconds(250))
+                    }
+                    if let grace = emptyItemsGraceDeadline, ContinuousClock.now >= grace {
+                        break
+                    }
+                }
+                try await sleepStep(until: deadline)
+            }
+
+            guard sawContainer else {
+                Self.logger.error("selectModel: model menu container did not appear within timeout")
+                throw ChatTransportError.actionDriverFailed(
+                    reason: "Model picker menu did not open within timeout."
+                )
+            }
+
+            guard sawItems else {
+                Self.logger.error("selectModel: menu opened with zero items for id=\(trimmedId, privacy: .public)")
+                throw ChatTransportError.modelUnavailable(id: id)
+            }
+
+            let pickResult = try await invokeJS(
+                Self.selectModelOptionScript,
                 arguments: [
+                    "itemSelectors": GeminiBridgeSelectors.ComposerDOM.modelMenuItem.all,
                     "menuSelectors": GeminiBridgeSelectors.ComposerDOM.modelMenuContainer.all,
-                    "itemSelectors": GeminiBridgeSelectors.ComposerDOM.modelMenuItem.all
+                    "switcherSelectors": GeminiBridgeSelectors.ComposerDOM.modelSwitcherButton.all,
+                    "modeIdAttr": GeminiBridgeSelectors.ComposerDOM.modelModeIdAttribute,
+                    "labelClass": GeminiBridgeSelectors.ComposerDOM.modelItemLabelClass,
+                    "targetId": trimmedId
                 ],
                 in: webView,
-                action: "selectModel.probeMenu"
+                action: "selectModel.pickOption"
             )
-            let hasMenu = boolValue(probe["hasMenu"])
-            let itemCount = intValue(probe["itemCount"]) ?? 0
 
-            if hasMenu {
-                sawContainer = true
-                if itemCount > 0 {
-                    sawItems = true
-                    break
-                }
-                if emptyItemsGraceDeadline == nil {
-                    emptyItemsGraceDeadline = min(deadline, ContinuousClock.now + .milliseconds(250))
-                }
-                if let grace = emptyItemsGraceDeadline, ContinuousClock.now >= grace {
-                    break
-                }
+            let status = (pickResult["status"] as? String) ?? "missing"
+            switch status {
+            case "selected":
+                let elapsedMs = elapsedMilliseconds(since: startedAt)
+                Self.logger.notice(
+                    "selectModel: selected id=\(trimmedId, privacy: .public) elapsedMs=\(elapsedMs, privacy: .public)"
+                )
+                return
+            case "disabled":
+                Self.logger.error("selectModel: option disabled id=\(trimmedId, privacy: .public)")
+                throw ChatTransportError.modelUnavailable(id: id)
+            case "missing":
+                Self.logger.error("selectModel: option missing id=\(trimmedId, privacy: .public)")
+                throw ChatTransportError.modelUnavailable(id: id)
+            default:
+                Self.logger.error("selectModel: unexpected status=\(status, privacy: .public)")
+                throw ChatTransportError.actionDriverFailed(
+                    reason: "Failed to select model option."
+                )
             }
-            try await sleepStep(until: deadline)
-        }
-
-        guard sawContainer else {
-            Self.logger.error("selectModel: model menu container did not appear within timeout")
-            throw ChatTransportError.actionDriverFailed(
-                reason: "Model picker menu did not open within timeout."
-            )
-        }
-
-        guard sawItems else {
+        } catch {
             await closeModelMenuIfNeeded(in: webView)
-            Self.logger.error("selectModel: menu opened with zero items for id=\(trimmedId, privacy: .public)")
-            throw ChatTransportError.modelUnavailable(id: id)
-        }
-
-        let pickResult = try await invokeJS(
-            Self.selectModelOptionScript,
-            arguments: [
-                "itemSelectors": GeminiBridgeSelectors.ComposerDOM.modelMenuItem.all,
-                "menuSelectors": GeminiBridgeSelectors.ComposerDOM.modelMenuContainer.all,
-                "switcherSelectors": GeminiBridgeSelectors.ComposerDOM.modelSwitcherButton.all,
-                "modeIdAttr": GeminiBridgeSelectors.ComposerDOM.modelModeIdAttribute,
-                "labelClass": GeminiBridgeSelectors.ComposerDOM.modelItemLabelClass,
-                "targetId": trimmedId
-            ],
-            in: webView,
-            action: "selectModel.pickOption"
-        )
-
-        let status = (pickResult["status"] as? String) ?? "missing"
-        switch status {
-        case "selected":
-            let elapsedMs = elapsedMilliseconds(since: startedAt)
-            Self.logger.notice(
-                "selectModel: selected id=\(trimmedId, privacy: .public) elapsedMs=\(elapsedMs, privacy: .public)"
-            )
-            return
-        case "disabled":
-            Self.logger.error("selectModel: option disabled id=\(trimmedId, privacy: .public)")
-            throw ChatTransportError.modelUnavailable(id: id)
-        case "missing":
-            Self.logger.error("selectModel: option missing id=\(trimmedId, privacy: .public)")
-            throw ChatTransportError.modelUnavailable(id: id)
-        default:
-            Self.logger.error("selectModel: unexpected status=\(status, privacy: .public)")
-            throw ChatTransportError.actionDriverFailed(
-                reason: "Failed to select model option."
-            )
+            throw error
         }
     }
 
@@ -334,6 +396,8 @@ final class GeminiActionDriver {
                 reason: "Edited prompt text cannot be empty."
             )
         }
+
+        await sanitizeTransientPageUI(closeOverlays: true, cancelInlineEdit: false, in: webView)
 
         let startedAt = ContinuousClock.now
         let deadline = startedAt + timeout
@@ -371,85 +435,109 @@ final class GeminiActionDriver {
             )
         }
 
-        // Step 2: Wait for the edit field inside the latest user query and inject `newText`.
-        var fieldUpdated = false
-        while ContinuousClock.now < deadline {
-            try Task.checkCancellation()
-            let injectResult = try await invokeJS(
-                Self.injectLatestTurnEditTextScript,
-                arguments: [
-                    "userQuerySelectors": GeminiBridgeSelectors.ConversationDOM.userQuery.all,
-                    "editFieldSelectors": GeminiBridgeSelectors.ConversationDOM.editPromptField.all,
-                    "scopePrefix": GeminiBridgeSelectors.ConversationDOM.userQuery.primary + " ",
-                    "newText": newText
-                ],
-                in: webView,
-                action: "editLatestTurn.injectText"
-            )
-            if boolValue(injectResult["ok"]) {
-                fieldUpdated = true
-                break
+        // Step 2 & 3: Inject `newText` and click Update; always close inline edit mode if anything fails.
+        do {
+            var fieldUpdated = false
+            while ContinuousClock.now < deadline {
+                try Task.checkCancellation()
+                let injectResult = try await invokeJS(
+                    Self.injectLatestTurnEditTextScript,
+                    arguments: [
+                        "userQuerySelectors": GeminiBridgeSelectors.ConversationDOM.userQuery.all,
+                        "editFieldSelectors": GeminiBridgeSelectors.ConversationDOM.editPromptField.all,
+                        "scopePrefix": GeminiBridgeSelectors.ConversationDOM.userQuery.primary + " ",
+                        "newText": newText
+                    ],
+                    in: webView,
+                    action: "editLatestTurn.injectText"
+                )
+                if boolValue(injectResult["ok"]) {
+                    fieldUpdated = true
+                    break
+                }
+                try await sleepStep(until: deadline)
             }
-            try await sleepStep(until: deadline)
-        }
 
-        guard fieldUpdated else {
-            Self.logger.error("editLatestTurn: edit prompt field did not appear within timeout")
+            guard fieldUpdated else {
+                Self.logger.error("editLatestTurn: edit prompt field did not appear within timeout")
+                throw ChatTransportError.actionDriverFailed(
+                    reason: "Edit prompt field did not appear within timeout."
+                )
+            }
+
+            var lastUpdateReason = "missing"
+            while true {
+                try Task.checkCancellation()
+                let updateResult = try await invokeJS(
+                    Self.clickLatestTurnScopedButtonScript,
+                    arguments: [
+                        "containerSelectors": GeminiBridgeSelectors.ConversationDOM.userQuery.all,
+                        "buttonSelectors": GeminiBridgeSelectors.ConversationDOM.editPromptUpdateButton.all,
+                        "scopePrefix": GeminiBridgeSelectors.ConversationDOM.userQuery.primary + " "
+                    ],
+                    in: webView,
+                    action: "editLatestTurn.clickUpdate"
+                )
+                if boolValue(updateResult["clicked"]) {
+                    let elapsedMs = elapsedMilliseconds(since: startedAt)
+                    Self.logger.notice("editLatestTurn: submitted elapsedMs=\(elapsedMs, privacy: .public)")
+                    return
+                }
+                if let reason = updateResult["reason"] as? String {
+                    lastUpdateReason = reason
+                }
+                if ContinuousClock.now >= deadline {
+                    break
+                }
+                try await sleepStep(until: deadline)
+            }
+
+            Self.logger.error("editLatestTurn: update button unavailable reason=\(lastUpdateReason, privacy: .public)")
             throw ChatTransportError.actionDriverFailed(
-                reason: "Edit prompt field did not appear within timeout."
+                reason: "Edit update button was unavailable within timeout (\(lastUpdateReason))."
             )
+        } catch {
+            await cancelLatestTurnEdit(in: webView)
+            throw error
         }
+    }
 
-        // Step 3: Wait for the Update button inside the latest user query to be enabled and click it.
-        var lastUpdateReason = "missing"
-        while true {
-            try Task.checkCancellation()
-            let updateResult = try await invokeJS(
-                Self.clickLatestTurnScopedButtonScript,
-                arguments: [
-                    "containerSelectors": GeminiBridgeSelectors.ConversationDOM.userQuery.all,
-                    "buttonSelectors": GeminiBridgeSelectors.ConversationDOM.editPromptUpdateButton.all,
-                    "scopePrefix": GeminiBridgeSelectors.ConversationDOM.userQuery.primary + " "
-                ],
-                in: webView,
-                action: "editLatestTurn.clickUpdate"
-            )
-            if boolValue(updateResult["clicked"]) {
-                let elapsedMs = elapsedMilliseconds(since: startedAt)
-                Self.logger.notice("editLatestTurn: submitted elapsedMs=\(elapsedMs, privacy: .public)")
-                return
-            }
-            if let reason = updateResult["reason"] as? String {
-                lastUpdateReason = reason
-            }
-            if ContinuousClock.now >= deadline {
-                break
-            }
-            try await sleepStep(until: deadline)
-        }
-
-        Self.logger.error("editLatestTurn: update button unavailable reason=\(lastUpdateReason, privacy: .public)")
-        throw ChatTransportError.actionDriverFailed(
-            reason: "Edit update button was unavailable within timeout (\(lastUpdateReason))."
+    /// Cancels inline edit mode on the latest `user-query` if currently open in the hidden page.
+    func cancelLatestTurnEdit(in webView: WKWebView) async {
+        _ = try? await invokeJS(
+            Self.clickLatestTurnScopedButtonScript,
+            arguments: [
+                "containerSelectors": GeminiBridgeSelectors.ConversationDOM.userQuery.all,
+                "buttonSelectors": GeminiBridgeSelectors.ConversationDOM.editPromptCancelButton.all,
+                "scopePrefix": GeminiBridgeSelectors.ConversationDOM.userQuery.primary + " "
+            ],
+            in: webView,
+            action: "cancelLatestTurnEdit",
+            ignoreCancellation: true
         )
     }
 
-    /// Clicks Regenerate on the latest `model-response` and, if an overlay regenerate menu opens
-    /// in `.cdk-overlay-container`, clicks its primary regenerate option.
+    /// Clicks Regenerate on the latest `model-response` (or Islands action bar) and, whenever
+    /// Gemini opens a Luminous `<gem-popover>` or `.cdk-overlay-container` menu instead of
+    /// regenerating immediately, selects the primary `"Try again"` (`refresh`) option.
     func regenerateLatestTurn(in webView: WKWebView) async throws {
         let startedAt = ContinuousClock.now
         let deadline = startedAt + timeout
 
         var clickedTrigger = false
+        var triggerOpensMenu = false
         var lastReason = "missing-container"
 
         while ContinuousClock.now < deadline {
             try Task.checkCancellation()
             let result = try await invokeJS(
-                Self.clickLatestTurnScopedButtonScript,
+                Self.clickRegenerateTriggerScript,
                 arguments: [
                     "containerSelectors": GeminiBridgeSelectors.ConversationDOM.modelResponse.all,
                     "buttonSelectors": GeminiBridgeSelectors.ConversationDOM.regenerateButton.all,
+                    "menuOptionSelectors": GeminiBridgeSelectors.ConversationDOM.regenerateMenuOption.all,
+                    "moreButtonSelectors": GeminiBridgeSelectors.ConversationDOM.moreActionsButton.all,
+                    "editCancelSelectors": GeminiBridgeSelectors.ConversationDOM.editPromptCancelButton.all,
                     "scopePrefix": GeminiBridgeSelectors.ConversationDOM.modelResponse.primary + " "
                 ],
                 in: webView,
@@ -457,6 +545,7 @@ final class GeminiActionDriver {
             )
             if boolValue(result["clicked"]) {
                 clickedTrigger = true
+                triggerOpensMenu = boolValue(result["opensMenu"])
                 break
             }
             if let reason = result["reason"] as? String {
@@ -472,23 +561,38 @@ final class GeminiActionDriver {
             )
         }
 
-        // Wait one frame, then briefly watch for an optional overlay menu option.
-        let menuDeadline = min(deadline, ContinuousClock.now + regenerateMenuWait)
+        // When the trigger has `gemmenutrigger` / `aria-haspopup="menu"` / `<gem-popover>`, clicking it
+        // only opens the menu and never fires `HLm()` directly — give the popover/overlay ample time to mount.
+        let effectiveMenuWait: Duration = (triggerOpensMenu && regenerateMenuWait == Self.defaultRegenerateMenuWait)
+            ? .milliseconds(1500)
+            : regenerateMenuWait
+        let menuDeadline = min(deadline, ContinuousClock.now + effectiveMenuWait)
+        let hints = Self.variantMatchingHints(for: .tryAgain)
+        let optionCodeString = RegenerateVariant.tryAgain.geminiOptionCode.map(String.init) ?? ""
+        let candidateMenuSelectors = GeminiBridgeSelectors.ConversationDOM.regenerateMenuOption.all
+            + GeminiBridgeSelectors.ConversationDOM.overlayMenuItems.all
         var sawDisabledOption = false
 
         while true {
             try Task.checkCancellation()
             let menuResult = try await invokeJS(
-                Self.clickEnabledControlScript,
+                Self.clickOverlayVariantOptionScript,
                 arguments: [
-                    "selectors": GeminiBridgeSelectors.ConversationDOM.regenerateMenuOption.all
+                    "itemSelectors": candidateMenuSelectors,
+                    "explicitSelectors": [] as [String],
+                    "optionCode": optionCodeString,
+                    "veHints": hints.veIds,
+                    "iconHints": hints.icons,
+                    "testIdHints": hints.testIds,
+                    "keywords": hints.keywords,
+                    "allowFallbackRegenerateOption": true
                 ],
                 in: webView,
                 action: "regenerateLatestTurn.clickMenuOption"
             )
             if boolValue(menuResult["clicked"]) {
                 let elapsedMs = elapsedMilliseconds(since: startedAt)
-                Self.logger.notice("regenerateLatestTurn: clicked overlay option elapsedMs=\(elapsedMs, privacy: .public)")
+                Self.logger.notice("regenerateLatestTurn: clicked menu option elapsedMs=\(elapsedMs, privacy: .public)")
                 return
             }
 
@@ -504,9 +608,28 @@ final class GeminiActionDriver {
         }
 
         if sawDisabledOption {
-            Self.logger.error("regenerateLatestTurn: overlay menu option remained disabled")
+            _ = try? await invokeJS(
+                Self.dismissOverlayScript,
+                arguments: [:],
+                in: webView,
+                action: "regenerateLatestTurn.dismissDisabledOverlay"
+            )
+            Self.logger.error("regenerateLatestTurn: regenerate menu option remained disabled")
             throw ChatTransportError.actionDriverFailed(
                 reason: "Regenerate menu option remained disabled."
+            )
+        }
+
+        if triggerOpensMenu {
+            _ = try? await invokeJS(
+                Self.dismissOverlayScript,
+                arguments: [:],
+                in: webView,
+                action: "regenerateLatestTurn.dismissMissingOverlay"
+            )
+            Self.logger.error("regenerateLatestTurn: menu trigger opened without clickable regenerate option")
+            throw ChatTransportError.actionDriverFailed(
+                reason: "Regenerate menu opened, but no Try again option became available."
             )
         }
 
@@ -586,25 +709,25 @@ final class GeminiActionDriver {
             )
         }
 
-        // Tone/length modifiers: try Modify Response menu first, then Regenerate menu (`1004`/`1005`).
-        let triggerGroups: [[String]] = [
-            GeminiBridgeSelectors.ConversationDOM.modifyResponseButton.all,
-            GeminiBridgeSelectors.ConversationDOM.regenerateButton.all
-        ]
-
-        for triggerSelectors in triggerGroups {
-            if try await openOverlayAndPickVariant(
-                triggerSelectors: triggerSelectors,
-                variant: variant,
-                in: webView,
-                deadline: deadline
-            ) {
-                let elapsedMs = elapsedMilliseconds(since: startedAt)
-                Self.logger.notice(
-                    "regenerateLatestResponse: triggered variant=\(variant.rawValue, privacy: .public) elapsedMs=\(elapsedMs, privacy: .public)"
-                )
-                return
+        // Tone/length modifiers: open the Regenerate / Modify Response menu once without double-toggling identical selectors.
+        var combinedTriggers: [String] = []
+        for sel in GeminiBridgeSelectors.ConversationDOM.regenerateButton.all + GeminiBridgeSelectors.ConversationDOM.modifyResponseButton.all {
+            if !combinedTriggers.contains(sel) {
+                combinedTriggers.append(sel)
             }
+        }
+
+        if try await openOverlayAndPickVariant(
+            triggerSelectors: combinedTriggers,
+            variant: variant,
+            in: webView,
+            deadline: deadline
+        ) {
+            let elapsedMs = elapsedMilliseconds(since: startedAt)
+            Self.logger.notice(
+                "regenerateLatestResponse: triggered variant=\(variant.rawValue, privacy: .public) elapsedMs=\(elapsedMs, privacy: .public)"
+            )
+            return
         }
 
         throw ChatTransportError.actionDriverFailed(
@@ -941,6 +1064,34 @@ final class GeminiActionDriver {
         in webView: WKWebView,
         deadline: ContinuousClock.Instant
     ) async throws -> Bool {
+        let candidateMenuSelectors = GeminiBridgeSelectors.ConversationDOM.regenerateMenuOption.all
+            + GeminiBridgeSelectors.ConversationDOM.overlayMenuItems.all
+        let hints = Self.variantMatchingHints(for: variant)
+        let optionCodeString = variant.geminiOptionCode.map(String.init) ?? ""
+        let explicitSelectors = variant == .retryWithoutTools
+            ? GeminiBridgeSelectors.ConversationDOM.retryWithoutToolButton.all
+            : []
+
+        // If a regenerate/overflow popover is already open, check its items before toggling the trigger closed.
+        let precheck = try await invokeJS(
+            Self.clickOverlayVariantOptionScript,
+            arguments: [
+                "itemSelectors": candidateMenuSelectors,
+                "explicitSelectors": explicitSelectors,
+                "optionCode": optionCodeString,
+                "veHints": hints.veIds,
+                "iconHints": hints.icons,
+                "testIdHints": hints.testIds,
+                "keywords": hints.keywords,
+                "allowFallbackRegenerateOption": false
+            ],
+            in: webView,
+            action: "regenerateVariant.precheckOpenOverlay"
+        )
+        if boolValue(precheck["clicked"]) {
+            return true
+        }
+
         let triggerResult = try await invokeJS(
             Self.clickLatestTurnScopedButtonScript,
             arguments: [
@@ -955,23 +1106,25 @@ final class GeminiActionDriver {
             return false
         }
 
-        let menuWait = regenerateMenuWait > .milliseconds(450) ? regenerateMenuWait : .milliseconds(450)
+        let defaultFloor: Duration = (regenerateMenuWait == Self.defaultRegenerateMenuWait)
+            ? .milliseconds(1000)
+            : .milliseconds(450)
+        let menuWait = regenerateMenuWait > defaultFloor ? regenerateMenuWait : defaultFloor
         let menuDeadline = min(deadline, ContinuousClock.now + menuWait)
-        let (testIdHints, keywords) = Self.variantMatchingHints(for: variant)
-        let optionCodeString = variant.geminiOptionCode.map(String.init) ?? ""
 
         while true {
             try Task.checkCancellation()
             let pickResult = try await invokeJS(
                 Self.clickOverlayVariantOptionScript,
                 arguments: [
-                    "itemSelectors": GeminiBridgeSelectors.ConversationDOM.overlayMenuItems.all,
-                    "explicitSelectors": variant == .retryWithoutTools
-                        ? GeminiBridgeSelectors.ConversationDOM.retryWithoutToolButton.all
-                        : [],
+                    "itemSelectors": candidateMenuSelectors,
+                    "explicitSelectors": explicitSelectors,
                     "optionCode": optionCodeString,
-                    "testIdHints": testIdHints,
-                    "keywords": keywords
+                    "veHints": hints.veIds,
+                    "iconHints": hints.icons,
+                    "testIdHints": hints.testIds,
+                    "keywords": hints.keywords,
+                    "allowFallbackRegenerateOption": false
                 ],
                 in: webView,
                 action: "regenerateVariant.pickOption"
@@ -1018,22 +1171,64 @@ final class GeminiActionDriver {
         return nil
     }
 
-    private nonisolated static func variantMatchingHints(for variant: RegenerateVariant) -> (testIds: [String], keywords: [String]) {
+    private struct VariantMatchingHints {
+        let veIds: [String]
+        let icons: [String]
+        let testIds: [String]
+        let keywords: [String]
+    }
+
+    private nonisolated static func variantMatchingHints(for variant: RegenerateVariant) -> VariantMatchingHints {
         switch variant {
         case .tryAgain:
-            return (["regenerate-option", "try-again", "redo"], ["try again", "redo", "regenerate", "重试", "重新生成"])
+            return VariantMatchingHints(
+                veIds: ["302978", "173911"],
+                icons: ["refresh"],
+                testIds: ["response-regenerate-button", "try-again", "redo-again"],
+                keywords: ["try again", "redo", "regenerate", "重试", "重新生成", "再试一次", "再試一次"]
+            )
         case .shorter:
-            return (["shorter", "modify-shorter"], ["shorter", "更精简", "更短", "简短"])
+            return VariantMatchingHints(
+                veIds: ["302980"],
+                icons: ["compress"],
+                testIds: ["shorter", "modify-shorter"],
+                keywords: ["shorter", "更精简", "更短", "简短", "更簡短"]
+            )
         case .longer:
-            return (["longer", "modify-longer"], ["longer", "更详细", "更长", "详细"])
+            return VariantMatchingHints(
+                veIds: ["302979"],
+                icons: ["expand"],
+                testIds: ["longer", "modify-longer"],
+                keywords: ["longer", "更详细", "更长", "详细", "更詳細"]
+            )
         case .simpler:
-            return (["simpler", "modify-simpler"], ["simpler", "更通俗", "更简单", "通俗"])
+            return VariantMatchingHints(
+                veIds: [],
+                icons: [],
+                testIds: ["simpler", "modify-simpler"],
+                keywords: ["simpler", "更通俗", "更简单", "通俗", "更簡單"]
+            )
         case .casual:
-            return (["casual", "modify-casual"], ["more casual", "casual", "更口语", "更随意", "口语"])
+            return VariantMatchingHints(
+                veIds: [],
+                icons: [],
+                testIds: ["casual", "modify-casual"],
+                keywords: ["more casual", "casual", "更口语", "更随意", "口语", "更口語"]
+            )
         case .professional:
-            return (["professional", "modify-professional"], ["more professional", "professional", "更正式", "更专业", "正式"])
+            return VariantMatchingHints(
+                veIds: [],
+                icons: [],
+                testIds: ["professional", "modify-professional"],
+                keywords: ["more professional", "professional", "更正式", "更专业", "正式", "更專業"]
+            )
         case .retryWithoutTools:
-            return (["retry-without-tool-button", "without-tool"], ["retry without tools", "without tools", "不使用工具"])
+            return VariantMatchingHints(
+                veIds: ["253022"],
+                icons: [],
+                testIds: ["retry-without-tool-button", "without-tool"],
+                keywords: ["retry without tools", "without tools", "不使用工具"]
+            )
         }
     }
 
@@ -1339,6 +1534,8 @@ final class GeminiActionDriver {
     /// Synchronizes Gemini's `toolbox-drawer` tool mode (`Canvas` or `Deep Research`), or clears any
     /// active tool chip when `tool == nil`. Best-effort if the signed-in account hides `toolbox-drawer`.
     func setComposerTool(_ tool: ComposerToolMode?, in webView: WKWebView) async throws {
+        await sanitizeTransientPageUI(closeOverlays: true, cancelInlineEdit: true, in: webView)
+
         let targetKeywords: [String]
         let targetIcons: [String]
         switch tool {
@@ -1541,7 +1738,8 @@ final class GeminiActionDriver {
                 "switcherSelectors": GeminiBridgeSelectors.ComposerDOM.modelSwitcherButton.all
             ],
             in: webView,
-            action: "selectModel.closeMenu"
+            action: "selectModel.closeMenu",
+            ignoreCancellation: true
         )
     }
 
@@ -1551,9 +1749,12 @@ final class GeminiActionDriver {
         _ functionBody: String,
         arguments: [String: Any],
         in webView: WKWebView,
-        action: String
+        action: String,
+        ignoreCancellation: Bool = false
     ) async throws -> [String: Any] {
-        try Task.checkCancellation()
+        if !ignoreCancellation {
+            try Task.checkCancellation()
+        }
         do {
             let raw = try await webView.callAsyncJavaScript(
                 functionBody,
@@ -1566,7 +1767,7 @@ final class GeminiActionDriver {
             }
             return [:]
         } catch {
-            if Task.isCancelled {
+            if !ignoreCancellation && Task.isCancelled {
                 throw CancellationError()
             }
             let nsError = error as NSError
@@ -1695,6 +1896,48 @@ final class GeminiActionDriver {
         return outer || el;
     };
 
+    const isOverlayItemVisible = (el) => {
+        if (!el || !el.isConnected) return false;
+        const pop = el.closest ? el.closest('[popover]') : null;
+        const isCdkDynamicPopover = Boolean(pop && pop.classList && pop.classList.contains('cdk-overlay-popover'));
+        if (pop && !isCdkDynamicPopover && typeof pop.matches === 'function') {
+            try {
+                if (!pop.matches(':popover-open')) return false;
+            } catch (_) {}
+        }
+        let cur = el;
+        while (cur && cur.nodeType === 1) {
+            if (cur.hidden === true || (cur.hasAttribute && cur.hasAttribute('hidden'))) return false;
+            // Skip WebKit UA `[popover]:not(:popover-open) { display: none }` on Angular CDK's `.cdk-overlay-popover`,
+            // which is only mounted in the DOM while open and may not promote `:popover-open` in occluded WKWebViews.
+            if (!(isCdkDynamicPopover && cur === pop)) {
+                const style = window.getComputedStyle ? window.getComputedStyle(cur) : null;
+                if (style && (style.display === 'none' || style.visibility === 'hidden')) return false;
+            }
+            cur = cur.parentElement;
+        }
+        return true;
+    };
+
+    const queryAllUniqueVisible = (selectors) => {
+        const seen = new Set();
+        const collected = [];
+        if (!Array.isArray(selectors)) return collected;
+        for (let i = 0; i < selectors.length; i += 1) {
+            try {
+                const list = document.querySelectorAll(selectors[i]);
+                for (let j = 0; j < list.length; j += 1) {
+                    const el = list[j];
+                    if (!el || seen.has(el)) continue;
+                    if (!isOverlayItemVisible(el)) continue;
+                    seen.add(el);
+                    collected.push(el);
+                }
+            } catch (_) {}
+        }
+        return collected;
+    };
+
     // Race requestAnimationFrame against a short timer so offscreen/headless WKWebViews
     // (where display-link rAF may be paused) never hang while live views still yield a frame.
     const nextFrameAndMicrotask = () => new Promise((resolve) => {
@@ -1746,6 +1989,23 @@ final class GeminiActionDriver {
     };
 
     const setEditableText = (el, text) => {
+        const normalizeText = (s) => String(s || '').replace(/\\r\\n/g, '\\n').replace(/\\n+$/, '');
+        const richHost = (el.tagName && el.tagName.toLowerCase() === 'rich-textarea')
+            ? el
+            : (el.closest ? el.closest('rich-textarea') : null);
+        if (richHost && ('value' in richHost)) {
+            try {
+                // Force a value transition so Angular's onChange fires when retrying identical text.
+                if (text.length > 0 && normalizeText(richHost.value) === normalizeText(text)) {
+                    richHost.value = '';
+                }
+                richHost.value = text;
+                if (normalizeText(richHost.value) === normalizeText(text)) {
+                    return;
+                }
+            } catch (_) {}
+        }
+
         el.focus();
         const tag = el.tagName ? el.tagName.toUpperCase() : '';
         const isFormField = (tag === 'TEXTAREA' || tag === 'INPUT');
@@ -1835,8 +2095,7 @@ final class GeminiActionDriver {
         }
     };
 
-    const closeMenuOverlayIfOpen = async (menuSelectors, switcherSelectors) => {
-        if (!queryFirstMatching(menuSelectors, false)) return;
+    const dismissPopoversAndSendEscape = () => {
         const esc = new KeyboardEvent('keydown', {
             key: 'Escape',
             code: 'Escape',
@@ -1848,15 +2107,203 @@ final class GeminiActionDriver {
         if (document.activeElement && document.activeElement !== document) {
             document.activeElement.dispatchEvent(esc);
         }
+        const openPopovers = document.querySelectorAll ? document.querySelectorAll('[popover]') : [];
+        for (let i = 0; i < openPopovers.length; i += 1) {
+            try {
+                if (typeof openPopovers[i].matches === 'function'
+                    && openPopovers[i].matches(':popover-open')
+                    && typeof openPopovers[i].hidePopover === 'function') {
+                    openPopovers[i].hidePopover();
+                }
+            } catch (_) {}
+        }
+    };
+
+    const closeMenuOverlayIfOpen = async (menuSelectors, switcherSelectors) => {
+        if (queryAllUniqueVisible(menuSelectors).length === 0) return;
+        dismissPopoversAndSendEscape();
         await nextFrameAndMicrotask();
-        if (!queryFirstMatching(menuSelectors, false)) return;
+        if (queryAllUniqueVisible(menuSelectors).length === 0) return;
         const switcher = queryFirstMatching(switcherSelectors, false);
-        if (switcher && !isElementDisabled(switcher.element)) {
-            switcher.element.click();
-            await nextFrameAndMicrotask();
+        if (switcher) {
+            const target = resolveClickTarget(switcher.element);
+            if (!isElementDisabled(switcher.element) && !isElementDisabled(target)) {
+                target.click();
+                await nextFrameAndMicrotask();
+            }
         }
     };
     """
+
+    private nonisolated static let sanitizeTransientPageUIScript = jsCommonHelpers + #"""
+    let closedOverlays = false;
+    let cancelledEdit = false;
+
+    if (closeOverlays) {
+        const hasOpenOverlay = () => {
+            try {
+                const cdkPopovers = document.querySelectorAll('.cdk-overlay-popover');
+                for (let i = 0; i < cdkPopovers.length; i += 1) {
+                    if (isOverlayItemVisible(cdkPopovers[i])) return true;
+                }
+            } catch (_) {}
+            try {
+                if (document.querySelector('[popover]:popover-open')) return true;
+            } catch (_) {}
+            try {
+                const menus = document.querySelectorAll('.cdk-overlay-container [role="menu"]');
+                for (let i = 0; i < menus.length; i += 1) {
+                    if (isOverlayItemVisible(menus[i])) return true;
+                }
+            } catch (_) {}
+            return false;
+        };
+
+        if (hasOpenOverlay()) {
+            dismissPopoversAndSendEscape();
+            await nextFrameAndMicrotask();
+            closedOverlays = true;
+        }
+    }
+
+    if (cancelInlineEdit && Array.isArray(editCancelSelectors) && editCancelSelectors.length > 0) {
+        const queries = queryAllFirstGroup(userQuerySelectors).elements;
+        let clickedCancel = false;
+        for (let i = queries.length - 1; i >= 0; i -= 1) {
+            const foundCancel = findInsideScope(queries[i], editCancelSelectors, scopePrefix, false);
+            if (!foundCancel || !foundCancel.element) continue;
+            const cancelTarget = resolveClickTarget(foundCancel.element);
+            if (!isElementDisabled(foundCancel.element) && !isElementDisabled(cancelTarget)) {
+                cancelTarget.click();
+                clickedCancel = true;
+            }
+        }
+        if (clickedCancel) {
+            await nextFrameAndMicrotask();
+            cancelledEdit = true;
+        }
+    }
+
+    return { ok: true, closedOverlays: closedOverlays, cancelledEdit: cancelledEdit };
+    """#
+
+    private nonisolated static let captureDOMDiagnosticsScript = jsCommonHelpers + #"""
+    const controlState = (selectors) => {
+        let sawDisabled = false;
+        if (!Array.isArray(selectors)) return 'missing';
+        for (let i = 0; i < selectors.length; i += 1) {
+            try {
+                const matches = document.querySelectorAll(selectors[i]);
+                for (let j = 0; j < matches.length; j += 1) {
+                    const candidate = matches[j];
+                    const target = resolveClickTarget(candidate);
+                    if (isElementDisabled(candidate) || isElementDisabled(target)) {
+                        sawDisabled = true;
+                        continue;
+                    }
+                    return 'enabled';
+                }
+            } catch (_) {}
+        }
+        return sawDisabled ? 'disabled' : 'missing';
+    };
+
+    const userQueries = queryAllFirstGroup(userQuerySelectors).elements;
+    const modelResponses = queryAllFirstGroup(modelResponseSelectors).elements;
+
+    let regenerateButtonState = 'missing';
+    let regenerateAriaExpanded = '';
+    let foundRegen = null;
+    if (modelResponses.length > 0) {
+        const lastResponse = modelResponses[modelResponses.length - 1];
+        foundRegen = findInsideScope(lastResponse, regenerateButtonSelectors, modelResponseScopePrefix, false);
+        if (!foundRegen && lastResponse.hasAttribute && lastResponse.hasAttribute('data-model-response-turn-id') && lastResponse.parentElement) {
+            foundRegen = findInsideScope(lastResponse.parentElement, regenerateButtonSelectors, modelResponseScopePrefix, false);
+        }
+    } else {
+        foundRegen = queryFirstMatching(regenerateButtonSelectors, false);
+    }
+
+    if (foundRegen && foundRegen.element) {
+        const el = foundRegen.element;
+        const target = resolveClickTarget(el);
+        regenerateButtonState = (isElementDisabled(el) || isElementDisabled(target)) ? 'disabled' : 'enabled';
+        const expanded = (target && target.getAttribute && target.getAttribute('aria-expanded'))
+            || (el.getAttribute && el.getAttribute('aria-expanded'))
+            || '';
+        regenerateAriaExpanded = String(expanded);
+    }
+
+    const openPopoverSet = new Set();
+    try {
+        const cdkPops = document.querySelectorAll('.cdk-overlay-popover');
+        for (let i = 0; i < cdkPops.length; i += 1) {
+            openPopoverSet.add(cdkPops[i]);
+        }
+    } catch (_) {}
+    try {
+        const nativePops = document.querySelectorAll('[popover]:popover-open');
+        for (let i = 0; i < nativePops.length; i += 1) {
+            openPopoverSet.add(nativePops[i]);
+        }
+    } catch (_) {}
+
+    const summarizeControls = (rootEl) => {
+        if (!rootEl || !rootEl.querySelectorAll) return [];
+        const nodes = rootEl.querySelectorAll('button, gem-icon-button, regenerate-button, message-actions, [data-test-id], [data-testid]');
+        const items = [];
+        for (let i = 0; i < nodes.length && items.length < 30; i += 1) {
+            const n = nodes[i];
+            const tag = String(n.tagName || '').toLowerCase();
+            const dtid = (n.getAttribute && (n.getAttribute('data-test-id') || n.getAttribute('data-testid'))) || '';
+            const aria = (n.getAttribute && n.getAttribute('aria-label')) || '';
+            const cls = typeof n.className === 'string' ? n.className.split(/\s+/).slice(0, 3).join('.') : '';
+            const dis = isElementDisabled(n);
+            items.push(`${tag}${dtid ? `[id=${dtid}]` : ''}${aria ? `[aria=${aria}]` : ''}${cls ? `.${cls}` : ''}${dis ? ':disabled' : ''}`);
+        }
+        return items;
+    };
+
+    const lastResponseEl = modelResponses.length > 0 ? modelResponses[modelResponses.length - 1] : null;
+    const lastQueryEl = userQueries.length > 0 ? userQueries[userQueries.length - 1] : null;
+    const responseSearchRoot = lastResponseEl
+        ? (lastResponseEl.closest ? (lastResponseEl.closest('.conversation-container, conversation-turn, [data-turn-id]') || lastResponseEl.parentElement || lastResponseEl) : lastResponseEl)
+        : document.body;
+    const docActionTestIds = summarizeControls(document.body);
+    const skeletonTags = [];
+    if (lastResponseEl) {
+        const els = lastResponseEl.querySelectorAll('*');
+        for (let i = 0; i < els.length && skeletonTags.length < 40; i += 1) {
+            const tag = String(els[i].tagName || '').toLowerCase();
+            if (tag.includes('-') || tag === 'button') {
+                skeletonTags.push(tag + (els[i].className && typeof els[i].className === 'string' ? '.' + els[i].className.trim().split(/\s+/).slice(0, 2).join('.') : ''));
+            }
+        }
+    }
+
+    return {
+        path: String((typeof location !== 'undefined' && location.pathname) || ''),
+        visibilityState: String((typeof document !== 'undefined' && document.visibilityState) || ''),
+        rafShimInstalled: Boolean(typeof window !== 'undefined' && window.__lgRAFShimInstalled),
+        hasStopButton: Boolean(document.querySelector('input-area-v2 button[jslog^="188689;"], [aria-label*="Stop" i]')),
+        hasInputArea: Boolean(queryFirstMatching(inputAreaSelectors, false)),
+        hasEditor: Boolean(queryFirstMatching(editorSelectors, true)),
+        sendButtonState: controlState(sendButtonSelectors),
+        userQueryCount: userQueries.length,
+        hasOpenInlineEdit: Boolean(queryFirstMatching(editCancelSelectors, false)),
+        modelResponseCount: modelResponses.length,
+        regenerateButtonState: regenerateButtonState,
+        regenerateAriaExpanded: regenerateAriaExpanded,
+        openPopoverCount: openPopoverSet.size,
+        visibleMenuItemCount: queryAllUniqueVisible(overlayMenuItemSelectors).length,
+        lastResponseTag: lastResponseEl ? String(lastResponseEl.tagName || '').toLowerCase() : '',
+        lastResponseSkeleton: skeletonTags,
+        responseRootControls: summarizeControls(responseSearchRoot),
+        docActionControls: docActionTestIds,
+        lastQueryControls: summarizeControls(lastQueryEl),
+        tempChatTogglePresent: Boolean(queryFirstMatching(tempChatHostSelectors, false))
+    };
+    """#
 
     private nonisolated static let pasteAttachmentsScript = jsCommonHelpers + """
     const foundEditor = queryFirstMatching(editorSelectors, true);
@@ -1951,7 +2398,7 @@ final class GeminiActionDriver {
     """
 
     private nonisolated static let ensureModelMenuOpenScript = jsCommonHelpers + """
-    if (queryFirstMatching(menuSelectors, false)) {
+    if (queryAllUniqueVisible(menuSelectors).length > 0) {
         return { status: 'open' };
     }
     const found = queryFirstMatching(switcherSelectors, false);
@@ -1968,16 +2415,15 @@ final class GeminiActionDriver {
     """
 
     private nonisolated static let probeModelMenuScript = jsCommonHelpers + """
-    const menu = queryFirstMatching(menuSelectors, false);
-    if (!menu) {
+    if (queryAllUniqueVisible(menuSelectors).length === 0) {
         return { hasMenu: false, itemCount: 0 };
     }
-    const items = queryAllFirstGroup(itemSelectors).elements;
+    const items = queryAllUniqueVisible(itemSelectors);
     return { hasMenu: true, itemCount: items.length };
     """
 
     private nonisolated static let selectModelOptionScript = jsCommonHelpers + """
-    const items = queryAllFirstGroup(itemSelectors).elements;
+    const items = queryAllUniqueVisible(itemSelectors);
     let matched = null;
 
     for (let i = 0; i < items.length; i += 1) {
@@ -2066,7 +2512,10 @@ final class GeminiActionDriver {
         return { clicked: false, reason: 'missing-container' };
     }
     const lastContainer = containers[containers.length - 1];
-    const foundBtn = findInsideScope(lastContainer, buttonSelectors, scopePrefix, false);
+    let foundBtn = findInsideScope(lastContainer, buttonSelectors, scopePrefix, false);
+    if (!foundBtn && lastContainer.hasAttribute && lastContainer.hasAttribute('data-model-response-turn-id') && lastContainer.parentElement) {
+        foundBtn = findInsideScope(lastContainer.parentElement, buttonSelectors, scopePrefix, false);
+    }
     if (!foundBtn) {
         return { clicked: false, reason: 'missing' };
     }
@@ -2077,6 +2526,84 @@ final class GeminiActionDriver {
     target.click();
     await nextFrameAndMicrotask();
     return { clicked: true, selectorIndex: foundBtn.selectorIndex };
+    """
+
+    private nonisolated static let clickRegenerateTriggerScript = jsCommonHelpers + """
+    // Exit any stale inline `user-query` edit mode left open from an earlier cancelled edit.
+    if (Array.isArray(editCancelSelectors) && editCancelSelectors.length > 0) {
+        const openCancel = queryFirstMatching(editCancelSelectors, false);
+        if (openCancel && openCancel.element) {
+            const cancelTarget = resolveClickTarget(openCancel.element);
+            if (!isElementDisabled(openCancel.element) && !isElementDisabled(cancelTarget)) {
+                cancelTarget.click();
+                await nextFrameAndMicrotask();
+            }
+        }
+    }
+
+    // If a regenerate popover or menu is already open, do not click the trigger again (which would close it).
+    const openOptions = queryAllUniqueVisible(menuOptionSelectors);
+    for (let i = 0; i < openOptions.length; i += 1) {
+        const optTarget = resolveClickTarget(openOptions[i]);
+        if (!isElementDisabled(openOptions[i]) && !isElementDisabled(optTarget)) {
+            return { clicked: true, opensMenu: true, alreadyOpen: true };
+        }
+    }
+
+    const containers = queryAllFirstGroup(containerSelectors).elements;
+    if (containers.length === 0) {
+        return { clicked: false, reason: 'missing-container' };
+    }
+    const lastContainer = containers[containers.length - 1];
+    const islandsTurnScope = (lastContainer.hasAttribute && lastContainer.hasAttribute('data-model-response-turn-id') && lastContainer.parentElement)
+        ? lastContainer.parentElement
+        : lastContainer;
+
+    let foundBtn = findInsideScope(lastContainer, buttonSelectors, scopePrefix, false);
+    if (!foundBtn && islandsTurnScope !== lastContainer) {
+        foundBtn = findInsideScope(islandsTurnScope, buttonSelectors, scopePrefix, false);
+    }
+
+    if (foundBtn && foundBtn.element) {
+        const el = foundBtn.element;
+        const target = resolveClickTarget(el);
+        if (isElementDisabled(el) || isElementDisabled(target)) {
+            return { clicked: false, reason: 'disabled' };
+        }
+        const hostRegen = (el.closest && el.closest('regenerate-button'))
+            || (el.tagName && el.tagName.toLowerCase() === 'regenerate-button' ? el : null);
+        const ariaHasPopup = String(
+            (target.getAttribute && target.getAttribute('aria-haspopup'))
+            || (el.getAttribute && el.getAttribute('aria-haspopup'))
+            || ''
+        ).toLowerCase();
+        const opensMenu = ariaHasPopup === 'menu'
+            || ariaHasPopup === 'true'
+            || Boolean(el.hasAttribute && el.hasAttribute('gemmenutrigger'))
+            || Boolean(target.hasAttribute && target.hasAttribute('gemmenutrigger'))
+            || Boolean(el.closest && el.closest('[gemmenutrigger], .mat-mdc-menu-trigger, [matmenutriggerfor]'))
+            || Boolean(target.classList && target.classList.contains('mat-mdc-menu-trigger'))
+            || Boolean(hostRegen && hostRegen.querySelector('gem-popover'));
+
+        target.click();
+        await nextFrameAndMicrotask();
+        return { clicked: true, opensMenu: opensMenu, selectorIndex: foundBtn.selectorIndex };
+    }
+
+    // Islands compact fallback: regenerate can live inside the turn's `response-more-button` menu.
+    if (Array.isArray(moreButtonSelectors) && moreButtonSelectors.length > 0) {
+        const moreBtn = findInsideScope(islandsTurnScope, moreButtonSelectors, scopePrefix, false);
+        if (moreBtn && moreBtn.element) {
+            const moreTarget = resolveClickTarget(moreBtn.element);
+            if (!isElementDisabled(moreBtn.element) && !isElementDisabled(moreTarget)) {
+                moreTarget.click();
+                await nextFrameAndMicrotask();
+                return { clicked: true, opensMenu: true, viaOverflow: true };
+            }
+        }
+    }
+
+    return { clicked: false, reason: 'missing' };
     """
 
     private nonisolated static let stageCodeFolderScript = jsCommonHelpers + """
@@ -2295,29 +2822,69 @@ final class GeminiActionDriver {
     """
 
     private nonisolated static let clickOverlayVariantOptionScript = jsCommonHelpers + #"""
+    const extractIcons = (el) => {
+        const out = [];
+        if (!el) return out;
+        const directLeading = el.getAttribute ? el.getAttribute('leadingicon') : null;
+        if (directLeading) out.push(String(directLeading).trim().toLowerCase());
+        const iconEls = el.querySelectorAll ? el.querySelectorAll('mat-icon, gem-icon') : [];
+        for (let i = 0; i < iconEls.length; i += 1) {
+            const raw = String(
+                iconEls[i].getAttribute('fonticon')
+                || iconEls[i].getAttribute('data-mat-icon-name')
+                || iconEls[i].textContent
+                || ''
+            ).trim().toLowerCase();
+            if (raw) out.push(raw);
+        }
+        return out;
+    };
+
     const matchesVariant = (el) => {
         if (!el) return false;
         const attrs = [
             el.getAttribute ? el.getAttribute('data-option-id') : '',
             el.getAttribute ? el.getAttribute('data-value') : '',
             el.getAttribute ? el.getAttribute('data-test-id') : '',
+            el.getAttribute ? el.getAttribute('data-testid') : '',
             el.getAttribute ? el.getAttribute('value') : '',
-            el.getAttribute ? el.getAttribute('jslog') : ''
+            el.getAttribute ? el.getAttribute('jslog') : '',
+            el.getAttribute ? el.getAttribute('veid') : ''
         ].map((v) => String(v || '').toLowerCase());
 
         if (optionCode && optionCode.length > 0) {
             const codeLower = String(optionCode).toLowerCase();
-            for (let i = 0; i < attrs.length; i += 1) {
-                if (attrs[i] === codeLower || attrs[i].includes(codeLower)) {
+            if (attrs[0] === codeLower || attrs[1] === codeLower || attrs[4] === codeLower || attrs[5].includes(codeLower)) {
+                return true;
+            }
+        }
+
+        if (Array.isArray(veHints) && veHints.length > 0) {
+            for (let i = 0; i < veHints.length; i += 1) {
+                const veLower = String(veHints[i]).toLowerCase();
+                if (veLower && (attrs[5].includes(veLower) || attrs[6] === veLower)) {
                     return true;
                 }
             }
         }
 
-        const testId = attrs[2];
-        for (let i = 0; i < testIdHints.length; i += 1) {
-            if (testId && testId.includes(String(testIdHints[i]).toLowerCase())) {
-                return true;
+        if (Array.isArray(iconHints) && iconHints.length > 0) {
+            const icons = extractIcons(el);
+            for (let i = 0; i < iconHints.length; i += 1) {
+                const targetIcon = String(iconHints[i]).toLowerCase();
+                if (targetIcon && icons.includes(targetIcon)) {
+                    return true;
+                }
+            }
+        }
+
+        const testIdCombined = attrs[2] + ' ' + attrs[3];
+        if (Array.isArray(testIdHints)) {
+            for (let i = 0; i < testIdHints.length; i += 1) {
+                const hint = String(testIdHints[i]).toLowerCase();
+                if (hint && testIdCombined.includes(hint)) {
+                    return true;
+                }
             }
         }
 
@@ -2326,7 +2893,7 @@ final class GeminiActionDriver {
             || el.textContent
             || ''
         ).replace(/\s+/g, ' ').trim().toLowerCase();
-        if (labelText) {
+        if (labelText && Array.isArray(keywords)) {
             for (let i = 0; i < keywords.length; i += 1) {
                 if (labelText.includes(String(keywords[i]).toLowerCase())) {
                     return true;
@@ -2337,10 +2904,10 @@ final class GeminiActionDriver {
     };
 
     if (Array.isArray(explicitSelectors) && explicitSelectors.length > 0) {
-        const direct = queryFirstMatching(explicitSelectors, false);
-        if (direct && direct.element) {
-            const target = resolveClickTarget(direct.element);
-            if (!isElementDisabled(direct.element) && !isElementDisabled(target)) {
+        const directVisible = queryAllUniqueVisible(explicitSelectors);
+        for (let i = 0; i < directVisible.length; i += 1) {
+            const target = resolveClickTarget(directVisible[i]);
+            if (!isElementDisabled(directVisible[i]) && !isElementDisabled(target)) {
                 target.click();
                 await nextFrameAndMicrotask();
                 return { clicked: true, via: 'explicit' };
@@ -2348,7 +2915,7 @@ final class GeminiActionDriver {
         }
     }
 
-    const items = queryAllFirstGroup(itemSelectors).elements;
+    const items = queryAllUniqueVisible(itemSelectors);
     let sawDisabled = false;
     for (let i = 0; i < items.length; i += 1) {
         const candidate = items[i];
@@ -2363,21 +2930,47 @@ final class GeminiActionDriver {
         return { clicked: true, via: 'overlay' };
     }
 
+    if (allowFallbackRegenerateOption) {
+        const modifierIcons = new Set(['person_off', 'personal_recommendations', 'photo_prints', 'expand', 'compress']);
+        let firstGenericRegen = null;
+        for (let i = 0; i < items.length; i += 1) {
+            const candidate = items[i];
+            const testId = String(
+                (candidate.getAttribute && (candidate.getAttribute('data-test-id') || candidate.getAttribute('data-testid'))) || ''
+            ).toLowerCase();
+            const isRegenMenuOption = testId === 'regenerate-option'
+                || testId === 'response-regenerate-button'
+                || Boolean(candidate.closest && candidate.closest('.regenerate-menu, regenerate-button'));
+            if (!isRegenMenuOption) continue;
+
+            const target = resolveClickTarget(candidate);
+            if (isElementDisabled(candidate) || isElementDisabled(target)) {
+                sawDisabled = true;
+                continue;
+            }
+            if (!firstGenericRegen) {
+                firstGenericRegen = target;
+            }
+            const icons = extractIcons(candidate);
+            const hasModifierIcon = icons.some((ic) => modifierIcons.has(ic));
+            if (!hasModifierIcon) {
+                target.click();
+                await nextFrameAndMicrotask();
+                return { clicked: true, via: 'regenerate-fallback' };
+            }
+        }
+        if (firstGenericRegen) {
+            firstGenericRegen.click();
+            await nextFrameAndMicrotask();
+            return { clicked: true, via: 'regenerate-first-option' };
+        }
+    }
+
     return { clicked: false, reason: sawDisabled ? 'disabled' : 'missing' };
     """#
 
     private nonisolated static let dismissOverlayScript = jsCommonHelpers + #"""
-    const esc = new KeyboardEvent('keydown', {
-        key: 'Escape',
-        code: 'Escape',
-        keyCode: 27,
-        bubbles: true,
-        cancelable: true
-    });
-    document.dispatchEvent(esc);
-    if (document.activeElement && document.activeElement !== document) {
-        document.activeElement.dispatchEvent(esc);
-    }
+    dismissPopoversAndSendEscape();
     await nextFrameAndMicrotask();
     return { ok: true };
     """#
@@ -2575,18 +3168,11 @@ final class DefaultGeminiWriteDriver: GeminiWriteDriving {
         modelId: String?,
         isTemporaryChat: Bool
     ) async throws {
-        if let temporaryChatController,
-           let currentTemp = await temporaryChatController.readState(),
-           currentTemp != isTemporaryChat {
-            try await temporaryChatController.setTemporaryChat(
-                isTemporaryChat,
-                reason: "submitPrompt",
-                timeout: actionDriver.timeout
-            )
-        }
-        if let modelId, !modelId.isEmpty {
-            try? await actionDriver.selectModel(id: modelId, in: webView)
-        }
+        try await prepareForPromptSubmission(
+            in: webView,
+            modelId: modelId,
+            isTemporaryChat: isTemporaryChat
+        )
         try await actionDriver.submitPrompt(text: text, attachments: attachments, in: webView)
     }
 
@@ -2598,6 +3184,10 @@ final class DefaultGeminiWriteDriver: GeminiWriteDriving {
         try await actionDriver.editLatestTurn(newText: newText, in: webView)
     }
 
+    func cancelPendingEdit(in webView: WKWebView) async {
+        await actionDriver.cancelLatestTurnEdit(in: webView)
+    }
+
     func regenerateLastTurn(in webView: WKWebView) async throws {
         try await actionDriver.regenerateLatestTurn(in: webView)
     }
@@ -2607,20 +3197,16 @@ final class DefaultGeminiWriteDriver: GeminiWriteDriving {
     }
 
     func setTemporaryChat(in webView: WKWebView, enabled: Bool) async throws {
-        if let temporaryChatController {
-            try await temporaryChatController.setTemporaryChat(
-                enabled,
-                reason: "nativeToggle",
-                timeout: actionDriver.timeout
-            )
-        } else {
-            let tempController = TemporaryChatController(webView: webView)
-            try await tempController.setTemporaryChat(
-                enabled,
-                reason: "nativeToggle",
-                timeout: actionDriver.timeout
+        guard let temporaryChatController else {
+            throw ChatTransportError.actionDriverFailed(
+                reason: "Temporary chat toggle requires an injected TemporaryChatController."
             )
         }
+        try await temporaryChatController.setTemporaryChat(
+            enabled,
+            reason: "nativeToggle",
+            timeout: actionDriver.timeout
+        )
     }
 
     func setComposerTool(in webView: WKWebView, tool: ComposerToolMode?) async throws {
@@ -2650,6 +3236,19 @@ final class DefaultGeminiWriteDriver: GeminiWriteDriving {
         modelId: String?,
         isTemporaryChat: Bool
     ) async throws {
+        try await prepareForPromptSubmission(
+            in: webView,
+            modelId: modelId,
+            isTemporaryChat: isTemporaryChat
+        )
+        try await actionDriver.submitPrompt(text: text, quotes: quotes, attachments: attachments, in: webView)
+    }
+
+    private func prepareForPromptSubmission(
+        in webView: WKWebView,
+        modelId: String?,
+        isTemporaryChat: Bool
+    ) async throws {
         if let temporaryChatController,
            let currentTemp = await temporaryChatController.readState(),
            currentTemp != isTemporaryChat {
@@ -2662,7 +3261,6 @@ final class DefaultGeminiWriteDriver: GeminiWriteDriving {
         if let modelId, !modelId.isEmpty {
             try? await actionDriver.selectModel(id: modelId, in: webView)
         }
-        try await actionDriver.submitPrompt(text: text, quotes: quotes, attachments: attachments, in: webView)
     }
 
     func regenerateLastTurn(
@@ -2729,5 +3327,9 @@ final class DefaultGeminiWriteDriver: GeminiWriteDriving {
         locale: String
     ) async -> Data? {
         await actionDriver.synthesizeSpeechChunk(text: text, locale: locale, in: webView)
+    }
+
+    func captureDOMDiagnostics(in webView: WKWebView) async -> [String: Any] {
+        await actionDriver.captureDOMDiagnostics(in: webView)
     }
 }

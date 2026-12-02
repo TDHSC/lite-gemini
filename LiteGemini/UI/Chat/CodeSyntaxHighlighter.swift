@@ -231,21 +231,7 @@ actor CodeSyntaxHighlightEngine {
         guard input.contains("&") else {
             return String(input)
         }
-        var s = String(input)
-        let entities: [(String, String)] = [
-            ("&lt;", "<"),
-            ("&gt;", ">"),
-            ("&quot;", "\""),
-            ("&#x27;", "'"),
-            ("&#39;", "'"),
-            ("&apos;", "'"),
-            ("&#13;", "\r"),
-            ("&amp;", "&")
-        ]
-        for (entity, char) in entities where s.contains(entity) {
-            s = s.replacingOccurrences(of: entity, with: char)
-        }
-        return s
+        return LmdxParser.decodeHTMLEntities(String(input))
     }
 
     nonisolated private static func resolveStyle(

@@ -59,10 +59,6 @@ struct ContentView: View {
 
             if settings.enableNativeUI, let coordinator {
                 HiddenSessionWebViewHost(webView: coordinator.mainSessionEngine.webView)
-                    .frame(width: 360, height: 360)
-                    .opacity(0.001)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
 
                 CoordinatorAuxBridgeHost(coordinator: coordinator) {
                     localComposerFocusTrigger &+= 1
@@ -74,7 +70,7 @@ struct ContentView: View {
                     workspace: workspaceStore,
                     downloadNotice: viewModel.downloadNotice,
                     onDismissDownloadNotice: {
-                        viewModel.downloadNotice = nil
+                        viewModel.dismissDownloadNotice()
                     },
                     onSignIn: handleSignInAction,
                     onAddAccount: handleAddAccountAction,
@@ -116,12 +112,18 @@ struct ContentView: View {
                                 store: workspaceStore.session,
                                 quickModeTempBinding: nil,
                                 focusTrigger: localComposerFocusTrigger,
+                                shouldAutoFocusOnWindowKey: {
+                                    settings.isNativeUIActive
+                                        && !workspaceStore.isSearchModalPresented
+                                        && !workspaceStore.btwStore.isPresented
+                                },
                                 onOpenFolderInWebMode: {
                                     handoffCoordinator.switchToWebMode()
                                 },
                                 onEscapeUnhandled: {
                                     if workspaceStore.btwStore.isPresented {
                                         workspaceStore.btwStore.close()
+                                        localComposerFocusTrigger &+= 1
                                     }
                                 }
                             )
@@ -148,6 +150,16 @@ struct ContentView: View {
         .onChange(of: settings.isNativeUIActive) { _, isNowNative in
             syncMainWindowSurfaceAppearance()
             handoffCoordinator.reconcileExternalNativeUIState(isNowNative)
+            if isNowNative {
+                if !workspaceStore.isSearchModalPresented && !workspaceStore.btwStore.isPresented {
+                    localComposerFocusTrigger &+= 1
+                }
+            } else {
+                viewModel.activateIfNeeded()
+                DispatchQueue.main.async {
+                    viewModel.focusInput()
+                }
+            }
         }
         .onChange(of: viewModel.isPageReady) { _, newValue in
             if newValue && !hasFinishedInitialLoad && viewModel.errorMessage == nil {
@@ -156,9 +168,17 @@ struct ContentView: View {
                 }
             }
         }
-        .onReceive(NotificationCenter.default.publisher(for: .newChatRequested)) { _ in
-            handoffCoordinator.handleNewChatNotificationInNativeMode()
+        .onReceive(NotificationCenter.default.publisher(for: .newChatRequested)) { notification in
+            let tempOverride = notification.userInfo?["temporary"] as? Bool
+            handoffCoordinator.handleNewChatNotificationInNativeMode(temporaryOverride: tempOverride)
             if settings.isNativeUIActive {
+                localComposerFocusTrigger &+= 1
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .mainWindowDidShow)) { _ in
+            if settings.isNativeUIActive,
+               !workspaceStore.isSearchModalPresented,
+               !workspaceStore.btwStore.isPresented {
                 localComposerFocusTrigger &+= 1
             }
         }
@@ -170,7 +190,13 @@ struct ContentView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             if settings.isNativeUIActive {
                 workspaceStore.handleAppDidBecomeActive()
-                localComposerFocusTrigger &+= 1
+                if WindowVisibility.shared.isMainWindowVisible,
+                   coordinator?.quickWorkspaceController.isVisible != true,
+                   !workspaceStore.isSearchModalPresented,
+                   !workspaceStore.btwStore.isPresented,
+                   (NSApp.keyWindow == nil || NSApp.keyWindow?.delegate is AppDelegate) {
+                    localComposerFocusTrigger &+= 1
+                }
             }
         }
     }
@@ -262,7 +288,7 @@ struct ContentView: View {
             DownloadToastView(
                 notice: notice,
                 onDismiss: {
-                    viewModel.downloadNotice = nil
+                    viewModel.dismissDownloadNotice()
                 }
             )
             .padding(.top, Self.classicTitleBarHeight + 8)
@@ -330,10 +356,6 @@ private struct CoordinatorAuxBridgeHost: View {
         ZStack {
             if let btwEngine = coordinator.activeBtwEngine {
                 HiddenSessionWebViewHost(webView: btwEngine.webView)
-                    .frame(width: 320, height: 240)
-                    .opacity(0.001)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
             }
         }
         .onChange(of: coordinator.mainComposerFocusTrigger) { _, _ in

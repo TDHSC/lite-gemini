@@ -165,22 +165,11 @@ final class MainWorkspaceStore: ObservableObject {
             await self.refreshRecentConversations()
         }
 
-        self.clearDataObserver = notificationCenter.addObserver(
+        self.clearDataObserver = notificationCenter.addMainActorObserver(
             forName: clearDataNotificationName,
-            object: nil,
-            queue: nil
-        ) { [weak self] _ in
-            if Thread.isMainThread {
-                MainActor.assumeIsolated {
-                    self?.handleBrowsingDataCleared()
-                }
-            } else {
-                DispatchQueue.main.sync {
-                    MainActor.assumeIsolated {
-                        self?.handleBrowsingDataCleared()
-                    }
-                }
-            }
+            object: nil
+        ) { [weak self] in
+            self?.handleBrowsingDataCleared()
         }
     }
 
@@ -202,7 +191,8 @@ final class MainWorkspaceStore: ObservableObject {
     @discardableResult
     func restoreOnColdStart(
         for account: AccountScope,
-        availableAccounts: [AccountScope]? = nil
+        availableAccounts: [AccountScope]? = nil,
+        scheduleRevalidation: Bool = true
     ) -> String? {
         let accounts = availableAccounts ?? [account]
         authState = .signedIn(active: account, available: accounts)
@@ -218,7 +208,9 @@ final class MainWorkspaceStore: ObservableObject {
            ) {
             activeConversationId = record.conversationId
             session.applySnapshot(cachedSnapshot, persistToCache: false)
-            scheduleBackgroundRevalidation(conversationId: record.conversationId, account: account)
+            if scheduleRevalidation {
+                scheduleBackgroundRevalidation(conversationId: record.conversationId, account: account)
+            }
             return record.conversationId
         }
 
@@ -231,6 +223,8 @@ final class MainWorkspaceStore: ObservableObject {
     func loadInitialState(authUser: Int? = nil) async {
         activeSyncGeneration &+= 1
         let generation = activeSyncGeneration
+        activeSyncTask?.cancel()
+        activeSyncTask = nil
         session.setSyncing(true)
         defer {
             if activeSyncGeneration == generation {
@@ -248,22 +242,13 @@ final class MainWorkspaceStore: ObservableObject {
             }
 
             applyHomeResult(result, restoreCachedConversationIfEligible: true)
-        } catch let error as ChatTransportError {
-            guard activeSyncGeneration == generation else {
-                return
-            }
-            if case .notSignedIn = error {
-                applySignedOutState()
-            } else if case .challengeRequired(let banner) = error {
-                session.challengeBanner = banner
-            } else {
-                session.lastErrorMessage = error.errorDescription
-            }
         } catch {
             guard activeSyncGeneration == generation else {
                 return
             }
-            session.lastErrorMessage = error.localizedDescription
+            session.applyHomeLoadError(error) {
+                applySignedOutState()
+            }
         }
     }
 
@@ -522,10 +507,7 @@ final class MainWorkspaceStore: ObservableObject {
     /// Stages highlighted assistant response text as a structured quote in the main composer.
     @discardableResult
     func stageQuotedText(_ text: String, turnId: String? = nil) -> Bool {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedTurnId = turnId ?? session.turns.last(where: {
-            !trimmed.isEmpty && $0.assistantMarkdown.localizedStandardContains(trimmed)
-        })?.id
+        let resolvedTurnId = turnId ?? session.turns.resolveTurnId(containingSelectedText: text)
         let passage = QuotedPassage(
             quotedText: text,
             conversationId: session.conversationId,
@@ -541,9 +523,7 @@ final class MainWorkspaceStore: ObservableObject {
                   !raw.isEmpty else {
                 return nil
             }
-            let resolvedTurnId = turnId ?? session.turns.last(where: {
-                $0.assistantMarkdown.localizedStandardContains(raw)
-            })?.id
+            let resolvedTurnId = turnId ?? session.turns.resolveTurnId(containingSelectedText: raw)
             return BtwQuoteItem(
                 quotedText: raw,
                 conversationId: session.conversationId,
@@ -569,14 +549,7 @@ final class MainWorkspaceStore: ObservableObject {
 
     private func handleBtwSlashCommand(question: String, stagedQuotes: [QuotedPassage]) {
         for quote in stagedQuotes {
-            btwStore.stageQuote(
-                BtwQuoteItem(
-                    id: quote.id,
-                    quotedText: quote.quotedText,
-                    conversationId: quote.conversationId,
-                    turnId: quote.turnId
-                )
-            )
+            btwStore.stageQuote(quote)
         }
         btwStore.open(
             with: nil,
@@ -601,17 +574,10 @@ final class MainWorkspaceStore: ObservableObject {
         let cachedMatches = cache.searchConversations(
             accountScopeId: activeAccount?.scopeId,
             query: trimmed,
-            limit: 20
+            limit: 20,
+            recentConversations: recentConversations
         )
-        var localItems = cachedMatches.map(ConversationSearchItem.init(cachedMatch:))
-        var seenIds = Set(localItems.map(\.conversationId))
-
-        for summary in recentConversations where !seenIds.contains(summary.id) {
-            if summary.title.range(of: trimmed, options: .caseInsensitive) != nil {
-                localItems.append(ConversationSearchItem(summary: summary))
-                seenIds.insert(summary.id)
-            }
-        }
+        let localItems = cachedMatches.map(ConversationSearchItem.init(cachedMatch:))
         searchResults = localItems
 
         guard authState.isSignedIn else {
@@ -662,16 +628,12 @@ final class MainWorkspaceStore: ObservableObject {
         var indexByConversationId: [String: Int] = [:]
         indexByConversationId.reserveCapacity(localItems.count)
 
-        func canonicalLookupKey(_ rawId: String) -> String {
-            rawId.hasPrefix("c_") ? String(rawId.dropFirst(2)) : rawId
-        }
-
         for (index, item) in merged.enumerated() {
-            indexByConversationId[canonicalLookupKey(item.conversationId)] = index
+            indexByConversationId[SWRConversationCache.normalizedConversationLookupKey(item.conversationId)] = index
         }
 
         for hit in cloudHits {
-            let lookupKey = canonicalLookupKey(hit.conversationId)
+            let lookupKey = SWRConversationCache.normalizedConversationLookupKey(hit.conversationId)
             if let existingIndex = indexByConversationId[lookupKey] {
                 let existing = merged[existingIndex]
                 let existingSnippetEmpty = existing.snippet?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true
@@ -802,14 +764,14 @@ final class MainWorkspaceStore: ObservableObject {
 
     // MARK: - Clear Browsing Data
 
-    /// Synchronously wipes the cache directory and resets workspace and session state to signed-out.
+    /// Resets workspace and session state to signed-out when browsing data is cleared.
+    /// (`SWRConversationCache` wipes the cache directory via its own notification observer.)
     func handleBrowsingDataCleared() {
         activeSyncGeneration &+= 1
         activeSyncTask?.cancel()
         activeSyncTask = nil
         lastResignedAt = nil
 
-        cache.clearAll()
         applySignedOutState()
     }
 
@@ -829,22 +791,13 @@ final class MainWorkspaceStore: ObservableObject {
                 return
             }
             applyHomeResult(result, restoreCachedConversationIfEligible: false)
-        } catch let error as ChatTransportError {
-            guard activeSyncGeneration == generation else {
-                return
-            }
-            if case .notSignedIn = error {
-                applySignedOutState()
-            } else if case .challengeRequired(let banner) = error {
-                session.challengeBanner = banner
-            } else {
-                session.lastErrorMessage = error.errorDescription
-            }
         } catch {
             guard activeSyncGeneration == generation else {
                 return
             }
-            session.lastErrorMessage = error.localizedDescription
+            session.applyHomeLoadError(error) {
+                applySignedOutState()
+            }
         }
     }
 

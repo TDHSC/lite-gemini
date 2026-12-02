@@ -161,6 +161,12 @@ enum LiquidGlassColors {
         dark: NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.09)
     ))
 
+    /// Crisp `1pt` translucent inset outline separating inline images and media previews from the canvas.
+    static let mediaInsetOutline = Color(nsColor: adaptiveNSColor(
+        light: NSColor(srgbRed: 0.0, green: 0.0, blue: 0.0, alpha: 0.10),
+        dark: NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.10)
+    ))
+
     /// Builds a dynamic `NSColor` switching cleanly between Light and Dark macOS appearances.
     private static func adaptiveNSColor(light: NSColor, dark: NSColor) -> NSColor {
         NSColor(name: nil) { appearance in
@@ -761,5 +767,281 @@ struct TemporaryChatGhostShape: Shape {
         ))
 
         return path
+    }
+}
+
+// MARK: - CopyFeedbackController
+
+/// Shared `@MainActor` controller handling macOS pasteboard writes and transient `"Copied"`
+/// confirmation feedback with automatic cancellation on disappear or deallocation.
+@MainActor
+@Observable
+final class CopyFeedbackController {
+
+    private(set) var didCopy: Bool = false
+
+    @ObservationIgnored
+    private var resetTask: Task<Void, Never>?
+
+    let defaultResetDuration: Duration
+
+    init(defaultResetDuration: Duration = .milliseconds(1600)) {
+        self.defaultResetDuration = defaultResetDuration
+    }
+
+    isolated deinit {
+        resetTask?.cancel()
+    }
+
+    /// Writes `text` to `NSPasteboard.general` and triggers transient confirmation feedback.
+    func copy(_ text: String, resetAfter duration: Duration? = nil) {
+        guard !text.isEmpty else {
+            return
+        }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        triggerCopiedFeedback(resetAfter: duration)
+    }
+
+    /// Triggers transient confirmation feedback when an external callback performs the pasteboard write.
+    func triggerCopiedFeedback(resetAfter duration: Duration? = nil) {
+        let resolvedDuration = duration ?? defaultResetDuration
+        resetTask?.cancel()
+        withAnimation(.easeInOut(duration: 0.14)) {
+            didCopy = true
+        }
+        resetTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(for: resolvedDuration)
+            } catch {
+                return
+            }
+            guard let self, !Task.isCancelled else {
+                return
+            }
+            withAnimation(.easeInOut(duration: 0.18)) {
+                self.didCopy = false
+            }
+        }
+    }
+
+    /// Cancels any pending reset timer without altering the pasteboard.
+    func cancel() {
+        resetTask?.cancel()
+        resetTask = nil
+    }
+}
+
+// MARK: - GlassIconOrbButton
+
+/// Reusable circular Liquid Glass icon button with unified hover highlight, optional busy spinner,
+/// symbol-replace transition, tooltip, and VoiceOver label.
+struct GlassIconOrbButton: View {
+
+    let systemName: String
+    var size: CGFloat = 28
+    var iconSize: CGFloat = 11.5
+    var iconWeight: Font.Weight = .medium
+    var foregroundColor: Color? = nil
+    var idleOpacity: Double = 0.72
+    var hoverOpacity: Double = 0.96
+    var variant: LiquidGlassVariant = .clear
+    var isBusy: Bool = false
+    var isDisabled: Bool = false
+    var helpText: String? = nil
+    var accessibilityLabelText: String? = nil
+    let action: () -> Void
+
+    @State private var isHovering = false
+
+    private var isInteractive: Bool {
+        !isBusy && !isDisabled
+    }
+
+    var body: some View {
+        let baseButton = Button(action: action) {
+            Group {
+                if isBusy {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .scaleEffect(0.72)
+                } else {
+                    Image(systemName: systemName)
+                        .font(.system(size: iconSize, weight: iconWeight))
+                        .contentTransition(.symbolEffect(.replace))
+                        .foregroundStyle(resolvedForegroundStyle)
+                }
+            }
+            .glassOrb(
+                size: size,
+                variant: variant,
+                tint: (isInteractive && isHovering) ? LiquidGlassColors.hoverHighlight : nil,
+                interactive: isInteractive
+            )
+            .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!isInteractive)
+        .onHover { hovering in
+            withAnimation(.easeInOut(duration: 0.14)) {
+                isHovering = hovering
+            }
+        }
+
+        let resolvedAccessibility = accessibilityLabelText ?? helpText
+        if let helpText, let resolvedAccessibility {
+            baseButton
+                .help(helpText)
+                .accessibilityLabel(Text(resolvedAccessibility))
+        } else if let resolvedAccessibility {
+            baseButton
+                .accessibilityLabel(Text(resolvedAccessibility))
+        } else {
+            baseButton
+        }
+    }
+
+    private var resolvedForegroundStyle: Color {
+        if let foregroundColor {
+            return foregroundColor
+        }
+        if isDisabled {
+            return Color.primary.opacity(0.32)
+        }
+        return Color.primary.opacity(isHovering ? hoverOpacity : idleOpacity)
+    }
+}
+
+// MARK: - IndeterminateTopSyncBar
+
+/// Indeterminate `1.5pt` top hairline indicator rendered while background sync is active
+/// across Main Window and Quick Mode shells.
+struct IndeterminateTopSyncBar: View {
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var phase: CGFloat = -0.35
+
+    var body: some View {
+        GeometryReader { geometry in
+            ZStack(alignment: .leading) {
+                Rectangle()
+                    .fill(Color.primary.opacity(0.05))
+
+                if reduceMotion {
+                    Rectangle()
+                        .fill(Color.primary.opacity(0.24))
+                        .frame(height: 1.5)
+                } else {
+                    Capsule(style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [
+                                    Color.primary.opacity(0.0),
+                                    Color.primary.opacity(0.36),
+                                    Color.primary.opacity(0.0)
+                                ],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                        )
+                        .frame(width: max(geometry.size.width * 0.35, 110), height: 1.5)
+                        .offset(x: phase * geometry.size.width)
+                }
+            }
+        }
+        .frame(height: 1.5)
+        .clipped()
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+        .onAppear {
+            guard !reduceMotion else {
+                return
+            }
+            withAnimation(.easeInOut(duration: 1.15).repeatForever(autoreverses: true)) {
+                phase = 0.65
+            }
+        }
+    }
+}
+
+// MARK: - HoverPausableAutoDismissModifier
+
+/// Automatically invokes `onDismiss` after `duration` elapses while pausing the countdown
+/// whenever the pointer hovers over the modified toast or banner.
+struct HoverPausableAutoDismissModifier<ID: Equatable>: ViewModifier {
+
+    let taskID: ID
+    let duration: Duration?
+    let onDismiss: () -> Void
+
+    @State private var isHovering = false
+
+    func body(content: Content) -> some View {
+        content
+            .onHover { hovering in
+                isHovering = hovering
+            }
+            .task(id: taskID) {
+                guard let duration else {
+                    return
+                }
+                var remaining = duration
+                let tick: Duration = .milliseconds(100)
+                while remaining > .zero {
+                    do {
+                        try await Task.sleep(for: tick)
+                    } catch {
+                        return
+                    }
+                    guard !Task.isCancelled else {
+                        return
+                    }
+                    if !isHovering {
+                        remaining -= tick
+                    }
+                }
+                guard !Task.isCancelled else {
+                    return
+                }
+                onDismiss()
+            }
+    }
+}
+
+extension View {
+
+    /// Schedules an automatic dismissal after `duration` that pauses while hovered and restarts
+    /// whenever `id` changes.
+    func autoDismissPausingOnHover<ID: Equatable>(
+        id: ID,
+        after duration: Duration?,
+        onDismiss: @escaping () -> Void
+    ) -> some View {
+        modifier(HoverPausableAutoDismissModifier(
+            taskID: id,
+            duration: duration,
+            onDismiss: onDismiss
+        ))
+    }
+}
+
+// MARK: - RelativeTimestampFormatter
+
+/// Shared abbreviated relative timestamp formatter (`"Now"`, `"5m ago"`, `"2d ago"`) reused
+/// across Recent Chats and the `⌘K` conversation search palette.
+@MainActor
+enum RelativeTimestampFormatter {
+
+    private static let formatter: RelativeDateTimeFormatter = {
+        let formatter = RelativeDateTimeFormatter()
+        formatter.unitsStyle = .abbreviated
+        return formatter
+    }()
+
+    static func string(for date: Date, relativeTo now: Date = Date()) -> String {
+        if abs(now.timeIntervalSince(date)) < 60 {
+            return String(localized: "Now")
+        }
+        return formatter.localizedString(for: date, relativeTo: now)
     }
 }

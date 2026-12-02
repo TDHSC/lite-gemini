@@ -21,7 +21,7 @@ final class PopupWindowController: NSObject, NSWindowDelegate, WKNavigationDeleg
 
     /// The popup's web view, built with the exact configuration WebKit passed in, which
     /// carries the shared cookie store and the opener link OAuth needs
-    let webView: WKWebView
+    let webView: GeminiBaseWebView
 
     /// The popup's window
     private let window: NSWindow
@@ -60,10 +60,13 @@ final class PopupWindowController: NSObject, NSWindowDelegate, WKNavigationDeleg
         openedForAccount = NewWindowRouter.isAccountFlow(initialURL: initialURL, hadExplicitSize: hadExplicitSize)
         startedBlank = NewWindowRouter.isBlankURL(initialURL)
 
-        ClassicWebScripts.installWebAuthnFallbackIfNeeded(on: configuration.userContentController)
-        webView = WKWebView(frame: .zero, configuration: configuration)
-        webView.underPageBackgroundColor = AppDelegate.geminiSurfaceNSColor
-        webView.setValue(false, forKey: "drawsBackground")
+        // A custom User-Agent is a property of the web view, not of the configuration;
+        // without it Google may refuse sign-in as an embedded browser
+        webView = GeminiWebViewFactory.makeWebView(
+            profile: .authPopup(configuration: configuration),
+            userAgent: SettingsManager.shared.userAgent,
+            surfaceBackgroundColor: AppDelegate.geminiSurfaceNSColor
+        )
 
         // Window size from the opener's features, clamped; the default fits a sign-in form
         let width = Self.clamped(windowFeatures.width?.intValue, default: 520, range: 400...1000)
@@ -89,9 +92,6 @@ final class PopupWindowController: NSObject, NSWindowDelegate, WKNavigationDeleg
 
         super.init()
 
-        // A custom User-Agent is a property of the web view, not of the configuration;
-        // without it Google may refuse sign-in as an embedded browser
-        webView.customUserAgent = SettingsManager.shared.userAgent
         webView.navigationDelegate = self
         webView.uiDelegate = self
 

@@ -62,8 +62,8 @@ final class TemporaryChatController {
     }()
 
     /// Function body invoked via `WKWebView.callAsyncJavaScript` to inspect or toggle temporary chat.
-    /// Supports both Luminous (`fonticon="close"` / `data-mat-icon-name="close"`) and legacy
-    /// (`.temp-chat-on`) DOM trees without relying on localized labels.
+    /// Supports Luminous (`fonticon="close"` / `data-mat-icon-name="close"`, mask-image `/close.svg`,
+    /// `aria-pressed="true"` / `aria-label`) and legacy (`.temp-chat-on`) DOM trees.
     private nonisolated static let probeFunctionBody = """
     const findFirst = (selectors) => {
         for (let i = 0; i < selectors.length; i += 1) {
@@ -81,6 +81,33 @@ final class TemporaryChatController {
         if (el.hasAttribute && el.hasAttribute('disabled')) return true;
         const aria = el.getAttribute ? el.getAttribute('aria-disabled') : null;
         return typeof aria === 'string' && aria.toLowerCase() === 'true';
+    };
+
+    const readMaskImage = (el) => {
+        if (!el) return '';
+        const parts = [];
+        try {
+            if (el.style) {
+                if (el.style.maskImage) parts.push(el.style.maskImage);
+                if (el.style.webkitMaskImage) parts.push(el.style.webkitMaskImage);
+                const inlineMask = el.style.getPropertyValue ? el.style.getPropertyValue('mask-image') : '';
+                const inlineWebkitMask = el.style.getPropertyValue ? el.style.getPropertyValue('-webkit-mask-image') : '';
+                if (inlineMask) parts.push(inlineMask);
+                if (inlineWebkitMask) parts.push(inlineWebkitMask);
+            }
+        } catch (_) {}
+        try {
+            const cs = window.getComputedStyle ? window.getComputedStyle(el) : null;
+            if (cs) {
+                if (cs.maskImage) parts.push(cs.maskImage);
+                if (cs.webkitMaskImage) parts.push(cs.webkitMaskImage);
+                const compMask = cs.getPropertyValue ? cs.getPropertyValue('mask-image') : '';
+                const compWebkitMask = cs.getPropertyValue ? cs.getPropertyValue('-webkit-mask-image') : '';
+                if (compMask) parts.push(compMask);
+                if (compWebkitMask) parts.push(compWebkitMask);
+            }
+        } catch (_) {}
+        return parts.join(' ').toLowerCase();
     };
 
     const host = findFirst(hostSelectors);
@@ -108,6 +135,36 @@ final class TemporaryChatController {
             const fontIcon = icon.getAttribute('fonticon');
             const matIconName = icon.getAttribute('data-mat-icon-name');
             if (fontIcon === activeIconName || matIconName === activeIconName) {
+                isOn = true;
+                break;
+            }
+        }
+    }
+
+    if (!isOn) {
+        try {
+            const maskCandidates = host.querySelectorAll('.tintable-icon, gem-icon span, [style*="mask-image"]');
+            for (let i = 0; i < maskCandidates.length; i += 1) {
+                if (readMaskImage(maskCandidates[i]).includes('/close.svg')) {
+                    isOn = true;
+                    break;
+                }
+            }
+        } catch (_) {}
+    }
+
+    if (!isOn) {
+        const ariaTargets = (toggle && toggle !== host) ? [toggle, host] : [host];
+        for (let i = 0; i < ariaTargets.length; i += 1) {
+            const el = ariaTargets[i];
+            if (!el || !el.getAttribute) continue;
+            const ariaPressed = String(el.getAttribute('aria-pressed') || '').trim().toLowerCase();
+            if (ariaPressed === 'true') {
+                isOn = true;
+                break;
+            }
+            const ariaLabel = String(el.getAttribute('aria-label') || '').toLowerCase();
+            if (ariaLabel.includes('turn off temporary chat')) {
                 isOn = true;
                 break;
             }

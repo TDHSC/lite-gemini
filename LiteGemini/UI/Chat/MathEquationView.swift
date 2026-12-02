@@ -206,9 +206,8 @@ struct MathBlockCardView: View {
     let isClosed: Bool
 
     @Environment(\.colorScheme) private var colorScheme
-    @State private var didCopy = false
+    @State private var copyFeedback = CopyFeedbackController(defaultResetDuration: .milliseconds(1500))
     @State private var isHoveringCard = false
-    @State private var copyResetTask: Task<Void, Never>?
 
     var body: some View {
         let isDark = colorScheme == .dark
@@ -236,13 +235,16 @@ struct MathBlockCardView: View {
                 }
             }
 
-            if isHoveringCard || didCopy {
-                Button(action: copyLaTeX) {
+            if isHoveringCard || copyFeedback.didCopy {
+                Button {
+                    copyFeedback.copy(latex)
+                } label: {
                     HStack(spacing: 4) {
-                        Image(systemName: didCopy ? "checkmark" : "doc.on.doc")
+                        Image(systemName: copyFeedback.didCopy ? "checkmark" : "doc.on.doc")
                             .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(didCopy ? Color.green : Color.secondary)
-                        Text(didCopy ? "Copied" : "LaTeX")
+                            .contentTransition(.symbolEffect(.replace))
+                            .foregroundStyle(copyFeedback.didCopy ? Color.green : Color.secondary)
+                        Text(copyFeedback.didCopy ? "Copied" : "LaTeX")
                             .font(.system(size: 10.5, weight: .medium))
                             .foregroundStyle(.secondary)
                     }
@@ -260,7 +262,7 @@ struct MathBlockCardView: View {
                 .buttonStyle(.plain)
                 .padding(6)
                 .transition(.opacity)
-                .accessibilityLabel(didCopy ? Text("Copied") : Text("Copy LaTeX"))
+                .accessibilityLabel(copyFeedback.didCopy ? Text("Copied") : Text("Copy LaTeX"))
             }
         }
         .background(
@@ -277,30 +279,14 @@ struct MathBlockCardView: View {
             }
         }
         .contextMenu {
-            Button("Copy LaTeX", action: copyLaTeX)
+            Button("Copy LaTeX") {
+                copyFeedback.copy(latex)
+            }
         }
         .onDisappear {
-            copyResetTask?.cancel()
-            copyResetTask = nil
+            copyFeedback.cancel()
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel(Text("Math expression: \(latex)"))
-    }
-
-    private func copyLaTeX() {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(latex, forType: .string)
-
-        copyResetTask?.cancel()
-        withAnimation(.easeInOut(duration: 0.14)) {
-            didCopy = true
-        }
-        copyResetTask = Task {
-            try? await Task.sleep(for: .milliseconds(1500))
-            guard !Task.isCancelled else { return }
-            withAnimation(.easeInOut(duration: 0.16)) {
-                didCopy = false
-            }
-        }
     }
 }

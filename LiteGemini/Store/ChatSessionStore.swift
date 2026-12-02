@@ -80,7 +80,7 @@ final class ChatSessionStore: ObservableObject {
 
     // MARK: - Constants
 
-    static let defaultStreamStartTimeout: Duration = .seconds(15)
+    static let defaultStreamStartTimeout: Duration = .seconds(25)
     static let defaultStreamCoalesceInterval: Duration = .milliseconds(16)
 
     private static let logger = Logger(subsystem: "io.github.tdhsc.LiteGemini", category: "ChatSessionStore")
@@ -302,6 +302,7 @@ final class ChatSessionStore: ObservableObject {
         }
         if draft.isEditing {
             draft.cancelEditing()
+            await transport.cancelPendingEdit()
         }
         draft.text = trimmed
         await send()
@@ -409,6 +410,9 @@ final class ChatSessionStore: ObservableObject {
     /// Cancels an active turn edit and clears the composer draft.
     func cancelEditing() {
         draft.cancelEditing()
+        Task { [weak self] in
+            await self?.transport.cancelPendingEdit()
+        }
     }
 
     /// Regenerates the assistant response for the latest turn using `.tryAgain`, restoring on failure.
@@ -444,18 +448,29 @@ final class ChatSessionStore: ObservableObject {
         turns[turnIndex].citations = []
         turns[turnIndex].metadata = TurnResponseMetadata(modelId: selectedModelId)
 
+        let activeConvId = isTemporaryChat ? nil : conversationId
+        let trimmedModel = modelId?.trimmingCharacters(in: .whitespacesAndNewlines)
         let stream: AsyncThrowingStream<StreamingDelta, Error>
-        if variant == .tryAgain && (modelId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
+        if variant == .tryAgain && (trimmedModel?.isEmpty ?? true) && activeConvId == nil {
             stream = transport.regenerateLastTurn()
         } else {
-            stream = transport.regenerateLastTurn(variant: variant, modelId: modelId)
+            stream = transport.regenerateLastTurn(
+                variant: variant,
+                modelId: modelId,
+                conversationId: activeConvId
+            )
         }
+
+        let startTimeoutOverride: Duration? = (activeConvId != nil && streamStartTimeout == Self.defaultStreamStartTimeout)
+            ? .seconds(25)
+            : nil
 
         await executeStream(
             stream: stream,
             turnIndex: turnIndex,
             optimisticTurnId: originalTurn.id,
-            operation: .regenerate(originalTurn: originalTurn, previousModelId: previousModelId)
+            operation: .regenerate(originalTurn: originalTurn, previousModelId: previousModelId),
+            customStartTimeout: startTimeoutOverride
         )
     }
 
@@ -721,6 +736,7 @@ final class ChatSessionStore: ObservableObject {
 
     /// Resets the session to a fresh conversation and reloads `/app` on the transport.
     func startNewChat(temporary: Bool? = nil, authUser: Int? = nil) async {
+        cancelPendingEditIfNeeded()
         speechController.stop()
         if isStreaming {
             await stop()
@@ -784,6 +800,7 @@ final class ChatSessionStore: ObservableObject {
     func resetToEmptyState(temporary: Bool? = nil, preserveDraft: Bool = false) {
         abortActiveStreamWithoutTransportCall()
         speechController.stop()
+        cancelPendingEditIfNeeded()
         conversationId = nil
         title = ""
         turns = []
@@ -815,6 +832,7 @@ final class ChatSessionStore: ObservableObject {
     /// Replaces the entire in-memory session with an authoritative snapshot (Server-Always-Wins).
     func applySnapshot(_ snapshot: ConversationSnapshot, persistToCache: Bool) {
         abortActiveStreamWithoutTransportCall()
+        cancelPendingEditIfNeeded()
         if conversationId != snapshot.conversationId {
             speechController.stop()
             activeShareLinkResult = nil
@@ -840,6 +858,7 @@ final class ChatSessionStore: ObservableObject {
     func prepareForConversationLoad(id: String) {
         abortActiveStreamWithoutTransportCall()
         speechController.stop()
+        cancelPendingEditIfNeeded()
         conversationId = id
         title = ""
         turns = []
@@ -862,6 +881,28 @@ final class ChatSessionStore: ObservableObject {
             selectedModelId = firstModel.id
         }
         isTemporaryChat = result.isTemporaryChat
+    }
+
+    /// Surfaces an error thrown by `loadHome` or `switchAccount` using the shared `ChatTransportError`
+    /// classification, invoking `onSignedOut` for `.notSignedIn` and returning `true` for non-auth failures.
+    @discardableResult
+    func applyHomeLoadError(
+        _ error: any Error,
+        onSignedOut: () -> Void
+    ) -> Bool {
+        switch ChatTransportError.classify(error) {
+        case .ignored:
+            return false
+        case .signedOut:
+            onSignedOut()
+            return false
+        case .challenge(let banner):
+            challengeBanner = banner
+            return true
+        case .message(let message):
+            lastErrorMessage = message
+            return true
+        }
     }
 
     /// Handles out-of-band events pushed by the underlying `ChatTransport`.
@@ -979,6 +1020,17 @@ final class ChatSessionStore: ObservableObject {
 
         let turnIndex = turns.count - 1
         let originalTurn = turns[turnIndex]
+        let candidatePrompt = QuotedPassage.formatPrompt(draft.text, with: draft.quotes)
+        // Gemini Web disables `.update-button` whenever the edited prompt equals the existing prompt (`QMl`);
+        // route unchanged edits directly to `regenerateLastTurn()` so submitting without changes retries cleanly.
+        if candidatePrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+            == originalTurn.userPrompt.trimmingCharacters(in: .whitespacesAndNewlines) {
+            draft.cancelEditing()
+            await transport.cancelPendingEdit()
+            await regenerateLastTurn()
+            return
+        }
+
         let rollback = draft.takeSnapshotForOptimisticSend()
         lastErrorMessage = nil
         challengeBanner = nil
@@ -992,12 +1044,22 @@ final class ChatSessionStore: ObservableObject {
         turns[turnIndex].metadata = TurnResponseMetadata(modelId: selectedModelId)
 
         let formattedPrompt = QuotedPassage.formatPrompt(rollback.text, with: rollback.quotes)
-        let stream = transport.editLastTurn(newText: formattedPrompt)
+        let activeConvId = isTemporaryChat ? nil : conversationId
+        let stream: AsyncThrowingStream<StreamingDelta, Error>
+        if activeConvId == nil {
+            stream = transport.editLastTurn(newText: formattedPrompt)
+        } else {
+            stream = transport.editLastTurn(newText: formattedPrompt, conversationId: activeConvId)
+        }
+        let startTimeoutOverride: Duration? = (activeConvId != nil && streamStartTimeout == Self.defaultStreamStartTimeout)
+            ? .seconds(25)
+            : nil
         await executeStream(
             stream: stream,
             turnIndex: turnIndex,
             optimisticTurnId: originalTurn.id,
-            operation: .edit(originalTurn: originalTurn, rollback: rollback)
+            operation: .edit(originalTurn: originalTurn, rollback: rollback),
+            customStartTimeout: startTimeoutOverride
         )
     }
 
@@ -1028,6 +1090,7 @@ final class ChatSessionStore: ObservableObject {
                 return
             }
 
+            var didComplete = false
             do {
                 for try await delta in stream {
                     guard self.streamGeneration == generation else {
@@ -1036,12 +1099,16 @@ final class ChatSessionStore: ObservableObject {
                     self.receiveStreamingDelta(delta, generation: generation)
                 }
 
-                guard self.streamGeneration == generation else {
+                guard self.streamGeneration == generation,
+                      self.activeStreamContext?.generation == generation else {
                     return
                 }
+                didComplete = true
                 self.completeActiveStream(generation: generation)
             } catch {
-                guard self.streamGeneration == generation else {
+                guard !didComplete,
+                      self.streamGeneration == generation,
+                      self.activeStreamContext?.generation == generation else {
                     return
                 }
                 self.failActiveStream(error: error, generation: generation)
@@ -1189,6 +1256,7 @@ final class ChatSessionStore: ObservableObject {
             return
         }
 
+        streamGeneration &+= 1
         cancelStreamTasks()
         flushPendingDelta(in: context.turnIndex)
 
@@ -1342,6 +1410,7 @@ final class ChatSessionStore: ObservableObject {
     ) {
         abortActiveStreamWithoutTransportCall()
         speechController.stop()
+        cancelPendingEditIfNeeded()
         self.conversationId = conversationId
         self.title = title
         self.turns = turns
@@ -1349,6 +1418,16 @@ final class ChatSessionStore: ObservableObject {
         self.streamingState = .idle
         self.selectedArtifact = selectedArtifact
         self.activeShareLinkResult = nil
+    }
+
+    private func cancelPendingEditIfNeeded() {
+        guard draft.isEditing else {
+            return
+        }
+        draft.cancelEditing()
+        Task { @MainActor [weak self] in
+            await self?.transport.cancelPendingEdit()
+        }
     }
 
     private func rollbackOperation(_ operation: StreamOperation, turnIndex: Int) {

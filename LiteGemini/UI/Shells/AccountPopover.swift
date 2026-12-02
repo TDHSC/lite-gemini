@@ -1,29 +1,34 @@
+import AppKit
 import SwiftUI
 
 // MARK: - AccountAvatarView
 
-/// Circular account avatar displaying `AccountScope.avatarURL` via `AsyncImage` and falling
-/// back cleanly to a crisp monogram circle (never rendering any `?0` index label).
+/// Circular account avatar displaying `AccountScope.avatarURL` via `AuthenticatedImageLoader`
+/// (with WebKit session cookies) and falling back cleanly to a crisp monogram circle.
 struct AccountAvatarView: View {
 
     let account: AccountScope?
     var size: CGFloat = LiquidGlassMetrics.accountAvatarSize
 
+    @State private var loadedImage: NSImage?
+    @State private var loadedURL: URL?
+
+    private var resolvedAvatarImage: NSImage? {
+        guard let avatarURL = account?.avatarURL else {
+            return nil
+        }
+        if loadedURL == avatarURL, let loadedImage {
+            return loadedImage
+        }
+        return AuthenticatedImageLoader.shared.cachedImage(for: avatarURL)
+    }
+
     var body: some View {
         Group {
-            if let avatarURL = account?.avatarURL {
-                AsyncImage(url: avatarURL) { phase in
-                    switch phase {
-                    case .success(let image):
-                        image
-                            .resizable()
-                            .scaledToFill()
-                    case .empty, .failure:
-                        monogramFallback
-                    @unknown default:
-                        monogramFallback
-                    }
-                }
+            if let image = resolvedAvatarImage {
+                Image(nsImage: image)
+                    .resizable()
+                    .scaledToFill()
             } else {
                 monogramFallback
             }
@@ -34,6 +39,25 @@ struct AccountAvatarView: View {
             Circle()
                 .strokeBorder(Color.primary.opacity(0.14), lineWidth: LiquidGlassMetrics.hairlineWidth)
         )
+        .task(id: account?.avatarURL) {
+            guard let avatarURL = account?.avatarURL else {
+                loadedImage = nil
+                loadedURL = nil
+                return
+            }
+            if let cached = AuthenticatedImageLoader.shared.cachedImage(for: avatarURL) {
+                loadedImage = cached
+                loadedURL = avatarURL
+                return
+            }
+            loadedImage = nil
+            loadedURL = nil
+            if let image = try? await AuthenticatedImageLoader.shared.loadImage(from: avatarURL),
+               !Task.isCancelled {
+                loadedImage = image
+                loadedURL = avatarURL
+            }
+        }
     }
 
     private var monogramFallback: some View {

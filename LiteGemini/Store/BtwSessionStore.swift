@@ -42,11 +42,32 @@ final class BtwSessionStore {
 
     // MARK: - Constants
 
-    static let maxStagedQuotes: Int = 5
+    static let maxStagedQuotes: Int = QuotedPassage.maxStagedCount
     static let defaultIdleTeardownInterval: Duration = .seconds(300)
     static let defaultStreamStartTimeout: Duration = .seconds(25)
+    static let defaultStreamCoalesceInterval: Duration = ChatSessionStore.defaultStreamCoalesceInterval
 
     private static let logger = Logger(subsystem: "io.github.tdhsc.LiteGemini", category: "BtwSessionStore")
+
+    private struct TurnDraftSnapshot {
+        let inputText: String
+        let stagedQuotes: [BtwQuoteItem]
+    }
+
+    private struct ActiveTurnContext {
+        let generation: UInt64
+        let entryId: UUID
+        let draftSnapshot: TurnDraftSnapshot
+        var receivedFirstDelta: Bool = false
+        var pendingMarkdown: String?
+    }
+
+    private struct ActiveSummaryContext {
+        let generation: UInt64
+        var receivedFirstDelta: Bool = false
+        var didTimeout: Bool = false
+        var latestMarkdown: String = ""
+    }
 
     // MARK: - Observable State
 
@@ -57,6 +78,7 @@ final class BtwSessionStore {
     var isGenerating: Bool = false
     var isSummarizing: Bool = false
     var lastErrorMessage: String? = nil
+    var challengeBanner: ChallengeBannerState? = nil
     var focusTrigger: Int = 0
 
     // MARK: - Computed Properties
@@ -87,14 +109,20 @@ final class BtwSessionStore {
     @ObservationIgnored private let modelIdProvider: (() -> String?)?
     @ObservationIgnored private let idleTeardownInterval: Duration
     @ObservationIgnored private let streamStartTimeout: Duration
+    @ObservationIgnored private let streamCoalesceInterval: Duration
 
     @ObservationIgnored private var ephemeralTransport: (any ChatTransport)?
     @ObservationIgnored private var isTransportBootstrapped: Bool = false
     @ObservationIgnored private var hasPackedContextOnCurrentTransport: Bool = false
     @ObservationIgnored private var activeGeneration: UInt64 = 0
+    @ObservationIgnored private var activeTurnContext: ActiveTurnContext?
+    @ObservationIgnored private var activeSummaryContext: ActiveSummaryContext?
     @ObservationIgnored private var activeStreamTask: Task<Void, Never>?
+    @ObservationIgnored private var activeSummarizeTask: Task<String, Error>?
     @ObservationIgnored private var activeTimeoutTask: Task<Void, Never>?
+    @ObservationIgnored private var activeCoalesceTask: Task<Void, Never>?
     @ObservationIgnored private var idleTeardownTask: Task<Void, Never>?
+    @ObservationIgnored private(set) var coalescedFlushCount: Int = 0
 
     // MARK: - Initialization
 
@@ -104,7 +132,8 @@ final class BtwSessionStore {
         authUserIndexProvider: (() -> Int?)? = nil,
         modelIdProvider: (() -> String?)? = nil,
         idleTeardownInterval: Duration = BtwSessionStore.defaultIdleTeardownInterval,
-        streamStartTimeout: Duration = BtwSessionStore.defaultStreamStartTimeout
+        streamStartTimeout: Duration = BtwSessionStore.defaultStreamStartTimeout,
+        streamCoalesceInterval: Duration = BtwSessionStore.defaultStreamCoalesceInterval
     ) {
         self.makeEphemeralTransport = makeEphemeralTransport
         self.onTearDownTransport = onTearDownTransport
@@ -112,13 +141,17 @@ final class BtwSessionStore {
         self.modelIdProvider = modelIdProvider
         self.idleTeardownInterval = idleTeardownInterval
         self.streamStartTimeout = streamStartTimeout
+        self.streamCoalesceInterval = streamCoalesceInterval
     }
 
     isolated deinit {
         activeStreamTask?.cancel()
+        activeSummarizeTask?.cancel()
         activeTimeoutTask?.cancel()
+        activeCoalesceTask?.cancel()
         idleTeardownTask?.cancel()
         if let transport = ephemeralTransport {
+            transport.onEvent = nil
             ephemeralTransport = nil
             onTearDownTransport?(transport)
         }
@@ -139,6 +172,7 @@ final class BtwSessionStore {
         isPresented = true
         focusTrigger &+= 1
         lastErrorMessage = nil
+        challengeBanner = nil
 
         if let quote {
             stageQuote(quote)
@@ -159,17 +193,7 @@ final class BtwSessionStore {
     /// entries and enforcing the 5-quote cap.
     @discardableResult
     func stageQuote(_ quote: BtwQuoteItem) -> Bool {
-        guard !quote.quotedText.isEmpty else {
-            return false
-        }
-        if stagedQuotes.contains(where: { $0.turnId == quote.turnId && $0.quotedText == quote.quotedText }) {
-            return true
-        }
-        guard stagedQuotes.count < Self.maxStagedQuotes else {
-            return false
-        }
-        stagedQuotes.append(quote)
-        return true
+        QuotedPassage.appendUnique(quote, to: &stagedQuotes, maxCount: Self.maxStagedQuotes)
     }
 
     /// Removes a staged quote chip by identifier.
@@ -184,20 +208,25 @@ final class BtwSessionStore {
             return
         }
 
-        let trimmedQuestion = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawInput = inputText
+        let trimmedQuestion = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedQuestion.isEmpty else {
             return
         }
 
         idleTeardownTask?.cancel()
         idleTeardownTask = nil
-        activeStreamTask?.cancel()
-        activeTimeoutTask?.cancel()
+        cancelActiveStreamTasks()
 
         let quotesForTurn = stagedQuotes
+        let draftSnapshot = TurnDraftSnapshot(
+            inputText: rawInput,
+            stagedQuotes: quotesForTurn
+        )
         stagedQuotes = []
         inputText = ""
         lastErrorMessage = nil
+        challengeBanner = nil
 
         let entryId = UUID()
         let entry = Entry(
@@ -213,6 +242,11 @@ final class BtwSessionStore {
 
         activeGeneration &+= 1
         let generation = activeGeneration
+        activeTurnContext = ActiveTurnContext(
+            generation: generation,
+            entryId: entryId,
+            draftSnapshot: draftSnapshot
+        )
         let isFirstTurn = !hasPackedContextOnCurrentTransport
 
         activeStreamTask = Task { @MainActor [weak self] in
@@ -230,21 +264,30 @@ final class BtwSessionStore {
         }
     }
 
-    /// Stops any active `Btw` stream without clearing prior turns.
+    /// Stops any active `Btw` stream or summarization without clearing prior turns.
     func stopGenerating() {
-        guard isGenerating else {
+        guard isGenerating || isSummarizing else {
             return
         }
 
+        let context = activeTurnContext
         activeGeneration &+= 1
-        activeStreamTask?.cancel()
-        activeStreamTask = nil
-        activeTimeoutTask?.cancel()
-        activeTimeoutTask = nil
+        cancelActiveStreamTasks()
+        activeTurnContext = nil
+        activeSummaryContext = nil
         isGenerating = false
+        isSummarizing = false
 
-        for idx in entries.indices where entries[idx].isStreaming {
-            entries[idx].isStreaming = false
+        if let context {
+            if !context.receivedFirstDelta {
+                rollbackPreDeltaTurn(context)
+            } else {
+                flushAndFinishEntry(context, errorMessage: nil)
+            }
+        } else {
+            for idx in entries.indices where entries[idx].isStreaming {
+                entries[idx].isStreaming = false
+            }
         }
 
         if let transport = ephemeralTransport {
@@ -261,11 +304,25 @@ final class BtwSessionStore {
             return nil
         }
 
+        idleTeardownTask?.cancel()
+        idleTeardownTask = nil
         isSummarizing = true
         lastErrorMessage = nil
+        challengeBanner = nil
+
+        activeGeneration &+= 1
         let generation = activeGeneration
+        activeSummaryContext = ActiveSummaryContext(generation: generation)
+
         defer {
-            isSummarizing = false
+            if activeSummaryContext?.generation == generation {
+                activeTimeoutTask?.cancel()
+                activeTimeoutTask = nil
+                activeSummarizeTask?.cancel()
+                activeSummarizeTask = nil
+                activeSummaryContext = nil
+                isSummarizing = false
+            }
         }
 
         do {
@@ -282,15 +339,38 @@ final class BtwSessionStore {
                 isTemporaryChat: true
             )
 
-            var latestMarkdown = ""
-            for try await delta in stream {
-                guard activeGeneration == generation, !Task.isCancelled else {
-                    await transport.stopStreaming()
-                    return nil
+            scheduleSummarizeStartTimeout(generation: generation, transport: transport)
+
+            let summarizeTask = Task<String, Error> { @MainActor [weak self] in
+                var latestMarkdown = ""
+                for try await delta in stream {
+                    guard let self, self.activeGeneration == generation, !Task.isCancelled else {
+                        await transport.stopStreaming()
+                        throw ChatTransportError.cancelled
+                    }
+                    if self.activeSummaryContext?.generation == generation,
+                       self.activeSummaryContext?.receivedFirstDelta == false {
+                        self.activeSummaryContext?.receivedFirstDelta = true
+                        self.activeTimeoutTask?.cancel()
+                        self.activeTimeoutTask = nil
+                    }
+                    if !delta.markdownSnapshot.isEmpty {
+                        latestMarkdown = delta.markdownSnapshot
+                        if self.activeSummaryContext?.generation == generation {
+                            self.activeSummaryContext?.latestMarkdown = delta.markdownSnapshot
+                        }
+                    }
                 }
-                if !delta.markdownSnapshot.isEmpty {
-                    latestMarkdown = delta.markdownSnapshot
-                }
+                return latestMarkdown
+            }
+            activeSummarizeTask = summarizeTask
+
+            let latestMarkdown = try await summarizeTask.value
+
+            if activeSummaryContext?.generation == generation,
+               activeSummaryContext?.didTimeout == true {
+                lastErrorMessage = String(localized: "Gemini did not respond in time.")
+                return nil
             }
 
             guard activeGeneration == generation, !Task.isCancelled else {
@@ -303,17 +383,35 @@ final class BtwSessionStore {
                 return nil
             }
             return formatted
-        } catch is CancellationError {
-            return nil
-        } catch let error as ChatTransportError {
-            if case .cancelled = error {
+        } catch {
+            if activeSummaryContext?.generation == generation,
+               activeSummaryContext?.didTimeout == true {
+                lastErrorMessage = String(localized: "Gemini did not respond in time.")
                 return nil
             }
-            lastErrorMessage = error.errorDescription
-            return nil
-        } catch {
-            lastErrorMessage = error.localizedDescription
-            return nil
+            guard activeGeneration == generation else {
+                return nil
+            }
+            if activeSummaryContext?.generation == generation,
+               activeSummaryContext?.receivedFirstDelta == true,
+               Self.isRawAbortError(error) {
+                let recovered = BtwPromptBuilder.formatNotesForMainChat(activeSummaryContext?.latestMarkdown ?? "")
+                return recovered.isEmpty ? nil : recovered
+            }
+            switch ChatTransportError.classify(error) {
+            case .ignored:
+                return nil
+            case .signedOut:
+                lastErrorMessage = ChatTransportError.notSignedIn.errorDescription
+                return nil
+            case .challenge(let banner):
+                challengeBanner = banner
+                lastErrorMessage = banner.message
+                return nil
+            case .message(let message):
+                lastErrorMessage = message
+                return nil
+            }
         }
     }
 
@@ -322,12 +420,11 @@ final class BtwSessionStore {
     func clear() {
         let wasActive = isGenerating || isSummarizing
         activeGeneration &+= 1
-        activeStreamTask?.cancel()
-        activeStreamTask = nil
-        activeTimeoutTask?.cancel()
-        activeTimeoutTask = nil
+        cancelActiveStreamTasks()
         idleTeardownTask?.cancel()
         idleTeardownTask = nil
+        activeTurnContext = nil
+        activeSummaryContext = nil
 
         entries = []
         stagedQuotes = []
@@ -335,6 +432,7 @@ final class BtwSessionStore {
         isGenerating = false
         isSummarizing = false
         lastErrorMessage = nil
+        challengeBanner = nil
 
         tearDownEphemeralTransport(stopStreamingFirst: wasActive)
     }
@@ -344,30 +442,45 @@ final class BtwSessionStore {
     func close() {
         isPresented = false
 
-        if isGenerating || isSummarizing {
+        let wasActive = isGenerating || isSummarizing
+        if wasActive {
+            let turnContext = activeTurnContext
             activeGeneration &+= 1
-            activeStreamTask?.cancel()
-            activeStreamTask = nil
-            activeTimeoutTask?.cancel()
-            activeTimeoutTask = nil
+            cancelActiveStreamTasks()
+            activeTurnContext = nil
+            activeSummaryContext = nil
             isGenerating = false
             isSummarizing = false
-            for idx in entries.indices where entries[idx].isStreaming {
-                entries[idx].isStreaming = false
-            }
-            if let transport = ephemeralTransport {
-                Task { @MainActor in
-                    await transport.stopStreaming()
+
+            if let turnContext {
+                if !turnContext.receivedFirstDelta {
+                    rollbackPreDeltaTurn(turnContext)
+                } else {
+                    flushAndFinishEntry(turnContext, errorMessage: nil)
+                }
+            } else {
+                for idx in entries.indices where entries[idx].isStreaming {
+                    entries[idx].isStreaming = false
                 }
             }
-        }
-
-        if entries.isEmpty {
-            tearDownEphemeralTransport()
-            return
+        } else {
+            cancelActiveStreamTasks()
         }
 
         idleTeardownTask?.cancel()
+        idleTeardownTask = nil
+
+        if entries.isEmpty {
+            tearDownEphemeralTransport(stopStreamingFirst: wasActive)
+            return
+        }
+
+        if wasActive, let transport = ephemeralTransport {
+            Task { @MainActor in
+                await transport.stopStreaming()
+            }
+        }
+
         let interval = idleTeardownInterval
         idleTeardownTask = Task { @MainActor [weak self] in
             do {
@@ -416,7 +529,6 @@ final class BtwSessionStore {
                 isTemporaryChat: true
             )
 
-            var receivedFirstDelta = false
             scheduleStreamStartTimeout(
                 entryId: entryId,
                 generation: generation,
@@ -429,82 +541,151 @@ final class BtwSessionStore {
                     return
                 }
 
-                if !receivedFirstDelta {
-                    receivedFirstDelta = true
+                let isFirstDelta = !(activeTurnContext?.receivedFirstDelta ?? false)
+                if isFirstDelta {
+                    activeTurnContext?.receivedFirstDelta = true
                     activeTimeoutTask?.cancel()
                     activeTimeoutTask = nil
                 }
 
                 if !delta.markdownSnapshot.isEmpty {
-                    updateEntry(id: entryId) { entry in
-                        entry.assistantMarkdown = delta.markdownSnapshot
-                    }
+                    enqueueStreamingMarkdown(
+                        delta.markdownSnapshot,
+                        for: entryId,
+                        generation: generation,
+                        flushImmediately: isFirstDelta || delta.isFinal || streamCoalesceInterval == .zero
+                    )
                 }
             }
 
             activeTimeoutTask?.cancel()
             activeTimeoutTask = nil
+            activeCoalesceTask?.cancel()
+            activeCoalesceTask = nil
 
             guard activeGeneration == generation, !Task.isCancelled else {
                 return
             }
 
-            let finalMarkdown = entries.first(where: { $0.id == entryId })?.assistantMarkdown ?? ""
-            if receivedFirstDelta || !finalMarkdown.isEmpty {
-                hasPackedContextOnCurrentTransport = true
-            }
-
-            updateEntry(id: entryId) { entry in
-                entry.isStreaming = false
-                if entry.assistantMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    let message = String(localized: "Gemini returned an empty response.")
-                    entry.errorMessage = message
-                    self.lastErrorMessage = message
-                }
-            }
+            let context = activeTurnContext
+            activeTurnContext = nil
             isGenerating = false
             activeStreamTask = nil
-        } catch is CancellationError {
-            if activeGeneration == generation {
-                activeTimeoutTask?.cancel()
-                activeTimeoutTask = nil
-                updateEntry(id: entryId) { entry in
-                    entry.isStreaming = false
+
+            guard let context, context.receivedFirstDelta else {
+                if let context {
+                    rollbackPreDeltaTurn(context)
                 }
-                isGenerating = false
-                activeStreamTask = nil
-            }
-        } catch let error as ChatTransportError {
-            guard activeGeneration == generation else {
+                lastErrorMessage = String(localized: "Gemini returned an empty response.")
                 return
             }
-            activeTimeoutTask?.cancel()
-            activeTimeoutTask = nil
-            let message: String? = (error == .cancelled) ? nil : error.errorDescription
-            updateEntry(id: entryId) { entry in
-                entry.isStreaming = false
-                entry.errorMessage = message
-            }
-            if let message {
+
+            flushAndFinishEntry(context, errorMessage: nil)
+            hasPackedContextOnCurrentTransport = true
+
+            if let finalEntry = entries.first(where: { $0.id == entryId }),
+               finalEntry.assistantMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let message = String(localized: "Gemini returned an empty response.")
+                updateEntry(id: entryId) { entry in
+                    entry.errorMessage = message
+                }
                 lastErrorMessage = message
             }
-            isGenerating = false
-            activeStreamTask = nil
         } catch {
             guard activeGeneration == generation else {
                 return
             }
             activeTimeoutTask?.cancel()
             activeTimeoutTask = nil
-            let message = error.localizedDescription
-            updateEntry(id: entryId) { entry in
-                entry.isStreaming = false
-                entry.errorMessage = message
-            }
-            lastErrorMessage = message
+            activeCoalesceTask?.cancel()
+            activeCoalesceTask = nil
+
+            let context = activeTurnContext
+            activeTurnContext = nil
             isGenerating = false
             activeStreamTask = nil
+
+            if let context, context.receivedFirstDelta, Self.isRawAbortError(error) {
+                flushAndFinishEntry(context, errorMessage: nil)
+                if let finalEntry = entries.first(where: { $0.id == context.entryId }),
+                   !finalEntry.assistantMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    hasPackedContextOnCurrentTransport = true
+                }
+                return
+            }
+
+            switch ChatTransportError.classify(error) {
+            case .ignored:
+                if let context {
+                    if !context.receivedFirstDelta {
+                        rollbackPreDeltaTurn(context)
+                    } else {
+                        flushAndFinishEntry(context, errorMessage: nil)
+                    }
+                }
+
+            case .signedOut:
+                let message = ChatTransportError.notSignedIn.errorDescription
+                finishFailedTurn(context: context, message: message)
+
+            case .challenge(let banner):
+                challengeBanner = banner
+                finishFailedTurn(context: context, message: banner.message)
+
+            case .message(let message):
+                finishFailedTurn(context: context, message: message)
+            }
         }
+    }
+
+    private func handleTransportEvent(_ event: ChatTransportEvent) {
+        switch event {
+        case .challengeEncountered(let banner):
+            haltActiveOperationsForChallenge(banner)
+        case .challengeCleared:
+            if let existing = challengeBanner, lastErrorMessage == existing.message {
+                lastErrorMessage = nil
+            }
+            challengeBanner = nil
+        case .authStateChanged,
+             .recentConversationsUpdated,
+             .conversationSynced,
+             .artifactsEnriched,
+             .conversationNotFound,
+             .modelsUpdated,
+             .temporaryChatStateChanged:
+            break
+        }
+    }
+
+    private func haltActiveOperationsForChallenge(_ banner: ChallengeBannerState) {
+        let wasActive = isGenerating || isSummarizing
+        if wasActive {
+            let turnContext = activeTurnContext
+            activeGeneration &+= 1
+            cancelActiveStreamTasks()
+            activeTurnContext = nil
+            activeSummaryContext = nil
+            isGenerating = false
+            isSummarizing = false
+
+            if let turnContext {
+                if !turnContext.receivedFirstDelta {
+                    rollbackPreDeltaTurn(turnContext)
+                } else {
+                    flushAndFinishEntry(turnContext, errorMessage: banner.message)
+                }
+            }
+
+            if let transport = ephemeralTransport {
+                Task { @MainActor in
+                    await transport.stopStreaming()
+                }
+            }
+        }
+
+        challengeBanner = banner
+        lastErrorMessage = banner.message
     }
 
     private func ensureEphemeralTransportReady(generation: UInt64) async throws -> any ChatTransport {
@@ -517,6 +698,9 @@ final class BtwSessionStore {
             transport = existing
         } else {
             let created = makeEphemeralTransport()
+            created.onEvent = { [weak self] event in
+                self?.handleTransportEvent(event)
+            }
             ephemeralTransport = created
             transport = created
         }
@@ -564,26 +748,158 @@ final class BtwSessionStore {
             } catch {
                 return
             }
-            guard let self, self.activeGeneration == generation, self.isGenerating else {
+            guard let self,
+                  self.activeGeneration == generation,
+                  self.isGenerating,
+                  let context = self.activeTurnContext,
+                  context.generation == generation,
+                  context.entryId == entryId,
+                  !context.receivedFirstDelta else {
                 return
             }
-            Self.logger.error("Btw stream start timed out before first delta")
+            Self.logger.error("Btw stream start timed out before first delta; restoring draft")
             self.activeGeneration &+= 1
-            self.activeStreamTask?.cancel()
-            self.activeStreamTask = nil
-            self.activeTimeoutTask = nil
+            self.cancelActiveStreamTasks()
+            self.activeTurnContext = nil
+            self.rollbackPreDeltaTurn(context)
 
-            let message = ChatTransportError.streamStartTimeout.errorDescription
+            self.lastErrorMessage = ChatTransportError.streamStartTimeout.errorDescription
                 ?? String(localized: "Gemini did not respond in time.")
-            self.updateEntry(id: entryId) { entry in
-                entry.isStreaming = false
-                entry.errorMessage = message
-            }
-            self.lastErrorMessage = message
             self.isGenerating = false
 
             await transport.stopStreaming()
         }
+    }
+
+    private func scheduleSummarizeStartTimeout(
+        generation: UInt64,
+        transport: any ChatTransport
+    ) {
+        activeTimeoutTask?.cancel()
+        let timeout = streamStartTimeout
+        activeTimeoutTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(for: timeout)
+            } catch {
+                return
+            }
+            guard let self,
+                  self.activeGeneration == generation,
+                  self.isSummarizing,
+                  let summary = self.activeSummaryContext,
+                  summary.generation == generation,
+                  !summary.receivedFirstDelta else {
+                return
+            }
+            Self.logger.error("Btw summarize stream timed out before first delta")
+            self.activeSummaryContext?.didTimeout = true
+            self.activeTimeoutTask = nil
+            self.activeSummarizeTask?.cancel()
+            await transport.stopStreaming()
+        }
+    }
+
+    private func enqueueStreamingMarkdown(
+        _ markdown: String,
+        for entryId: UUID,
+        generation: UInt64,
+        flushImmediately: Bool
+    ) {
+        guard activeTurnContext?.generation == generation else {
+            return
+        }
+        activeTurnContext?.pendingMarkdown = markdown
+
+        if flushImmediately {
+            activeCoalesceTask?.cancel()
+            activeCoalesceTask = nil
+            flushPendingMarkdown(for: entryId, generation: generation)
+        } else if activeCoalesceTask == nil {
+            let interval = streamCoalesceInterval
+            activeCoalesceTask = Task { @MainActor [weak self] in
+                do {
+                    try await Task.sleep(for: interval)
+                } catch {
+                    return
+                }
+                guard let self, self.activeGeneration == generation else {
+                    return
+                }
+                self.activeCoalesceTask = nil
+                self.flushPendingMarkdown(for: entryId, generation: generation)
+            }
+        }
+    }
+
+    private func flushPendingMarkdown(for entryId: UUID, generation: UInt64) {
+        guard activeTurnContext?.generation == generation,
+              let markdown = activeTurnContext?.pendingMarkdown else {
+            return
+        }
+        activeTurnContext?.pendingMarkdown = nil
+        updateEntry(id: entryId) { entry in
+            entry.assistantMarkdown = markdown
+        }
+        coalescedFlushCount += 1
+    }
+
+    private func finishFailedTurn(context: ActiveTurnContext?, message: String?) {
+        if let context {
+            if !context.receivedFirstDelta {
+                rollbackPreDeltaTurn(context)
+            } else {
+                flushAndFinishEntry(context, errorMessage: message)
+            }
+        }
+        if let message {
+            lastErrorMessage = message
+        }
+    }
+
+    private func flushAndFinishEntry(_ context: ActiveTurnContext, errorMessage: String?) {
+        var didFlush = false
+        updateEntry(id: context.entryId) { entry in
+            if let pending = context.pendingMarkdown {
+                entry.assistantMarkdown = pending
+                didFlush = true
+            }
+            entry.isStreaming = false
+            if let errorMessage {
+                entry.errorMessage = errorMessage
+            }
+        }
+        if didFlush {
+            coalescedFlushCount += 1
+        }
+    }
+
+    private func rollbackPreDeltaTurn(_ context: ActiveTurnContext) {
+        entries.removeAll { $0.id == context.entryId }
+        if inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            inputText = context.draftSnapshot.inputText
+        }
+        if !context.draftSnapshot.stagedQuotes.isEmpty {
+            if stagedQuotes.isEmpty {
+                stagedQuotes = context.draftSnapshot.stagedQuotes
+            } else {
+                var restored = context.draftSnapshot.stagedQuotes
+                for quote in stagedQuotes {
+                    QuotedPassage.appendUnique(quote, to: &restored, maxCount: Self.maxStagedQuotes)
+                }
+                stagedQuotes = restored
+            }
+        }
+    }
+
+    private func cancelActiveStreamTasks() {
+        activeStreamTask?.cancel()
+        activeStreamTask = nil
+        activeSummarizeTask?.cancel()
+        activeSummarizeTask = nil
+        activeTimeoutTask?.cancel()
+        activeTimeoutTask = nil
+        activeCoalesceTask?.cancel()
+        activeCoalesceTask = nil
     }
 
     private func tearDownEphemeralTransport(stopStreamingFirst: Bool = false) {
@@ -592,6 +908,7 @@ final class BtwSessionStore {
         guard let transport = ephemeralTransport else {
             return
         }
+        transport.onEvent = nil
         ephemeralTransport = nil
         let teardown = onTearDownTransport
         if stopStreamingFirst {
@@ -609,5 +926,18 @@ final class BtwSessionStore {
             return
         }
         mutate(&entries[index])
+    }
+
+    private nonisolated static func isRawAbortError(_ error: any Error) -> Bool {
+        if case ChatTransportError.networkError(let message) = error {
+            return isRawAbortMessage(message)
+        }
+        return isRawAbortMessage(error.localizedDescription)
+    }
+
+    private nonisolated static func isRawAbortMessage(_ rawMessage: String) -> Bool {
+        let trimmed = rawMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.caseInsensitiveCompare("abort") == .orderedSame
+            || trimmed.localizedCaseInsensitiveContains("aborterror")
     }
 }

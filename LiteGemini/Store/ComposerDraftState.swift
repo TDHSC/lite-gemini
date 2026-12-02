@@ -129,17 +129,9 @@ final class ComposerDraftState: ObservableObject {
         guard !passage.quotedText.isEmpty else {
             return false
         }
-        if quotes.contains(where: { $0.turnId == passage.turnId && $0.quotedText == passage.quotedText }) {
-            isQuoteCapAlertVisible = false
-            return true
-        }
-        guard quotes.count < Self.maxStagedQuotes else {
-            isQuoteCapAlertVisible = true
-            return false
-        }
-        isQuoteCapAlertVisible = false
-        quotes.append(passage)
-        return true
+        let accepted = QuotedPassage.appendUnique(passage, to: &quotes, maxCount: Self.maxStagedQuotes)
+        isQuoteCapAlertVisible = !accepted
+        return accepted
     }
 
     /// Removes a staged quote by identifier and retains it in the single-step undo buffer for 5 seconds.

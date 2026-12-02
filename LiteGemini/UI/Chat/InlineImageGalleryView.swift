@@ -22,6 +22,20 @@ final class AuthenticatedImageLoader {
         self.imageCache = cache
     }
 
+    /// Fetches raw bytes from `url`, decoding `data:` URLs directly and forwarding matching
+    /// WebKit session cookies for remote HTTP(S) requests with `(200...299)` status validation.
+    func fetchData(
+        from url: URL,
+        cookieStore: WKHTTPCookieStore = WKWebsiteDataStore.default().httpCookieStore
+    ) async throws -> Data {
+        if url.scheme?.lowercased() == "data" {
+            return try Data(contentsOf: url)
+        }
+
+        let cookies = await cookieStore.allCookies()
+        return try await Self.fetchRemoteData(from: url, cookies: cookies)
+    }
+
     /// Returns a cached image immediately when present, or fetches it using WebKit session cookies.
     func loadImage(from url: URL) async throws -> NSImage {
         let cacheKey = url as NSURL
@@ -38,17 +52,7 @@ final class AuthenticatedImageLoader {
                 self.inFlightTasks.removeValue(forKey: url)
             }
 
-            if url.scheme?.lowercased() == "data" {
-                let data = try Data(contentsOf: url)
-                guard let image = NSImage(data: data) else {
-                    throw URLError(.cannotDecodeContentData)
-                }
-                self.storeInCache(image, dataByteCount: data.count, for: cacheKey)
-                return image
-            }
-
-            let cookies = await WKWebsiteDataStore.default().httpCookieStore.allCookies()
-            let data = try await Self.fetchImageData(from: url, cookies: cookies)
+            let data = try await self.fetchData(from: url)
             guard let image = NSImage(data: data) else {
                 throw URLError(.cannotDecodeContentData)
             }
@@ -69,7 +73,7 @@ final class AuthenticatedImageLoader {
         imageCache.setObject(image, forKey: key, cost: max(1, dataByteCount))
     }
 
-    private static func fetchImageData(from url: URL, cookies: [HTTPCookie]) async throws -> Data {
+    private static func fetchRemoteData(from url: URL, cookies: [HTTPCookie]) async throws -> Data {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpShouldSetCookies = true
         configuration.httpCookieAcceptPolicy = .always
@@ -202,7 +206,6 @@ private struct InlineImageTileView: View {
     let onPreview: () -> Void
     let onSave: () -> Void
 
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Namespace private var imageTileGlassNamespace
 
@@ -212,10 +215,6 @@ private struct InlineImageTileView: View {
     @State private var reloadToken = UUID()
     @State private var isHovering = false
     @State private var isHoveringSave = false
-
-    private var insetOutlineColor: Color {
-        (colorScheme == .dark ? Color.white : Color.black).opacity(0.10)
-    }
 
     private var aspectRatio: CGFloat? {
         guard let width = attachment.width, let height = attachment.height, width > 0, height > 0 else {
@@ -230,7 +229,7 @@ private struct InlineImageTileView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(insetOutlineColor, lineWidth: 1)
+                        .strokeBorder(LiquidGlassColors.mediaInsetOutline, lineWidth: 1)
                 )
 
             if loadedImage != nil {
@@ -376,12 +375,7 @@ private struct InlineImagePreviewSheet: View {
     let onSave: () -> Void
     let onDismiss: () -> Void
 
-    @Environment(\.colorScheme) private var colorScheme
     @State private var loadedImage: NSImage?
-
-    private var insetOutlineColor: Color {
-        (colorScheme == .dark ? Color.white : Color.black).opacity(0.10)
-    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -434,7 +428,7 @@ private struct InlineImagePreviewSheet: View {
                         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                         .overlay(
                             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .strokeBorder(insetOutlineColor, lineWidth: 1)
+                                .strokeBorder(LiquidGlassColors.mediaInsetOutline, lineWidth: 1)
                         )
                         .padding(18)
                 } else {
@@ -485,22 +479,7 @@ struct InlineImagePlaceholderCardView: View {
 
     var body: some View {
         HStack(alignment: .center, spacing: 11) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(LiquidGlassColors.sendButtonBlue.opacity(0.12))
-
-                if isStreaming {
-                    ProgressView()
-                        .controlSize(.small)
-                        .scaleEffect(0.82)
-                } else {
-                    Image(systemName: "photo")
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundStyle(LiquidGlassColors.sendButtonBlue)
-                }
-            }
-            .frame(width: 32, height: 32)
-            .accessibilityHidden(true)
+            ArtifactIconBadgeView(systemName: "photo", isLoading: isStreaming)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(primaryLabel)

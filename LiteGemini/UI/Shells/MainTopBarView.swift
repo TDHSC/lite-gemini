@@ -15,6 +15,7 @@ struct MainTopBarView: View {
     @ObservedObject var workspace: MainWorkspaceStore
     @ObservedObject private var session: ChatSessionStore
     let onAddAccount: () -> Void
+    let onFocusMainComposer: () -> Void
 
     @State private var measuredWidth: CGFloat = 800
     @State private var isRecentPopoverPresented = false
@@ -34,11 +35,13 @@ struct MainTopBarView: View {
 
     init(
         workspace: MainWorkspaceStore,
-        onAddAccount: @escaping () -> Void
+        onAddAccount: @escaping () -> Void,
+        onFocusMainComposer: @escaping () -> Void = {}
     ) {
         self._workspace = ObservedObject(wrappedValue: workspace)
         self._session = ObservedObject(wrappedValue: workspace.session)
         self.onAddAccount = onAddAccount
+        self.onFocusMainComposer = onFocusMainComposer
     }
 
     var body: some View {
@@ -239,6 +242,7 @@ struct MainTopBarView: View {
 
     private var newChatButton: some View {
         Button {
+            onFocusMainComposer()
             Task {
                 await workspace.startNewChat()
             }

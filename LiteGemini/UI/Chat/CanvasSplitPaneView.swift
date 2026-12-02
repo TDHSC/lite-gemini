@@ -1,6 +1,5 @@
 import AppKit
 import SwiftUI
-import UniformTypeIdentifiers
 import WebKit
 
 // MARK: - CanvasPaneTab
@@ -29,8 +28,8 @@ struct CanvasSplitPaneView: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var selectedTab: CanvasPaneTab = .reader
     @State private var didInitializeTabForId: String?
-    @State private var didCopy = false
-    @State private var copyResetTask: Task<Void, Never>?
+    @State private var copyFeedback = CopyFeedbackController(defaultResetDuration: .milliseconds(1500))
+    @State private var isHoveringCopy = false
 
     private var availableTabs: [CanvasPaneTab] {
         if artifact.supportsLiveWebPreview {
@@ -90,8 +89,7 @@ struct CanvasSplitPaneView: View {
             syncInitialTabIfNeeded()
         }
         .onDisappear {
-            copyResetTask?.cancel()
-            copyResetTask = nil
+            copyFeedback.cancel()
         }
     }
 
@@ -100,15 +98,16 @@ struct CanvasSplitPaneView: View {
     private var paneHeaderBar: some View {
         HStack(spacing: 10) {
             if isCompactOverlay {
-                Button(action: onClose) {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.primary)
-                        .frame(width: 28, height: 28)
-                        .glassOrb(size: 28, variant: .clear, interactive: true)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(Text("Close Canvas"))
+                GlassIconOrbButton(
+                    systemName: "chevron.left",
+                    size: 28,
+                    iconSize: 12,
+                    iconWeight: .semibold,
+                    idleOpacity: 0.88,
+                    hoverOpacity: 1.0,
+                    helpText: String(localized: "Close Canvas"),
+                    action: onClose
+                )
             }
 
             Image(systemName: artifact.kind == .deepResearch ? "text.magnifyingglass" : "doc.richtext")
@@ -141,60 +140,76 @@ struct CanvasSplitPaneView: View {
                 HStack(spacing: 6) {
                     Button(action: copySource) {
                         HStack(spacing: 4) {
-                            Image(systemName: didCopy ? "checkmark" : "doc.on.doc")
+                            Image(systemName: copyFeedback.didCopy ? "checkmark" : "doc.on.doc")
                                 .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(didCopy ? Color.green : Color.primary.opacity(0.84))
+                                .contentTransition(.symbolEffect(.replace))
+                                .foregroundStyle(
+                                    copyFeedback.didCopy
+                                        ? Color.green
+                                        : Color.primary.opacity(isHoveringCopy ? 0.96 : 0.84)
+                                )
                             if !isCompactOverlay {
-                                Text(didCopy ? "Copied" : "Copy")
+                                Text(copyFeedback.didCopy ? "Copied" : "Copy")
                                     .font(.system(size: 11.5, weight: .medium))
-                                    .foregroundStyle(Color.primary.opacity(0.86))
+                                    .foregroundStyle(Color.primary.opacity(isHoveringCopy ? 0.96 : 0.86))
                                     .lineLimit(1)
                             }
                         }
                         .fixedSize(horizontal: true, vertical: false)
                         .padding(.horizontal, isCompactOverlay ? 8 : 9)
                         .frame(height: 28)
-                        .glassCapsule(variant: .clear, interactive: true)
+                        .glassCapsule(
+                            variant: .clear,
+                            tint: isHoveringCopy ? LiquidGlassColors.hoverHighlight : nil,
+                            interactive: true
+                        )
+                        .contentShape(Capsule(style: .continuous))
                     }
                     .buttonStyle(.plain)
+                    .onHover { hovering in
+                        withAnimation(.easeInOut(duration: 0.14)) {
+                            isHoveringCopy = hovering
+                        }
+                    }
                     .help(String(localized: "Copy"))
-                    .accessibilityLabel(didCopy ? Text("Copied") : Text("Copy"))
+                    .accessibilityLabel(copyFeedback.didCopy ? Text("Copied") : Text("Copy"))
 
-                    Button(action: exportArtifactToFile) {
-                        Image(systemName: "square.and.arrow.down")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(Color.primary.opacity(0.84))
-                            .frame(width: 28, height: 28)
-                            .glassOrb(size: 28, variant: .clear, interactive: true)
-                    }
-                    .buttonStyle(.plain)
-                    .help(String(localized: "Export File…"))
-                    .accessibilityLabel(Text("Export File…"))
+                    GlassIconOrbButton(
+                        systemName: "square.and.arrow.down",
+                        size: 28,
+                        iconSize: 11.5,
+                        iconWeight: .medium,
+                        idleOpacity: 0.84,
+                        hoverOpacity: 0.98,
+                        helpText: String(localized: "Export File…"),
+                        action: exportArtifactToFile
+                    )
 
                     if let onOpenInWebMode {
-                        Button(action: onOpenInWebMode) {
-                            Image(systemName: "arrow.up.right.square")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(Color.primary.opacity(0.80))
-                                .frame(width: 28, height: 28)
-                                .glassOrb(size: 28, variant: .clear, interactive: true)
-                        }
-                        .buttonStyle(.plain)
-                        .help(String(localized: "Open in Web ↗"))
-                        .accessibilityLabel(Text("Open in Web ↗"))
+                        GlassIconOrbButton(
+                            systemName: "arrow.up.right.square",
+                            size: 28,
+                            iconSize: 11.5,
+                            iconWeight: .medium,
+                            idleOpacity: 0.80,
+                            hoverOpacity: 0.98,
+                            helpText: String(localized: "Open in Web ↗"),
+                            action: onOpenInWebMode
+                        )
                     }
 
                     if !isCompactOverlay {
-                        Button(action: onClose) {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(.secondary)
-                                .frame(width: 28, height: 28)
-                                .glassOrb(size: 28, variant: .clear, interactive: true)
-                        }
-                        .buttonStyle(.plain)
-                        .help(String(localized: "Close"))
-                        .accessibilityLabel(Text("Close Canvas"))
+                        GlassIconOrbButton(
+                            systemName: "xmark",
+                            size: 28,
+                            iconSize: 11,
+                            iconWeight: .semibold,
+                            idleOpacity: 0.68,
+                            hoverOpacity: 0.96,
+                            helpText: String(localized: "Close"),
+                            accessibilityLabelText: String(localized: "Close Canvas"),
+                            action: onClose
+                        )
                     }
                 }
             }
@@ -296,44 +311,16 @@ struct CanvasSplitPaneView: View {
     }
 
     private func copySource() {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(rawSourceText, forType: .string)
-
-        copyResetTask?.cancel()
-        withAnimation(.easeInOut(duration: 0.14)) {
-            didCopy = true
-        }
-        copyResetTask = Task {
-            try? await Task.sleep(for: .milliseconds(1500))
-            guard !Task.isCancelled else { return }
-            withAnimation(.easeInOut(duration: 0.16)) {
-                didCopy = false
-            }
-        }
+        copyFeedback.copy(rawSourceText)
     }
 
     private func exportArtifactToFile() {
-        let panel = NSSavePanel()
-        panel.canCreateDirectories = true
-        let sanitizedTitle = artifact.title
-            .replacingOccurrences(of: "/", with: "-")
-            .replacingOccurrences(of: ":", with: "-")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let baseName = sanitizedTitle.isEmpty ? "Canvas" : sanitizedTitle
-        let ext = artifact.suggestedFileExtension
-        panel.nameFieldStringValue = baseName.lowercased().hasSuffix(".\(ext)") ? baseName : "\(baseName).\(ext)"
-
-        let textToSave = rawSourceText
-        let writeBlock: (NSApplication.ModalResponse) -> Void = { response in
-            guard response == .OK, let targetURL = panel.url else { return }
-            try? Data(textToSave.utf8).write(to: targetURL, options: [.atomic])
-        }
-
-        if let window = NSApp.keyWindow {
-            panel.beginSheetModal(for: window, completionHandler: writeBlock)
-        } else {
-            panel.begin(completionHandler: writeBlock)
-        }
+        ConversationDocumentExporter.saveTextPanel(
+            defaultFilename: artifact.title,
+            fallbackFilename: "Canvas",
+            fileExtension: artifact.suggestedFileExtension,
+            text: rawSourceText
+        )
     }
 }
 
@@ -356,9 +343,7 @@ struct SandboxedHTMLPreviewView: NSViewRepresentable {
     }
 
     func makeNSView(context: Context) -> WKWebView {
-        let config = WKWebViewConfiguration()
-        config.websiteDataStore = .nonPersistent()
-        config.defaultWebpagePreferences.allowsContentJavaScript = true
+        let config = SandboxedWebKitPolicy.makeConfiguration(allowsContentJavaScript: true)
         config.userContentController.add(
             WeakSizeScriptMessageHandler(target: context.coordinator),
             name: Self.sizeHandlerName
@@ -605,20 +590,13 @@ struct SandboxedHTMLPreviewView: NSViewRepresentable {
             decidePolicyFor navigationAction: WKNavigationAction,
             decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void
         ) {
-            guard let url = navigationAction.request.url else {
-                decisionHandler(.cancel)
-                return
-            }
-            let scheme = url.scheme?.lowercased() ?? ""
-            if scheme == "applewebdata" || scheme == "about" || scheme == "data" || scheme == "blob" {
-                decisionHandler(.allow)
-                return
-            }
-            if navigationAction.navigationType == .linkActivated,
-               (scheme == "https" || scheme == "http") {
-                NSWorkspace.shared.open(url)
-            }
-            decisionHandler(.cancel)
+            decisionHandler(
+                SandboxedWebKitPolicy.navigationPolicy(
+                    for: navigationAction,
+                    allowedSchemes: SandboxedWebKitPolicy.interactivePreviewAllowedSchemes,
+                    openExternalLinksInBrowser: true
+                )
+            )
         }
     }
 }

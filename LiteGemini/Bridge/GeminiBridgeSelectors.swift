@@ -11,10 +11,10 @@ nonisolated enum GeminiBridgeSelectors: Sendable {
     // MARK: - Schema Metadata
 
     /// Monotonic selector contract version bumped whenever Google shifts endpoints or DOM structure
-    static let schemaVersion = "2026-11-25.1"
+    static let schemaVersion = "2026-12-01.3"
 
-    /// Live `WIZ_global_data["cfb2h"]` build label verified during the T02 protocol spike
-    static let verifiedBuildLabel = "boq_gemini-web-uiserver_20261125.05_p0"
+    /// Live `WIZ_global_data["cfb2h"]` build label verified during contract audit
+    static let verifiedBuildLabel = "boq_gemini-web-uiserver_20261201.07_p0"
 
     /// A primary CSS selector paired with ordered resilient fallbacks for DOM lookups
     struct SelectorGroup: Sendable, Equatable {
@@ -182,10 +182,10 @@ nonisolated enum GeminiBridgeSelectors: Sendable {
 
         /// Verified `persistedQueryId` tokens for Omakase GraphQL operations
         nonisolated enum PersistedQuery: Sendable {
-            static let branchConversation = "2/JElMc8MRhiCK7G6DRucRllH8DyUUtlgZACqza4oLISU="
+            static let branchConversation = "2/mFHfTGI1bEchiYSGej7GNrLGOa0PyRlyoRO4AuYuRuE="
             static let createPublicShareLink = "2/eOGb8QHyoSUHf18EjPRYa7b0FcKTQZawXJzi8i8+JeA="
             static let exportMessage = "2/5VQOYy/e314m5sPqgdiBi2I/yACWnQk4VqP+bTgFhX8="
-            static let searchChats = "2/LLcwgETnZDeKTolcftrhEUT4oNNrjiKwmznSgDTfiNw="
+            static let searchChats = "2/lBgE4PYHwYfkNGZG3NVTXe+VnRHG8QvA9/ps2aEcvts="
             static let responseTts = "2/Et0QvC+4P7RJ7R4/dA7JdD6lp3yfPsb5/OgGD0FOhkk="
         }
 
@@ -669,7 +669,11 @@ nonisolated enum GeminiBridgeSelectors: Sendable {
         /// Model response turn host element
         static let modelResponse = SelectorGroup(
             primary: "model-response",
-            fallbacks: ["response-container"]
+            fallbacks: [
+                "response-container",
+                "[data-model-response-turn-id]",
+                #"[data-testid="chat-response-action-bar"]"#
+            ]
         )
 
         /// Rendered markdown body container inside `model-response`
@@ -732,18 +736,24 @@ nonisolated enum GeminiBridgeSelectors: Sendable {
 
         /// Regenerate / Redo trigger button on the latest `model-response` turn
         static let regenerateButton = SelectorGroup(
-            primary: "model-response regenerate-button button",
+            primary: #"model-response [data-test-id="regenerate-button"]"#,
             fallbacks: [
+                "model-response regenerate-button button",
                 "model-response message-actions regenerate-button",
                 #"model-response message-actions button:has(mat-icon[fonticon="refresh"])"#,
-                #"model-response button[aria-label="Redo"]"#
+                #"model-response button[aria-label="Redo"]"#,
+                #"[data-testid="response-regenerate-button"]"#,
+                #"[data-test-id="regenerate-button"]"#
             ]
         )
 
-        /// Menu item inside the Regenerate menu when Gemini opens a dropdown instead of immediate redo
+        /// Menu item inside the Regenerate menu when Gemini opens a `.cdk-overlay-popover` (`<gem-popover>`) or `.cdk-overlay-container` dropdown
         static let regenerateMenuOption = SelectorGroup(
-            primary: #".cdk-overlay-container [data-test-id="regenerate-option"]"#,
+            primary: #".cdk-overlay-popover [data-test-id="regenerate-option"]"#,
             fallbacks: [
+                #"regenerate-button [data-test-id="regenerate-option"]"#,
+                #"gem-popover [data-test-id="regenerate-option"]"#,
+                #".cdk-overlay-container [data-test-id="regenerate-option"]"#,
                 ".cdk-overlay-container .regenerate-menu button[mat-menu-item]",
                 #".cdk-overlay-container button:has(mat-icon[fonticon="refresh"])"#
             ]
@@ -804,13 +814,12 @@ nonisolated enum GeminiBridgeSelectors: Sendable {
             ]
         )
 
-        /// Modify Response button (Shorter / Longer / Simpler / Casual / Professional) on latest turn
+        /// Modify Response / Regenerate options trigger (Shorter / Longer) on latest turn
         static let modifyResponseButton = SelectorGroup(
-            primary: #"model-response [data-test-id="redo-button"]"#,
+            primary: #"model-response [data-test-id="regenerate-button"]"#,
             fallbacks: [
-                #"model-response button:has(mat-icon[fonticon="tune"])"#,
+                "model-response regenerate-button button",
                 #"[data-test-id="modify-response-button"]"#,
-                "modify-response-button button",
                 "model-response modify-response-button button",
                 #"model-response button[aria-label*="Modify response" i]"#
             ]
@@ -851,17 +860,23 @@ nonisolated enum GeminiBridgeSelectors: Sendable {
             primary: #"model-response [data-test-id="more-menu-button"]"#,
             fallbacks: [
                 #"model-response message-actions button[aria-haspopup="menu"]:has(mat-icon[fonticon="more_vert"])"#,
-                #"model-response button:has(mat-icon[fonticon="more_vert"])"#
+                #"model-response button:has(mat-icon[fonticon="more_vert"])"#,
+                #"[data-testid="response-more-button"]"#
             ]
         )
 
-        /// Interactive menu options rendered inside Angular's `.cdk-overlay-container`
+        /// Interactive menu options rendered inside Luminous `.cdk-overlay-popover` (`<gem-popover>`) or Angular `.cdk-overlay-container`
         static let overlayMenuItems = SelectorGroup(
-            primary: #".cdk-overlay-container [role="menuitem"]"#,
+            primary: ".cdk-overlay-popover gem-menu-item",
             fallbacks: [
+                "gem-popover gem-menu-item",
+                #"gem-menu [role="menuitem"]"#,
+                #"[popover] [role="menuitem"]"#,
+                #".cdk-overlay-container [role="menuitem"]"#,
                 ".cdk-overlay-container button[mat-menu-item]",
                 ".cdk-overlay-container gem-menu-item",
-                #".cdk-overlay-container [data-test-id="regenerate-option"]"#
+                #"[data-test-id="regenerate-option"]"#,
+                #"[role="menu"] [role="menuitem"]"#
             ]
         )
     }

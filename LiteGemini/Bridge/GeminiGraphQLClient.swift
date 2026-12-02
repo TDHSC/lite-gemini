@@ -89,6 +89,8 @@ struct GeminiGraphQLClient {
     ///
     /// When `persistedQueryId` is `nil`, looks up the operation's `persistedQueryId` dynamically
     /// from loaded Islands `ChatTranscript` modules via `<script type="importmap">`.
+    /// When a call fails with persisted-query / unrecognized-operation errors and no usable `data`,
+    /// automatically resolves a fresh `persistedQueryId` and retries once if a different ID is found.
     func execute(
         operationName: String,
         persistedQueryId: String? = nil,
@@ -97,9 +99,11 @@ struct GeminiGraphQLClient {
     ) async throws -> GeminiGraphQLResponse {
         try Task.checkCancellation()
 
+        let explicitQueryId = persistedQueryId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasExplicitQueryId = explicitQueryId.map { !$0.isEmpty } ?? false
+
         let resolvedQueryId: String
-        if let explicit = persistedQueryId?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !explicit.isEmpty {
+        if let explicit = explicitQueryId, !explicit.isEmpty {
             resolvedQueryId = explicit
         } else if let cached = Self.cachedPersistedQueryIds[operationName], !cached.isEmpty {
             resolvedQueryId = cached
@@ -112,6 +116,49 @@ struct GeminiGraphQLClient {
         }
 
         let variablesJson = try serializeVariablesJSON(variables)
+        let firstResponse = try await executeSingleAttempt(
+            operationName: operationName,
+            persistedQueryId: resolvedQueryId,
+            variablesJson: variablesJson,
+            in: webView
+        )
+
+        if Self.isPersistedQueryRotationError(firstResponse) {
+            let shouldForceRefresh = !hasExplicitQueryId || Self.cachedPersistedQueryIds[operationName] == resolvedQueryId
+            if shouldForceRefresh {
+                Self.cachedPersistedQueryIds.removeValue(forKey: operationName)
+            }
+            if let refreshedQueryId = await resolvePersistedQueryId(
+                for: operationName,
+                in: webView,
+                forceRefresh: shouldForceRefresh,
+                excluding: resolvedQueryId
+            ),
+               !refreshedQueryId.isEmpty,
+               refreshedQueryId != resolvedQueryId {
+                Self.logger.notice(
+                    "GeminiGraphQLClient[\(operationName, privacy: .public)] retrying after persistedQueryId rotation"
+                )
+                return try await executeSingleAttempt(
+                    operationName: operationName,
+                    persistedQueryId: refreshedQueryId,
+                    variablesJson: variablesJson,
+                    in: webView
+                )
+            }
+        }
+
+        return firstResponse
+    }
+
+    private func executeSingleAttempt(
+        operationName: String,
+        persistedQueryId: String,
+        variablesJson: String,
+        in webView: WKWebView
+    ) async throws -> GeminiGraphQLResponse {
+        try Task.checkCancellation()
+
         let timeoutMs = max(1000, Self.durationMilliseconds(timeout))
 
         typealias Gateway = GeminiBridgeSelectors.GraphQLGateway
@@ -123,7 +170,7 @@ struct GeminiGraphQLClient {
                 Self.executeGraphQLScript,
                 arguments: [
                     "operationName": operationName,
-                    "persistedQueryId": resolvedQueryId,
+                    "persistedQueryId": persistedQueryId,
                     "variablesJson": variablesJson,
                     "executePath": Gateway.executePath,
                     "fallbackPath": Gateway.sameOriginFallbackPath,
@@ -176,7 +223,7 @@ struct GeminiGraphQLClient {
             throw GeminiTransportActionError.fallbackUnavailable(detail)
         }
 
-        let cleanedText = Self.stripXSSIPrefix(responseText)
+        let cleanedText = GeminiWireFraming.stripXSSIPrefix(responseText)
         guard let rootJSON = JSONValue.parse(cleanedText) else {
             if status == 401 || status == 403 {
                 throw GeminiTransportActionError.authenticationUnavailable
@@ -215,8 +262,20 @@ struct GeminiGraphQLClient {
         for operationName: String,
         in webView: WKWebView
     ) async -> String? {
+        await resolvePersistedQueryId(for: operationName, in: webView, forceRefresh: false, excluding: nil)
+    }
+
+    private func resolvePersistedQueryId(
+        for operationName: String,
+        in webView: WKWebView,
+        forceRefresh: Bool,
+        excluding excludedQueryId: String?
+    ) async -> String? {
         guard !operationName.isEmpty else { return nil }
-        if let cached = Self.cachedPersistedQueryIds[operationName], !cached.isEmpty {
+        if !forceRefresh,
+           let cached = Self.cachedPersistedQueryIds[operationName],
+           !cached.isEmpty,
+           cached != excludedQueryId {
             return cached
         }
 
@@ -226,7 +285,9 @@ struct GeminiGraphQLClient {
                 Self.resolvePersistedQueryIdScript,
                 arguments: [
                     "operationName": operationName,
-                    "timeoutMs": timeoutMs
+                    "timeoutMs": timeoutMs,
+                    "forceRefresh": forceRefresh,
+                    "excludeQueryId": excludedQueryId ?? ""
                 ],
                 in: nil,
                 contentWorld: .page
@@ -250,12 +311,67 @@ struct GeminiGraphQLClient {
 
     // MARK: - Pure Response Parsers & Decoders
 
+    /// Returns `true` when `response` carries no usable `data` and reports a persisted-query or
+    /// unrecognized-operation error eligible for one-shot dynamic `persistedQueryId` recovery.
+    nonisolated static func isPersistedQueryRotationError(_ response: GeminiGraphQLResponse) -> Bool {
+        guard !hasUsableData(response.data), !response.errors.isEmpty else {
+            return false
+        }
+        if response.hasErrorCode(GeminiBridgeSelectors.GraphQLGateway.shareTargetNotPersistedErrorCode) {
+            return false
+        }
+
+        let indicators = [
+            "persistedquery",
+            "persisted query",
+            "persisted_query",
+            "unknown query",
+            "unrecognized query",
+            "query not found",
+            "query_not_found",
+            "invalid query id",
+            "unknown query id",
+            "unrecognized query id",
+            "query_id",
+            "queryid",
+            "unknown operation",
+            "unrecognized operation",
+            "invalid operation",
+            "operation not found",
+            "operation_not_found",
+            "unknown_operation",
+            "unrecognized_operation",
+            "document not found",
+            "unknown document",
+            "doc_id"
+        ]
+
+        return response.errors.contains { error in
+            let combined = [error.message, error.reason ?? ""].joined(separator: " ").lowercased()
+            return indicators.contains { combined.contains($0) }
+        }
+    }
+
+    private nonisolated static func hasUsableData(_ data: JSONValue?) -> Bool {
+        guard let data, !data.isNull else {
+            return false
+        }
+        switch data {
+        case .object(let map):
+            return map.values.contains { !$0.isNull }
+        case .array(let items):
+            return items.contains { !$0.isNull }
+        default:
+            return true
+        }
+    }
+
     /// Parses an Omakase GraphQL JSON root (or wrapped `responseJson` / `graphqlResponse` / gRPC
     /// `error` object) into a `GeminiGraphQLResponse` with extracted `BardErrorInfo` codes.
     nonisolated static func parseResponse(_ root: JSONValue, httpStatus: Int = 200) -> GeminiGraphQLResponse {
         let unwrapped: JSONValue
         if let responseJsonString = root["responseJson"]?.nonEmptyStringValue,
-           let decoded = JSONValue.parse(stripXSSIPrefix(responseJsonString)) {
+           let decoded = JSONValue.parse(GeminiWireFraming.stripXSSIPrefix(responseJsonString)) {
             unwrapped = decoded
         } else if let nested = root["graphqlResponse"], nested.objectValue != nil {
             unwrapped = nested
@@ -267,7 +383,7 @@ struct GeminiGraphQLClient {
         if let directData = unwrapped["data"], !directData.isNull {
             dataNode = directData
         } else if let dataJsonString = unwrapped["dataJson"]?.nonEmptyStringValue,
-                  let decodedData = JSONValue.parse(stripXSSIPrefix(dataJsonString)) {
+                  let decodedData = JSONValue.parse(GeminiWireFraming.stripXSSIPrefix(dataJsonString)) {
             dataNode = decodedData
         } else {
             dataNode = nil
@@ -341,13 +457,7 @@ struct GeminiGraphQLClient {
 
     /// Normalizes a Gemini conversation identifier to canonical `"c_..."` format for GraphQL requests.
     nonisolated static func canonicalConversationId(_ raw: String) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return "" }
-        let prefix = GeminiBridgeSelectors.WireFormat.conversationIdPrefix
-        if trimmed.hasPrefix(prefix) || trimmed.contains("_") {
-            return trimmed
-        }
-        return prefix + trimmed
+        GeminiWireFraming.canonicalConversationId(raw) ?? ""
     }
 
     /// Extracts the newly created `conversationId` from `ChatResponseActionBarBranchMutation`.
@@ -489,7 +599,7 @@ struct GeminiGraphQLClient {
                 ?? "Untitled"
             let title = stripSimpleHighlightTags(rawTitle)
 
-            let updatedAt = parseFlexibleDate(
+            let updatedAt = GeminiWireFraming.parseFlexibleTimestamp(
                 item["lastUpdatedTimestamp"]
                     ?? item["updatedAt"]
                     ?? item["timestamp"]
@@ -529,41 +639,10 @@ struct GeminiGraphQLClient {
 
     /// Decodes a `base64url` (or standard `base64`) string into raw bytes, adding missing `=` padding.
     nonisolated static func decodeBase64URL(_ encoded: String) -> Data? {
-        let stripped = encoded
-            .components(separatedBy: .whitespacesAndNewlines)
-            .joined()
-        guard !stripped.isEmpty else {
-            return nil
-        }
-
-        var normalized = stripped
-            .replacingOccurrences(of: "-", with: "+")
-            .replacingOccurrences(of: "_", with: "/")
-
-        let remainder = normalized.count % 4
-        if remainder == 1 {
-            return nil
-        }
-        if remainder > 0 {
-            normalized.append(String(repeating: "=", count: 4 - remainder))
-        }
-
-        guard let data = Data(base64Encoded: normalized), !data.isEmpty else {
-            return nil
-        }
-        return data
+        GeminiWireFraming.decodeBase64Flexible(encoded)
     }
 
     // MARK: - Private Parsing Helpers
-
-    private nonisolated static func stripXSSIPrefix(_ raw: String) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.hasPrefix(")]}'") else {
-            return trimmed
-        }
-        let afterMarker = trimmed.dropFirst(4)
-        return String(afterMarker).trimmingCharacters(in: .whitespacesAndNewlines)
-    }
 
     private nonisolated static func parseGraphQLErrorEntry(_ entry: JSONValue) -> GeminiGraphQLErrorDetail {
         let message = entry["message"]?.nonEmptyStringValue ?? "GraphQL request failed."
@@ -664,31 +743,6 @@ struct GeminiGraphQLClient {
             result = result.replacingOccurrences(of: tag, with: "", options: .caseInsensitive)
         }
         return result.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private nonisolated static func parseFlexibleDate(_ node: JSONValue?) -> Date? {
-        guard let node else { return nil }
-
-        if let numeric = node.doubleValue, numeric > 0 {
-            let seconds = numeric > 1_000_000_000_000 ? (numeric / 1000.0) : numeric
-            return Date(timeIntervalSince1970: seconds)
-        }
-
-        if let seconds = node["seconds"]?.doubleValue, seconds > 0 {
-            let nanos = node["nanos"]?.doubleValue ?? 0
-            return Date(timeIntervalSince1970: seconds + nanos / 1_000_000_000.0)
-        }
-
-        if let iso = node.nonEmptyStringValue {
-            if let fractional = try? Date(iso, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true)) {
-                return fractional
-            }
-            if let standard = try? Date(iso, strategy: .iso8601) {
-                return standard
-            }
-        }
-
-        return nil
     }
 
     private func serializeVariablesJSON(_ variables: [String: Any]) throws -> String {
@@ -879,7 +933,9 @@ struct GeminiGraphQLClient {
 
     private nonisolated static let resolvePersistedQueryIdScript = #"""
     const cache = window.__lgPersistedQueryIdCache || (window.__lgPersistedQueryIdCache = Object.create(null));
-    if (typeof cache[operationName] === 'string' && cache[operationName].length > 0) {
+    if (forceRefresh || (excludeQueryId && cache[operationName] === excludeQueryId)) {
+        delete cache[operationName];
+    } else if (typeof cache[operationName] === 'string' && cache[operationName].length > 0) {
         return { persistedQueryId: cache[operationName], source: 'cache' };
     }
 

@@ -140,11 +140,12 @@ struct MainRootView<Content: View>: View {
                 VStack(spacing: 0) {
                     MainTopBarView(
                         workspace: workspace,
-                        onAddAccount: onAddAccount
+                        onAddAccount: onAddAccount,
+                        onFocusMainComposer: onFocusMainComposer
                     )
 
                     if session.isSyncing {
-                        LiquidGlassTopSyncBar()
+                        IndeterminateTopSyncBar()
                             .transition(.opacity)
                     }
 
@@ -199,6 +200,9 @@ struct MainRootView<Content: View>: View {
                     BtwPopoverPanelView(
                         store: workspace.btwStore,
                         mainTurns: session.turns,
+                        shouldAutoFocusOnWindowKey: {
+                            !workspace.isSearchModalPresented
+                        },
                         onSendNotesToMainChat: { notes in
                             workspace.appendBtwNotesToComposer(notes)
                             onFocusMainComposer()
@@ -312,45 +316,6 @@ private nonisolated struct MainShellWidthPreferenceKey: PreferenceKey {
     static func reduce(value: inout CGFloat?, nextValue: () -> CGFloat?) {
         if let next = nextValue() {
             value = next
-        }
-    }
-}
-
-// MARK: - LiquidGlassTopSyncBar
-
-/// Indeterminate `1.5pt` top hairline indicator rendered while `workspace.session.isSyncing` is active.
-private struct LiquidGlassTopSyncBar: View {
-
-    @State private var phase: CGFloat = -0.35
-
-    var body: some View {
-        GeometryReader { geometry in
-            ZStack(alignment: .leading) {
-                Rectangle()
-                    .fill(Color.primary.opacity(0.05))
-
-                Capsule(style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [
-                                Color.primary.opacity(0.0),
-                                Color.primary.opacity(0.36),
-                                Color.primary.opacity(0.0)
-                            ],
-                            startPoint: .leading,
-                            endPoint: .trailing
-                        )
-                    )
-                    .frame(width: max(geometry.size.width * 0.35, 110), height: 1.5)
-                    .offset(x: phase * geometry.size.width)
-            }
-        }
-        .frame(height: 1.5)
-        .clipped()
-        .onAppear {
-            withAnimation(.easeInOut(duration: 1.15).repeatForever(autoreverses: true)) {
-                phase = 0.65
-            }
         }
     }
 }

@@ -78,6 +78,7 @@ enum GeminiBridgeScript {
                 "signedInAccountTrigger": AuthDOM.signedInAccountTrigger.all,
                 "accountAvatarImage": AuthDOM.accountAvatarImage.all,
                 "tempChatHost": ComposerDOM.tempChatHost.all,
+                "tempChatToggle": ComposerDOM.tempChatToggle.all,
                 "tempChatLegacyActiveClass": ComposerDOM.tempChatLegacyActiveClass,
                 "tempChatActiveIconName": ComposerDOM.tempChatActiveIconName,
                 "tempChatInactiveIconName": ComposerDOM.tempChatInactiveIconName
@@ -272,12 +273,13 @@ enum GeminiBridgeScript {
                                     }
                                     pump();
                                 }).catch(function(err) {
+                                    var isAbort = Boolean(err && (err.name === 'AbortError' || err.code === 20));
                                     post('streamError', {
                                         requestId: reqId,
                                         transport: transport,
                                         url: effectiveUrl,
                                         status: status,
-                                        message: String(err && err.message ? err.message : err)
+                                        message: isAbort ? 'abort' : String(err && err.message ? err.message : err)
                                     });
                                 });
                             }
@@ -442,6 +444,9 @@ enum GeminiBridgeScript {
                 function handleFailure(kind) {
                     if (reportAuthErrorIfNeeded()) return;
                     if (transport === 'batchExecute') return;
+                    if (kind === 'abort') {
+                        flushStreamingDelta();
+                    }
                     post('streamError', {
                         requestId: reqId,
                         transport: transport,
@@ -460,19 +465,86 @@ enum GeminiBridgeScript {
 
             // MARK: - Boot Globals, Auth DOM Markers & URL Navigation Observer
 
+            function readMaskImage(el) {
+                if (!el) return '';
+                var parts = [];
+                try {
+                    if (el.style) {
+                        if (el.style.maskImage) parts.push(el.style.maskImage);
+                        if (el.style.webkitMaskImage) parts.push(el.style.webkitMaskImage);
+                        var inlineMask = el.style.getPropertyValue ? el.style.getPropertyValue('mask-image') : '';
+                        var inlineWebkitMask = el.style.getPropertyValue ? el.style.getPropertyValue('-webkit-mask-image') : '';
+                        if (inlineMask) parts.push(inlineMask);
+                        if (inlineWebkitMask) parts.push(inlineWebkitMask);
+                    }
+                } catch (e) {}
+                try {
+                    var cs = window.getComputedStyle ? window.getComputedStyle(el) : null;
+                    if (cs) {
+                        if (cs.maskImage) parts.push(cs.maskImage);
+                        if (cs.webkitMaskImage) parts.push(cs.webkitMaskImage);
+                        var compMask = cs.getPropertyValue ? cs.getPropertyValue('mask-image') : '';
+                        var compWebkitMask = cs.getPropertyValue ? cs.getPropertyValue('-webkit-mask-image') : '';
+                        if (compMask) parts.push(compMask);
+                        if (compWebkitMask) parts.push(compWebkitMask);
+                    }
+                } catch (e) {}
+                return parts.join(' ').toLowerCase();
+            }
+
             function detectTemporaryChatState() {
                 var host = queryFirst(CFG.selectors.tempChatHost);
                 if (!host) return null;
+                var toggle = queryFirst(CFG.selectors.tempChatToggle)
+                    || (host.querySelector ? host.querySelector('button') : null)
+                    || host;
+
                 var activeClass = CFG.selectors.tempChatLegacyActiveClass;
                 if (host.classList && host.classList.contains(activeClass)) return true;
+                if (toggle && toggle.classList && toggle.classList.contains(activeClass)) return true;
                 if (host.querySelector && host.querySelector('.' + activeClass)) return true;
 
-                var icon = host.querySelector ? host.querySelector('mat-icon') : null;
-                if (icon) {
-                    var fontIcon = icon.getAttribute('fonticon') || icon.getAttribute('data-mat-icon-name') || '';
-                    if (fontIcon === CFG.selectors.tempChatActiveIconName) return true;
-                    if (fontIcon === CFG.selectors.tempChatInactiveIconName) return false;
+                var sawInactiveIcon = false;
+                var sawInactiveMask = false;
+                if (host.querySelectorAll) {
+                    var iconCandidates = host.querySelectorAll('mat-icon, [data-mat-icon-name]');
+                    for (var i = 0; i < iconCandidates.length; i++) {
+                        var icon = iconCandidates[i];
+                        var fontIcon = icon.getAttribute('fonticon') || '';
+                        var matIconName = icon.getAttribute('data-mat-icon-name') || '';
+                        if (fontIcon === CFG.selectors.tempChatActiveIconName
+                            || matIconName === CFG.selectors.tempChatActiveIconName) {
+                            return true;
+                        }
+                        if (fontIcon === CFG.selectors.tempChatInactiveIconName
+                            || matIconName === CFG.selectors.tempChatInactiveIconName) {
+                            sawInactiveIcon = true;
+                        }
+                    }
+
+                    try {
+                        var maskCandidates = host.querySelectorAll('.tintable-icon, gem-icon span, [style*="mask-image"]');
+                        for (var j = 0; j < maskCandidates.length; j++) {
+                            var mask = readMaskImage(maskCandidates[j]);
+                            if (mask.indexOf('/close.svg') >= 0) return true;
+                            if (mask.indexOf('/gemini_chat_temp.svg') >= 0) {
+                                sawInactiveMask = true;
+                            }
+                        }
+                    } catch (e) {}
                 }
+
+                var ariaTargets = (toggle && toggle !== host) ? [toggle, host] : [host];
+                for (var k = 0; k < ariaTargets.length; k++) {
+                    var target = ariaTargets[k];
+                    if (!target || !target.getAttribute) continue;
+                    var ariaPressed = String(target.getAttribute('aria-pressed') || '').trim().toLowerCase();
+                    if (ariaPressed === 'true') return true;
+                    var ariaLabel = String(target.getAttribute('aria-label') || '').toLowerCase();
+                    if (ariaLabel.indexOf('turn off temporary chat') >= 0) return true;
+                }
+
+                if (sawInactiveIcon || sawInactiveMask) return false;
                 return false;
             }
 

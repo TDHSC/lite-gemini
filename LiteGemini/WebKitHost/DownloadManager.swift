@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import WebKit
 
@@ -13,20 +14,24 @@ struct DownloadNotice: Identifiable {
     let isError: Bool
 }
 
-/// Owns in-flight `WKDownload` objects, picks their destinations, and reports
-/// results through `onNotice`. The download delegate is weak, so the owner must
-/// keep the manager alive for the duration of the downloads.
-final class DownloadManager: NSObject, WKDownloadDelegate {
+/// Owns in-flight `WKDownload` objects, picks their destinations, and publishes
+/// result notices through `latestNotice` (and optional `onNotice`). The download delegate
+/// is weak, so the owner must keep the manager alive for the duration of the downloads.
+@MainActor
+final class DownloadManager: NSObject, ObservableObject, WKDownloadDelegate {
 
     // MARK: - Stored State
 
     /// Directory downloads are saved into; a parameter so tests can pass a temporary directory
     let destinationDirectory: URL
 
+    /// Latest download result notice for SwiftUI/Combine observers; set to `nil` to dismiss
+    @Published var latestNotice: DownloadNotice?
+
     /// Destination URL chosen per in-flight download
     private var destinations: [ObjectIdentifier: URL] = [:]
 
-    /// Callback the owner sets to receive result notices
+    /// Optional callback for legacy/test observers; UI should observe `latestNotice` directly
     var onNotice: ((DownloadNotice) -> Void)?
 
     // MARK: - Initialization
@@ -50,7 +55,7 @@ final class DownloadManager: NSObject, WKDownloadDelegate {
     /// everything else is allowed as before.
     /// Takes plain values instead of a `WKNavigationResponse` so the logic is
     /// testable with hand-built `HTTPURLResponse` objects.
-    static func downloadPolicy(for response: URLResponse, canShowMIMEType: Bool, isForMainFrame: Bool) -> WKNavigationResponsePolicy {
+    nonisolated static func downloadPolicy(for response: URLResponse, canShowMIMEType: Bool, isForMainFrame: Bool) -> WKNavigationResponsePolicy {
         if !canShowMIMEType && isForMainFrame {
             return .download
         }
@@ -74,7 +79,7 @@ final class DownloadManager: NSObject, WKDownloadDelegate {
     }
 
     /// Downloads an `ImageAttachment` (sharing cookies from the given `WKHTTPCookieStore`) into
-    /// `destinationDirectory`, triggers the Dock Downloads stack bounce, and emits `onNotice`.
+    /// `destinationDirectory`, triggers the Dock Downloads stack bounce, and publishes a notice.
     func saveImageAttachment(
         _ attachment: ImageAttachment,
         cookieStore: WKHTTPCookieStore = WKWebsiteDataStore.default().httpCookieStore
@@ -82,21 +87,15 @@ final class DownloadManager: NSObject, WKDownloadDelegate {
         Task { @MainActor [weak self] in
             guard let self else { return }
             do {
-                let cookies = await cookieStore.allCookies()
-                let config = URLSessionConfiguration.ephemeral
-                let storage = HTTPCookieStorage()
-                for cookie in cookies {
-                    storage.setCookie(cookie)
-                }
-                config.httpCookieStorage = storage
-                config.httpShouldSetCookies = true
-                let session = URLSession(configuration: config)
-                let (data, _) = try await session.data(from: attachment.url)
+                let data = try await AuthenticatedImageLoader.shared.fetchData(
+                    from: attachment.url,
+                    cookieStore: cookieStore
+                )
                 self.saveRawData(data, suggestedFilename: attachment.suggestedFilename)
             } catch {
                 let nsError = error as NSError
                 guard nsError.code != NSURLErrorCancelled else { return }
-                self.onNotice?(DownloadNotice(
+                self.emitNotice(DownloadNotice(
                     message: String(localized: "Download failed: \(error.localizedDescription)"),
                     fileURL: nil,
                     isError: true
@@ -105,7 +104,7 @@ final class DownloadManager: NSObject, WKDownloadDelegate {
         }
     }
 
-    /// Writes raw file data into a collision-free file inside `destinationDirectory` and emits `onNotice`.
+    /// Writes raw file data into a collision-free file inside `destinationDirectory` and publishes a notice.
     func saveRawData(_ data: Data, suggestedFilename: String) {
         let cleaned = suggestedFilename
             .split(separator: "/").last.map(String.init)?
@@ -119,13 +118,13 @@ final class DownloadManager: NSObject, WKDownloadDelegate {
                 object: destination.path,
                 deliverImmediately: true
             )
-            onNotice?(DownloadNotice(
+            emitNotice(DownloadNotice(
                 message: String(localized: "Downloaded \(destination.lastPathComponent)"),
                 fileURL: destination,
                 isError: false
             ))
         } catch {
-            onNotice?(DownloadNotice(
+            emitNotice(DownloadNotice(
                 message: String(localized: "Download failed: \(error.localizedDescription)"),
                 fileURL: nil,
                 isError: true
@@ -159,7 +158,7 @@ final class DownloadManager: NSObject, WKDownloadDelegate {
             deliverImmediately: true
         )
 
-        onNotice?(DownloadNotice(
+        emitNotice(DownloadNotice(
             message: String(localized: "Downloaded \(fileURL.lastPathComponent)"),
             fileURL: fileURL,
             isError: false
@@ -177,7 +176,7 @@ final class DownloadManager: NSObject, WKDownloadDelegate {
         // Cancellation is not a failure the user needs to hear about
         guard nsError.code != NSURLErrorCancelled else { return }
 
-        onNotice?(DownloadNotice(
+        emitNotice(DownloadNotice(
             message: String(localized: "Download failed: \(error.localizedDescription)"),
             fileURL: nil,
             isError: true
@@ -185,6 +184,11 @@ final class DownloadManager: NSObject, WKDownloadDelegate {
     }
 
     // MARK: - Private Methods
+
+    private func emitNotice(_ notice: DownloadNotice) {
+        latestNotice = notice
+        onNotice?(notice)
+    }
 
     /// Returns a destination in `destinationDirectory` that does not collide with an
     /// existing file or a name already reserved by another in-flight download, appending

@@ -22,6 +22,74 @@ final class TurnSpeechController: NSObject, AVAudioPlayerDelegate, AVSpeechSynth
     nonisolated static let defaultMaxChunkUTF8Bytes: Int = 3_000
     nonisolated static let supportedPlaybackRates: [Float] = [1.0, 1.25, 1.5, 2.0]
 
+    private nonisolated static let inlineMathMaskStart = "\u{E004}TTSMATH"
+    private nonisolated static let inlineMathMaskEnd = "\u{E005}"
+
+    private nonisolated static let displayMathRegex = try! NSRegularExpression(
+        pattern: #"\$\$[\s\S]*?\$\$"#,
+        options: []
+    )
+    private nonisolated static let referenceLinkDefRegex = try! NSRegularExpression(
+        pattern: #"^\[[^\]]+\]:\s+\S+"#,
+        options: []
+    )
+    private nonisolated static let leadingBlockquoteRegex = try! NSRegularExpression(
+        pattern: #"^\s*(?:>\s?)+"#,
+        options: []
+    )
+    private nonisolated static let headingPrefixRegex = try! NSRegularExpression(
+        pattern: #"^\s*#{1,6}\s+"#,
+        options: []
+    )
+    private nonisolated static let headingClosingHashRegex = try! NSRegularExpression(
+        pattern: #"\s+#+\s*$"#,
+        options: []
+    )
+    private nonisolated static let unorderedListBulletRegex = try! NSRegularExpression(
+        pattern: #"^\s*[-*+]\s+(?:\[[ xX]\]\s+)?"#,
+        options: []
+    )
+    private nonisolated static let markdownImageRegex = try! NSRegularExpression(
+        pattern: #"!\[([^\]]*)\]\((?:[^()\s]+|\([^()]*\))*(?:\s+"[^"]*")?\)"#,
+        options: []
+    )
+    private nonisolated static let markdownInlineLinkRegex = try! NSRegularExpression(
+        pattern: #"\[([^\]]+)\]\((?:[^()\s]+|\([^()]*\))*(?:\s+"[^"]*")?\)"#,
+        options: []
+    )
+    private nonisolated static let markdownRefLinkRegex = try! NSRegularExpression(
+        pattern: #"\[([^\]]+)\]\[[^\]]*\]"#,
+        options: []
+    )
+    private nonisolated static let inlineHTMLTagRegex = try! NSRegularExpression(
+        pattern: #"</?[a-zA-Z][a-zA-Z0-9-]*(?:\s+[^<>]*)?/?>"#,
+        options: []
+    )
+    private nonisolated static let snakeCaseUnderscoreRegex = try! NSRegularExpression(
+        pattern: #"(?<=[A-Za-z0-9])_(?=[A-Za-z0-9])"#,
+        options: []
+    )
+    private nonisolated static let multiSpaceRegex = try! NSRegularExpression(
+        pattern: #"[ \t]{2,}"#,
+        options: []
+    )
+    private nonisolated static let tableSeparatorMultiColRegex = try! NSRegularExpression(
+        pattern: #"^\|?(?:\s*:?-+:?\s*\|)+\s*:?-+:?\s*\|?$"#,
+        options: []
+    )
+    private nonisolated static let tableSeparatorSingleColRegex = try! NSRegularExpression(
+        pattern: #"^\|?\s*:?-{3,}:?\s*\|?$"#,
+        options: []
+    )
+    private nonisolated static let thematicBreakRegex = try! NSRegularExpression(
+        pattern: #"^(?:-\s*){3,}$|^(?:\*\s*){3,}$|^(?:_\s*){3,}$"#,
+        options: []
+    )
+    private nonisolated static let rawURLRegex = try! NSRegularExpression(
+        pattern: #"https?://\S+"#,
+        options: []
+    )
+
     @ObservationIgnored
     private static let logger = Logger(subsystem: "io.github.tdhsc.LiteGemini", category: "TurnSpeechController")
 
@@ -505,12 +573,7 @@ final class TurnSpeechController: NSObject, AVAudioPlayerDelegate, AVSpeechSynth
         text = LmdxParser.stripToCleanMarkdown(text)
 
         // 2. Strip display math blocks (`$$...$$`).
-        text = replacingMatches(
-            in: text,
-            pattern: #"\$\$[\s\S]*?\$\$"#,
-            options: [],
-            replacement: " "
-        )
+        text = replacingMatches(in: text, regex: displayMathRegex, replacement: " ")
 
         // 3. Process line-oriented Markdown constructs (table separators, HR, reference defs, headings, quotes).
         let rawLines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
@@ -535,21 +598,21 @@ final class TurnSpeechController: NSObject, AVAudioPlayerDelegate, AVSpeechSynth
             }
 
             // Skip reference link definitions (`[id]: https://...`).
-            if matchesPattern(trimmed, pattern: #"^\[[^\]]+\]:\s+\S+"#) {
+            if matches(trimmed, regex: referenceLinkDefRegex) {
                 continue
             }
 
             var line = rawLine
 
             // Strip leading blockquote markers (`> `).
-            line = replacingMatches(in: line, pattern: #"^\s*(?:>\s?)+"#, options: [], replacement: "")
+            line = replacingMatches(in: line, regex: leadingBlockquoteRegex, replacement: "")
 
             // Strip heading `#` prefixes (and optional closing `#` markers).
-            line = replacingMatches(in: line, pattern: #"^\s*#{1,6}\s+"#, options: [], replacement: "")
-            line = replacingMatches(in: line, pattern: #"\s+#+\s*$"#, options: [], replacement: "")
+            line = replacingMatches(in: line, regex: headingPrefixRegex, replacement: "")
+            line = replacingMatches(in: line, regex: headingClosingHashRegex, replacement: "")
 
             // Strip unordered list bullet prefixes (`- `, `* `, `+ `) and task checkboxes (`[x] `).
-            line = replacingMatches(in: line, pattern: #"^\s*[-*+]\s+(?:\[[ xX]\]\s+)?"#, options: [], replacement: "")
+            line = replacingMatches(in: line, regex: unorderedListBulletRegex, replacement: "")
 
             // Convert pipe-delimited table rows into comma-separated spoken phrases.
             let lineTrimmed = line.trimmingCharacters(in: .whitespaces)
@@ -568,56 +631,37 @@ final class TurnSpeechController: NSObject, AVAudioPlayerDelegate, AVSpeechSynth
         text = cleanedLines.joined(separator: "\n")
 
         // 4. Replace image syntax `![alt](url)` -> `alt` (must precede link replacement).
-        text = replacingMatches(
-            in: text,
-            pattern: #"!\[([^\]]*)\]\((?:[^()\s]+|\([^()]*\))*(?:\s+"[^"]*")?\)"#,
-            options: [],
-            replacement: "$1"
-        )
+        text = replacingMatches(in: text, regex: markdownImageRegex, replacement: "$1")
 
         // 5. Replace inline links `[label](url)` -> `label` and reference links `[label][ref]` -> `label`.
-        text = replacingMatches(
-            in: text,
-            pattern: #"\[([^\]]+)\]\((?:[^()\s]+|\([^()]*\))*(?:\s+"[^"]*")?\)"#,
-            options: [],
-            replacement: "$1"
-        )
-        text = replacingMatches(
-            in: text,
-            pattern: #"\[([^\]]+)\]\[[^\]]*\]"#,
-            options: [],
-            replacement: "$1"
-        )
+        text = replacingMatches(in: text, regex: markdownInlineLinkRegex, replacement: "$1")
+        text = replacingMatches(in: text, regex: markdownRefLinkRegex, replacement: "$1")
 
         // 6. Strip raw `http://` and `https://` URLs while preserving sentence-ending punctuation.
         text = stripRawURLs(in: text)
 
-        // 7. Strip simple inline HTML tags (`<br>`, `<span>`, `</span>`, etc.).
-        text = replacingMatches(
-            in: text,
-            pattern: #"</?[a-zA-Z][a-zA-Z0-9-]*(?:\s+[^<>]*)?/?>"#,
-            options: [],
-            replacement: " "
-        )
+        // 7. Protect `$...$` inline math from HTML/underscore/formatting mangling.
+        var maskedInlineMath: [String] = []
+        text = maskInlineMathSpans(in: text, store: &maskedInlineMath)
 
-        // 8. Strip inline formatting tokens (`*`, `_`, `~`, `` ` ``).
+        // 8. Strip simple inline HTML tags (`<br>`, `<span>`, `</span>`, etc.).
+        text = replacingMatches(in: text, regex: inlineHTMLTagRegex, replacement: " ")
+
+        // 9. Strip inline formatting tokens (`*`, `_`, `~`, `` ` ``).
         // Replace word-internal underscores (`snake_case`) with spaces for natural speech before stripping remaining `_`.
-        text = replacingMatches(
-            in: text,
-            pattern: #"(?<=[A-Za-z0-9])_(?=[A-Za-z0-9])"#,
-            options: [],
-            replacement: " "
-        )
+        text = replacingMatches(in: text, regex: snakeCaseUnderscoreRegex, replacement: " ")
         text = text.replacingOccurrences(of: "*", with: "")
             .replacingOccurrences(of: "_", with: "")
             .replacingOccurrences(of: "~", with: "")
             .replacingOccurrences(of: "`", with: "")
 
-        // 9. Normalize horizontal spaces and collapse excess blank lines.
+        text = restoreInlineMathSpans(in: text, store: maskedInlineMath)
+
+        // 10. Normalize horizontal spaces and collapse excess blank lines.
         let normalizedLines = text
             .split(separator: "\n", omittingEmptySubsequences: false)
             .map { line -> String in
-                let collapsed = replacingMatches(in: String(line), pattern: #"[ \t]{2,}"#, options: [], replacement: " ")
+                let collapsed = replacingMatches(in: String(line), regex: multiSpaceRegex, replacement: " ")
                 return collapsed
                     .replacingOccurrences(of: " .", with: ".")
                     .replacingOccurrences(of: " ,", with: ",")
@@ -764,14 +808,14 @@ final class TurnSpeechController: NSObject, AVAudioPlayerDelegate, AVSpeechSynth
         var activeFence: (char: Character, length: Int)? = nil
 
         for line in lines {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            let content = stripLeadingContainerMarkers(line)
             if let fence = activeFence {
-                if isClosingFence(trimmed, char: fence.char, minLength: fence.length) {
+                if isClosingFence(content, char: fence.char, minLength: fence.length) {
                     activeFence = nil
                 }
                 continue
             }
-            if let opened = openingFence(trimmed) {
+            if let opened = openingFence(content) {
                 activeFence = opened
                 continue
             }
@@ -780,19 +824,35 @@ final class TurnSpeechController: NSObject, AVAudioPlayerDelegate, AVSpeechSynth
         return output.joined(separator: "\n")
     }
 
+    private nonisolated static func stripLeadingContainerMarkers(_ line: String) -> String {
+        var idx = line.startIndex
+        while idx < line.endIndex {
+            let ch = line[idx]
+            if ch == " " || ch == "\t" || ch == ">" {
+                idx = line.index(after: idx)
+            } else {
+                break
+            }
+        }
+        return String(line[idx...]).trimmingCharacters(in: .whitespaces)
+    }
+
     private nonisolated static func openingFence(_ trimmedLine: String) -> (char: Character, length: Int)? {
         guard let first = trimmedLine.first, first == "`" || first == "~" else {
             return nil
         }
         var count = 0
-        for ch in trimmedLine {
-            if ch == first {
-                count += 1
-            } else {
-                break
-            }
+        var idx = trimmedLine.startIndex
+        while idx < trimmedLine.endIndex && trimmedLine[idx] == first {
+            count += 1
+            idx = trimmedLine.index(after: idx)
         }
         guard count >= 3 else {
+            return nil
+        }
+        // CommonMark forbids backticks in a backtick fence info string, preventing single-line
+        // ```` ```inline``` ```` spans from muting subsequent lines.
+        if first == "`", trimmedLine[idx...].contains("`") {
             return nil
         }
         return (char: first, length: count)
@@ -814,22 +874,21 @@ final class TurnSpeechController: NSObject, AVAudioPlayerDelegate, AVSpeechSynth
         guard trimmed.contains("-") else {
             return false
         }
-        return matchesPattern(trimmed, pattern: #"^\|?(?:\s*:?-+:?\s*\|)+\s*:?-+:?\s*\|?$"#)
-            || matchesPattern(trimmed, pattern: #"^\|?\s*:?-{3,}:?\s*\|?$"#)
+        return matches(trimmed, regex: tableSeparatorMultiColRegex)
+            || matches(trimmed, regex: tableSeparatorSingleColRegex)
     }
 
     private nonisolated static func isThematicBreakRow(_ trimmed: String) -> Bool {
-        matchesPattern(trimmed, pattern: #"^(?:-\s*){3,}$|^(?:\*\s*){3,}$|^(?:_\s*){3,}$"#)
+        matches(trimmed, regex: thematicBreakRegex)
     }
 
     private nonisolated static func stripRawURLs(in text: String) -> String {
-        guard text.contains("http://") || text.contains("https://"),
-              let regex = try? NSRegularExpression(pattern: #"https?://\S+"#, options: []) else {
+        guard text.contains("http://") || text.contains("https://") else {
             return text
         }
 
         let nsText = text as NSString
-        let matches = regex.matches(in: text, options: [], range: NSRange(location: 0, length: nsText.length))
+        let matches = rawURLRegex.matches(in: text, options: [], range: NSRange(location: 0, length: nsText.length))
         guard !matches.isEmpty else {
             return text
         }
@@ -848,23 +907,97 @@ final class TurnSpeechController: NSObject, AVAudioPlayerDelegate, AVSpeechSynth
         return mutable as String
     }
 
-    private nonisolated static func replacingMatches(
-        in text: String,
-        pattern: String,
-        options: NSRegularExpression.Options,
-        replacement: String
-    ) -> String {
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: options) else {
+    private nonisolated static func maskInlineMathSpans(in text: String, store: inout [String]) -> String {
+        guard text.contains("$") else {
             return text
         }
+
+        let chars = Array(text)
+        let count = chars.count
+        var result = String()
+        result.reserveCapacity(text.count)
+
+        var i = 0
+        while i < count {
+            let ch = chars[i]
+            if ch == "\\" {
+                result.append(ch)
+                if i + 1 < count {
+                    result.append(chars[i + 1])
+                    i += 2
+                } else {
+                    i += 1
+                }
+                continue
+            }
+
+            if ch == "$",
+               i + 1 < count,
+               chars[i + 1] != "$",
+               !chars[i + 1].isWhitespace,
+               chars[i + 1] != "\n",
+               let closeIdx = findClosingInlineMathDollar(in: chars, from: i + 1) {
+                let span = String(chars[i...closeIdx])
+                let tokenIndex = store.count
+                store.append(span)
+                result.append("\(inlineMathMaskStart)\(tokenIndex)\(inlineMathMaskEnd)")
+                i = closeIdx + 1
+                continue
+            }
+
+            result.append(ch)
+            i += 1
+        }
+        return result
+    }
+
+    private nonisolated static func findClosingInlineMathDollar(in chars: [Character], from start: Int) -> Int? {
+        let count = chars.count
+        var j = start
+        while j < count {
+            let ch = chars[j]
+            if ch == "\n" {
+                return nil
+            }
+            if ch == "\\" {
+                j += 2
+                continue
+            }
+            if ch == "$" {
+                let followedByDollar = (j + 1 < count && chars[j + 1] == "$")
+                let precededByWhitespace = chars[j - 1].isWhitespace
+                let followedByASCIIDigit = (j + 1 < count && chars[j + 1].isASCII && chars[j + 1].isNumber)
+                if !followedByDollar && !precededByWhitespace && !followedByASCIIDigit {
+                    return j
+                }
+                return nil
+            }
+            j += 1
+        }
+        return nil
+    }
+
+    private nonisolated static func restoreInlineMathSpans(in text: String, store: [String]) -> String {
+        guard !store.isEmpty, text.contains(inlineMathMaskStart) else {
+            return text
+        }
+        var result = text
+        for (idx, span) in store.enumerated() {
+            result = result.replacingOccurrences(of: "\(inlineMathMaskStart)\(idx)\(inlineMathMaskEnd)", with: span)
+        }
+        return result
+    }
+
+    private nonisolated static func replacingMatches(
+        in text: String,
+        regex: NSRegularExpression,
+        replacement: String
+    ) -> String {
         let range = NSRange(location: 0, length: (text as NSString).length)
         return regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: replacement)
     }
 
-    private nonisolated static func matchesPattern(_ text: String, pattern: String) -> Bool {
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else {
-            return false
-        }
+    private nonisolated static func matches(_ text: String, regex: NSRegularExpression) -> Bool {
         let range = NSRange(location: 0, length: (text as NSString).length)
         return regex.firstMatch(in: text, options: [], range: range) != nil
     }
@@ -1127,7 +1260,6 @@ struct TurnSpeechControlView: View {
     let synthesizeChunk: @MainActor (String, String) async -> Data?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var isHoveringIdle = false
     @State private var isHoveringPlayPause = false
     @State private var isHoveringRate = false
     @State private var isHoveringStop = false
@@ -1180,33 +1312,22 @@ struct TurnSpeechControlView: View {
     // MARK: - Idle Orb
 
     private var idleSpeakerOrb: some View {
-        Button {
+        GlassIconOrbButton(
+            systemName: "speaker.wave.2",
+            size: 28,
+            iconSize: 11.5,
+            iconWeight: .medium,
+            idleOpacity: 0.68,
+            hoverOpacity: 0.94,
+            helpText: String(localized: "Listen")
+        ) {
             controller.togglePlayback(
                 turnId: turnId,
                 markdown: markdown,
                 localeHint: localeHint,
                 synthesizeChunk: synthesizeChunk
             )
-        } label: {
-            Image(systemName: "speaker.wave.2")
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(Color.primary.opacity(isHoveringIdle ? 0.94 : 0.68))
-                .glassOrb(
-                    size: 28,
-                    variant: .clear,
-                    tint: isHoveringIdle ? LiquidGlassColors.hoverHighlight : nil,
-                    interactive: true
-                )
-                .contentShape(Circle())
         }
-        .buttonStyle(.plain)
-        .onHover { hovering in
-            withAnimation(.easeInOut(duration: 0.14)) {
-                isHoveringIdle = hovering
-            }
-        }
-        .help(String(localized: "Listen"))
-        .accessibilityLabel(Text("Listen"))
     }
 
     // MARK: - Active Playback Capsule

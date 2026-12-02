@@ -291,7 +291,11 @@ class ContractAuditUnitTests(unittest.TestCase):
         corpus = copy.deepcopy(self.base_corpus)
 
         # 1. Rotate GraphQL persistedQueryId for ChatResponseActionBarBranchMutation
-        old_hash = "2/JElMc8MRhiCK7G6DRucRllH8DyUUtlgZACqza4oLISU="
+        old_hash = next(
+            op.persisted_query_id
+            for op in self.contract.graphql_operations
+            if op.key == "branchConversation"
+        )
         new_hash = "2/ROTATED_LIVE_HASH_ABCDEF0123456789ABCDEF0="
         for chunk_name, body in list(corpus["islands_chunks"].items()):
             if old_hash in body:
@@ -363,6 +367,61 @@ class ContractAuditUnitTests(unittest.TestCase):
 
         art_16 = next(c for c in report["checks"] if c["check_id"] == "proto.artifact.field_16")
         self.assertEqual(art_16["status"], "BREAKING_DRIFT")
+
+    def test_cdk_overlay_to_gem_popover_migration_and_disjoint_host_drift_detected(self) -> None:
+        # Simulate the exact Luminous migration where `.cdk-overlay-container` exists globally in
+        # `closure_preloaded`, while `regenerate-option` moved into an inline `<gem-popover>` chunk
+        # and an Islands `data-testid` lives in a disjoint React chunk.
+        corpus = copy.deepcopy(self.base_corpus)
+        corpus["closure_chunks"] = {
+            "closure_preloaded:vLefie": 'class="cdk-overlay-container"',
+            "closure_lazy_regen": (
+                '<regenerate-button><gem-popover><gem-menu>'
+                '<gem-menu-item data-test-id="regenerate-option"></gem-menu-item>'
+                '</gem-menu></gem-popover></regenerate-button>'
+            ),
+        }
+        corpus["islands_chunks"] = {
+            "ChatActionBar.js": 'data-testid="response-regenerate-button"',
+        }
+        idx = agc.CorpusIndex(corpus)
+
+        # 1. Stale `.cdk-overlay-container [data-test-id="regenerate-option"]` must fail structural check
+        legacy_contract = copy.deepcopy(self.contract)
+        legacy_contract.selector_groups = [
+            agc.SelectorGroupContract(
+                section="ConversationDOM",
+                name="regenerateMenuOption",
+                primary='.cdk-overlay-container [data-test-id="regenerate-option"]',
+                fallbacks=[],
+                location=agc.SourceLocation("LiteGemini/Bridge/GeminiBridgeSelectors.swift", 752),
+            ),
+            agc.SelectorGroupContract(
+                section="ConversationDOM",
+                name="disjointHostExample",
+                primary='gem-popover [data-testid="response-regenerate-button"]',
+                fallbacks=['[data-testid="response-regenerate-button"]'],
+                location=agc.SourceLocation("LiteGemini/Bridge/GeminiBridgeSelectors.swift", 760),
+            ),
+        ]
+
+        checks = agc.analyze_dom_selectors(legacy_contract, idx)
+        regen_check = next(c for c in checks if c.name == "ConversationDOM.regenerateMenuOption")
+        self.assertEqual(regen_check.status, "BREAKING_DRIFT")
+        self.assertTrue(
+            any("migrated to inline <gem-popover>" in m for m in regen_check.missing_atoms),
+            msg=f"Expected portal->gem-popover drift diagnostic, got {regen_check.missing_atoms}",
+        )
+
+        # 2. Disjoint host tag (`gem-popover` in Closure + `data-testid="response-regenerate-button"` in Islands)
+        #    degrades cleanly to the Islands fallback selector.
+        disjoint_check = next(c for c in checks if c.name == "ConversationDOM.disjointHostExample")
+        self.assertEqual(disjoint_check.status, "DEGRADED_FALLBACK_ACTIVE")
+        self.assertEqual(disjoint_check.active_fallback_selector, '[data-testid="response-regenerate-button"]')
+        self.assertTrue(
+            any("disjoint JS chunks" in m for m in disjoint_check.missing_atoms),
+            msg=f"Expected disjoint chunk diagnostic, got {disjoint_check.missing_atoms}",
+        )
 
 
 class ContractIssueSyncTests(unittest.TestCase):

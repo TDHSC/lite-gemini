@@ -78,7 +78,7 @@ struct SettingsView: View {
                     Label("About", systemImage: "sparkles")
                 }
         }
-        .frame(width: 480, height: 380)
+        .frame(width: 480, height: 430)
         .onAppear {
             // Delay one frame to dismiss auto-focus on appearance
             DispatchQueue.main.async {
@@ -153,15 +153,23 @@ struct SettingsView: View {
             Section {
                 HotKeyRecorderView(
                     label: "Show/Hide Window",
-                    hotKey: $settings.customHotKey,
-                    defaultHotKey: .defaultHotKey
+                    slot: .showHideWindow,
+                    hotKey: $settings.customHotKey
                 )
 
                 HotKeyRecorderView(
                     label: "New Chat",
-                    hotKey: $settings.newChatHotKey,
-                    defaultHotKey: .newChatDefaultHotKey
+                    slot: .newChat,
+                    hotKey: $settings.newChatHotKey
                 )
+
+                HotKeyRecorderView(
+                    label: "New Temporary Chat",
+                    slot: .newTemporaryChat,
+                    hotKey: $settings.newTemporaryChatHotKey
+                )
+            } header: {
+                Text("Main Window")
             } footer: {
                 if !settings.enableNativeUI {
                     Text("Click a shortcut capsule to record a new key combination, or press Esc to cancel.")
@@ -174,14 +182,20 @@ struct SettingsView: View {
                 Section {
                     HotKeyRecorderView(
                         label: "New Quick Chat",
-                        hotKey: $settings.quickNewHotKey,
-                        defaultHotKey: .quickNewDefaultHotKey
+                        slot: .quickNewChat,
+                        hotKey: $settings.quickNewHotKey
+                    )
+
+                    HotKeyRecorderView(
+                        label: "New Temporary Quick Chat",
+                        slot: .quickNewTemporaryChat,
+                        hotKey: $settings.quickNewTemporaryHotKey
                     )
 
                     HotKeyRecorderView(
                         label: "Recent Quick Chat",
-                        hotKey: $settings.quickRecentHotKey,
-                        defaultHotKey: .quickRecentDefaultHotKey
+                        slot: .quickRecentChat,
+                        hotKey: $settings.quickRecentHotKey
                     )
                 } header: {
                     Text("Quick Mode")
@@ -400,7 +414,7 @@ struct SettingsView: View {
                             showClearDataSuccess = false
                         }
                     }
-                    // Notify WebViewModel to reload the page
+                    // Notify observers (WebViewModel, AccountRegistry, cache, workspaces) to clear session state
                     NotificationCenter.default.post(name: .browsingDataCleared, object: nil)
                 }
             }

@@ -33,6 +33,9 @@ struct AdaptiveComposerView: View {
     /// Monotonically incremented trigger that programmatically focuses the underlying `NSTextView`.
     var focusTrigger: Int
 
+    /// Evaluates whether the composer should automatically claim focus when its hosting window becomes key.
+    var shouldAutoFocusOnWindowKey: () -> Bool
+
     /// Invoked when the user chooses to upload a folder in Classic Web Mode.
     var onOpenFolderInWebMode: (() -> Void)?
 
@@ -54,6 +57,7 @@ struct AdaptiveComposerView: View {
     @State private var isTextViewDropTargeted: Bool = false
     @State private var isOuterDropTargeted: Bool = false
     @State private var isTextViewFocused: Bool = false
+    @State private var hasMarkedText: Bool = false
     @State private var editFocusTrigger: Int = 0
 
     @Environment(\.colorScheme) private var colorScheme
@@ -66,6 +70,7 @@ struct AdaptiveComposerView: View {
         draft: ComposerDraftState,
         quickModeTempBinding: Binding<Bool>? = nil,
         focusTrigger: Int = 0,
+        shouldAutoFocusOnWindowKey: @escaping () -> Bool = { true },
         onOpenFolderInWebMode: (() -> Void)? = nil,
         onEscapeUnhandled: (() -> Void)? = nil
     ) {
@@ -73,6 +78,7 @@ struct AdaptiveComposerView: View {
         self._draft = ObservedObject(wrappedValue: draft)
         self.quickModeTempBinding = quickModeTempBinding
         self.focusTrigger = focusTrigger
+        self.shouldAutoFocusOnWindowKey = shouldAutoFocusOnWindowKey
         self.onOpenFolderInWebMode = onOpenFolderInWebMode
         self.onEscapeUnhandled = onEscapeUnhandled
     }
@@ -81,6 +87,7 @@ struct AdaptiveComposerView: View {
         store: ChatSessionStore,
         quickModeTempBinding: Binding<Bool>? = nil,
         focusTrigger: Int = 0,
+        shouldAutoFocusOnWindowKey: @escaping () -> Bool = { true },
         onOpenFolderInWebMode: (() -> Void)? = nil,
         onEscapeUnhandled: (() -> Void)? = nil
     ) {
@@ -89,6 +96,7 @@ struct AdaptiveComposerView: View {
             draft: store.draft,
             quickModeTempBinding: quickModeTempBinding,
             focusTrigger: focusTrigger,
+            shouldAutoFocusOnWindowKey: shouldAutoFocusOnWindowKey,
             onOpenFolderInWebMode: onOpenFolderInWebMode,
             onEscapeUnhandled: onEscapeUnhandled
         )
@@ -136,7 +144,7 @@ struct AdaptiveComposerView: View {
     /// Clear optical glass when idle (`!focused` and empty draft), transitioning to frosted `.regular`
     /// glass as soon as the user focuses, types, stages attachments, or opens the model picker.
     private var isComposerFrosted: Bool {
-        isTextViewFocused || !draft.text.isEmpty || hasTopExtras || isModelPopoverPresented
+        isTextViewFocused || !draft.text.isEmpty || hasMarkedText || hasTopExtras || isModelPopoverPresented
     }
 
     private var selectedModelTitle: String {
@@ -225,20 +233,26 @@ struct AdaptiveComposerView: View {
         .onPreferenceChange(ComposerWidthPreferenceKey.self) { width in
             if let width, abs(width - composerWidth) > 0.5 {
                 composerWidth = width
-                recomputeWrapState(for: draft.text)
+                if !hasMarkedText {
+                    recomputeWrapState(for: draft.text)
+                }
             }
         }
         .onPreferenceChange(ModelButtonWidthPreferenceKey.self) { width in
             if let width, abs(width - modelButtonWidth) > 0.5 {
                 modelButtonWidth = width
-                recomputeWrapState(for: draft.text)
+                if !hasMarkedText {
+                    recomputeWrapState(for: draft.text)
+                }
             }
         }
         .onChange(of: draft.text) { _, newValue in
-            recomputeWrapState(for: newValue)
-            if newValue.isEmpty {
-                measuredTextHeight = ComposerTextView.singleLineHeight
-                isScrolledDown = false
+            if !hasMarkedText {
+                recomputeWrapState(for: newValue)
+                if newValue.isEmpty {
+                    measuredTextHeight = ComposerTextView.singleLineHeight
+                    isScrolledDown = false
+                }
             }
         }
         .onChange(of: draft.isEditing) { _, isEditing in
@@ -444,7 +458,7 @@ struct AdaptiveComposerView: View {
 
     private var textInputRegion: some View {
         ZStack(alignment: .topLeading) {
-            if draft.text.isEmpty {
+            if draft.text.isEmpty && !hasMarkedText {
                 Text("Ask anything…")
                     .font(.system(size: 14, weight: .regular))
                     .foregroundStyle(.tertiary)
@@ -456,12 +470,14 @@ struct AdaptiveComposerView: View {
 
             ComposerTextView(
                 text: $draft.text,
+                hasMarkedText: $hasMarkedText,
                 measuredHeight: $measuredTextHeight,
                 wrapsSingleRow: $wrapsSingleRow,
                 isScrolledDown: $isScrolledDown,
                 singleRowAvailableWidth: singleRowAvailableWidth,
                 focusTrigger: focusTrigger + editFocusTrigger,
                 isEditable: true,
+                shouldAutoFocusOnWindowKey: shouldAutoFocusOnWindowKey,
                 onSubmit: handleSubmitAction,
                 onEditLastTurn: handleEditLastTurnAction,
                 onCancelContext: handleCancelContextAction,
@@ -471,7 +487,9 @@ struct AdaptiveComposerView: View {
                     isTextViewDropTargeted = targeted
                 },
                 onFocusChanged: { focused in
-                    isTextViewFocused = focused
+                    if isTextViewFocused != focused {
+                        isTextViewFocused = focused
+                    }
                 }
             )
             .frame(height: resolvedTextHeight)

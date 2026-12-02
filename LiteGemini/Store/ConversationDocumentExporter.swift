@@ -61,24 +61,38 @@ enum ConversationDocumentExporter {
 
     // MARK: - Save Panels
 
-    /// Presents a native macOS `NSSavePanel` to save Markdown text to a `.md` file.
-    static func saveMarkdownPanel(defaultFilename: String, markdown: String) {
+    /// Presents a native macOS `NSSavePanel` to write UTF-8 text to disk using a sanitized filename.
+    static func saveTextPanel(
+        defaultFilename: String,
+        fallbackFilename: String = "Gemini Chat",
+        fileExtension: String,
+        text: String,
+        allowedContentTypes: [UTType]? = nil
+    ) {
         let panel = NSSavePanel()
         panel.canCreateDirectories = true
         panel.isExtensionHidden = false
-        var allowedTypes: [UTType] = []
-        if let markdownType = UTType(filenameExtension: "md") {
-            allowedTypes.append(markdownType)
+
+        if let allowedContentTypes, !allowedContentTypes.isEmpty {
+            panel.allowedContentTypes = allowedContentTypes
+        } else {
+            var inferredTypes: [UTType] = []
+            if let extType = UTType(filenameExtension: fileExtension) {
+                inferredTypes.append(extType)
+            }
+            if !inferredTypes.contains(.plainText) {
+                inferredTypes.append(.plainText)
+            }
+            panel.allowedContentTypes = inferredTypes
         }
-        allowedTypes.append(.plainText)
-        panel.allowedContentTypes = allowedTypes
+
         panel.nameFieldStringValue = sanitizedFilename(
             from: defaultFilename,
-            fallback: "Gemini Chat",
-            fileExtension: "md"
+            fallback: fallbackFilename,
+            fileExtension: fileExtension
         )
 
-        let payload = Data(markdown.utf8)
+        let payload = Data(text.utf8)
         let completion: @MainActor (NSApplication.ModalResponse) -> Void = { response in
             guard response == .OK, let targetURL = panel.url else {
                 return
@@ -86,7 +100,7 @@ enum ConversationDocumentExporter {
             do {
                 try payload.write(to: targetURL, options: [.atomic])
             } catch {
-                Self.logger.error("Failed to write exported Markdown: \(error.localizedDescription, privacy: .public)")
+                Self.logger.error("Failed to write exported text file: \(error.localizedDescription, privacy: .public)")
             }
         }
 
@@ -95,6 +109,16 @@ enum ConversationDocumentExporter {
         } else {
             panel.begin(completionHandler: completion)
         }
+    }
+
+    /// Presents a native macOS `NSSavePanel` to save Markdown text to a `.md` file.
+    static func saveMarkdownPanel(defaultFilename: String, markdown: String) {
+        saveTextPanel(
+            defaultFilename: defaultFilename,
+            fallbackFilename: "Gemini Chat",
+            fileExtension: "md",
+            text: markdown
+        )
     }
 
     /// Renders `turns` into a styled offscreen sandboxed `WKWebView`, generates paginated PDF bytes,
@@ -149,9 +173,7 @@ enum ConversationDocumentExporter {
             turns: turns
         )
 
-        let config = WKWebViewConfiguration()
-        config.websiteDataStore = .nonPersistent()
-        config.defaultWebpagePreferences.allowsContentJavaScript = false
+        let config = SandboxedWebKitPolicy.makeConfiguration(allowsContentJavaScript: false)
 
         // Standard US Letter page width (`612pt`) offscreen viewport; `WKPDFConfiguration.rect == nil`
         // tells WebKit to capture the complete document height.
@@ -531,8 +553,8 @@ enum ConversationDocumentExporter {
         for part in turn.assistantParts {
             switch part {
             case .markdown(let text):
-                let cleaned = LmdxParser.stripToCleanMarkdown(text)
-                let trimmed = (cleaned.isEmpty ? text : cleaned).trimmingCharacters(in: .whitespacesAndNewlines)
+                let trimmed = LmdxParser.stripToCleanMarkdown(text)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty {
                     assistantSegments.append(trimmed)
                 }
@@ -544,11 +566,13 @@ enum ConversationDocumentExporter {
                 assistantSegments.append("![\(alt)](\(image.url.absoluteString))")
 
             case .unsupportedArtifact(let card):
-                if let content = card.content?.trimmingCharacters(in: .whitespacesAndNewlines),
+                if let content = (card.unwrappedContent ?? card.resolvedPreviewMarkup)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
                    !content.isEmpty {
                     if card.isCodeWorkspace {
                         let lang = card.normalizedLanguage ?? ""
-                        assistantSegments.append("### \(card.title)\n\n```\(lang)\n\(content)\n```")
+                        let fence = content.contains("```") ? "````" : "```"
+                        assistantSegments.append("### \(card.title)\n\n\(fence)\(lang)\n\(content)\n\(fence)")
                     } else {
                         assistantSegments.append("### \(card.title)\n\n\(content)")
                     }
@@ -619,8 +643,10 @@ enum ConversationDocumentExporter {
             switch part {
             case .markdown(let markdown):
                 let cleaned = LmdxParser.stripToCleanMarkdown(markdown)
-                let blocks = IncrementalMarkdownParser.parse(cleaned)
-                assistantBodyHTML += renderMarkdownBlocksHTML(blocks)
+                if !cleaned.isEmpty {
+                    let blocks = IncrementalMarkdownParser.parse(cleaned)
+                    assistantBodyHTML += renderMarkdownBlocksHTML(blocks)
+                }
 
             case .inlineImage(let image):
                 let label = (image.altText?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap {
@@ -666,7 +692,8 @@ enum ConversationDocumentExporter {
     private nonisolated static func renderArtifactHTML(_ card: ArtifactCardInfo) -> String {
         var html = "<div class=\"artifact-card\">"
         html += "<div class=\"artifact-title\">\(escapeHTML(card.title))</div>"
-        if let content = card.content?.trimmingCharacters(in: .whitespacesAndNewlines),
+        if let content = (card.unwrappedContent ?? card.resolvedPreviewMarkup)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
            !content.isEmpty {
             if card.isCodeWorkspace {
                 let langLabel = escapeHTML(card.normalizedLanguage ?? "code")
@@ -879,6 +906,48 @@ enum ConversationDocumentExporter {
     }
 }
 
+// MARK: - SandboxedWebKitPolicy
+
+/// Shared cookie-free `WKWebView` configuration and navigation scheme allowlist reused across
+/// offscreen PDF export (`ConversationDocumentExporter`) and live Canvas HTML/SVG previews
+/// (`SandboxedHTMLPreviewView`).
+@MainActor
+enum SandboxedWebKitPolicy {
+
+    static let staticDocumentAllowedSchemes: Set<String> = ["about", "applewebdata"]
+    static let interactivePreviewAllowedSchemes: Set<String> = ["about", "applewebdata", "data", "blob"]
+
+    /// Creates an isolated `WKWebViewConfiguration` backed by `WKWebsiteDataStore.nonPersistent()`.
+    static func makeConfiguration(allowsContentJavaScript: Bool) -> WKWebViewConfiguration {
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .nonPersistent()
+        configuration.defaultWebpagePreferences.allowsContentJavaScript = allowsContentJavaScript
+        return configuration
+    }
+
+    /// Evaluates a navigation action against `allowedSchemes`, optionally opening user-activated
+    /// `http`/`https` links in the default system browser while keeping the sandboxed WebView isolated.
+    static func navigationPolicy(
+        for navigationAction: WKNavigationAction,
+        allowedSchemes: Set<String>,
+        openExternalLinksInBrowser: Bool
+    ) -> WKNavigationActionPolicy {
+        guard let url = navigationAction.request.url else {
+            return .cancel
+        }
+        let scheme = url.scheme?.lowercased() ?? ""
+        if allowedSchemes.contains(scheme) {
+            return .allow
+        }
+        if openExternalLinksInBrowser,
+           navigationAction.navigationType == .linkActivated,
+           (scheme == "https" || scheme == "http") {
+            NSWorkspace.shared.open(url)
+        }
+        return .cancel
+    }
+}
+
 // MARK: - OffscreenHTMLNavigationDelegate
 
 /// `@MainActor` navigation delegate that awaits static HTML load completion inside an offscreen
@@ -901,16 +970,13 @@ private final class OffscreenHTMLNavigationDelegate: NSObject, WKNavigationDeleg
         decidePolicyFor navigationAction: WKNavigationAction,
         decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void
     ) {
-        guard let url = navigationAction.request.url else {
-            decisionHandler(.cancel)
-            return
-        }
-        let scheme = url.scheme?.lowercased() ?? ""
-        if scheme == "about" || scheme == "applewebdata" {
-            decisionHandler(.allow)
-        } else {
-            decisionHandler(.cancel)
-        }
+        decisionHandler(
+            SandboxedWebKitPolicy.navigationPolicy(
+                for: navigationAction,
+                allowedSchemes: SandboxedWebKitPolicy.staticDocumentAllowedSchemes,
+                openExternalLinksInBrowser: false
+            )
+        )
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {

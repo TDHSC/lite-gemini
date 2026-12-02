@@ -154,14 +154,16 @@ struct ChallengeBannerView: View {
     private var actionButtons: some View {
         LiquidGlassContainer(spacing: 8) {
             HStack(spacing: 8) {
-                Button(action: onVerifyInPopup) {
-                    Text("Verify in Popup")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
+                if banner.kind != .bridgeFallback {
+                    Button(action: onVerifyInPopup) {
+                        Text("Verify in Popup")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    .controlSize(.small)
+                    .liquidGlassButtonStyle(prominent: true, tint: LiquidGlassColors.sendButtonBlue)
                 }
-                .controlSize(.small)
-                .liquidGlassButtonStyle(prominent: true, tint: LiquidGlassColors.sendButtonBlue)
 
                 Button(action: onSwitchToWebMode) {
                     Text("Web Mode")
@@ -170,7 +172,7 @@ struct ChallengeBannerView: View {
                         .fixedSize(horizontal: true, vertical: false)
                 }
                 .controlSize(.small)
-                .liquidGlassButtonStyle(prominent: false)
+                .liquidGlassButtonStyle(prominent: banner.kind == .bridgeFallback)
             }
         }
     }
@@ -216,7 +218,6 @@ struct DownloadToastView: View {
     var onShowInFinder: ((URL) -> Void)? = nil
 
     @Environment(\.colorScheme) private var colorScheme
-    @State private var isHoveringToast = false
 
     var body: some View {
         HStack(spacing: 10) {
@@ -254,29 +255,6 @@ struct DownloadToastView: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
         .glassCapsule(variant: .clear, tint: LiquidGlassColors.clearCardTint)
-        .onHover { hovering in
-            isHoveringToast = hovering
-        }
-        .task(id: notice.id) {
-            var remaining = autoDismissDuration
-            let tick: Duration = .milliseconds(100)
-            while remaining > .zero {
-                do {
-                    try await Task.sleep(for: tick)
-                } catch {
-                    return
-                }
-                guard !Task.isCancelled else {
-                    return
-                }
-                if !isHoveringToast {
-                    remaining -= tick
-                }
-            }
-            guard !Task.isCancelled else {
-                return
-            }
-            onDismiss()
-        }
+        .autoDismissPausingOnHover(id: notice.id, after: autoDismissDuration, onDismiss: onDismiss)
     }
 }

@@ -2566,7 +2566,7 @@ def decompose_css_selector(selector: str) -> list[SelectorAtom]:
         attr_name = m.group(1).lower()
         attr_val = m.group(3)
         raw = m.group(0)
-        if attr_name == "data-test-id" and attr_val:
+        if attr_name in ("data-test-id", "data-testid") and attr_val:
             add("data-test-id", attr_val, raw)
         elif attr_name == "jslog" and attr_val:
             ve_id = attr_val.split(";", 1)[0].strip()
@@ -2585,6 +2585,8 @@ def decompose_css_selector(selector: str) -> list[SelectorAtom]:
             "mat-menu-item",
             "contenteditable",
             "aria-haspopup",
+            "popover",
+            "data-model-response-turn-id",
         ):
             add("attr", attr_name, raw)
         elif attr_name == "aria-label":
@@ -2699,7 +2701,7 @@ def _discover_nearby_test_ids(
         else idx.all_sources
     )
 
-    test_id_re = re.compile(r"""data-test-id["'`\s,:=]+["'`]([a-zA-Z0-9_-]{3,64})["'`]""")
+    test_id_re = re.compile(r"""data-test-?id["'`\s,:=]+["'`]([a-zA-Z0-9_-]{3,64})["'`]""")
     for chunk_name, text in target_sources:
         for m in test_id_re.finditer(text):
             val = m.group(1)
@@ -2746,6 +2748,110 @@ def _selector_version(group: SelectorGroupContract) -> str:
     return "v2.0"
 
 
+_SCOPED_HOST_TAGS = {
+    "gem-popover",
+    "gem-menu",
+    "regenerate-button",
+    "deep-research-confirmation-widget",
+    "tts-control-v2",
+    "sidenav-mavatar-footer",
+    "input-area-v2",
+    "user-query",
+    "model-response",
+    "model-thoughts",
+    "infinite-scroller",
+}
+
+
+def _verify_selector_structure(
+    atoms: list[SelectorAtom], idx: CorpusIndex
+) -> list[SelectorAtom]:
+    """Detect structural ancestor drift when individual atoms still exist in unrelated modules.
+
+    1. Portal -> Top-Layer Popover migration: `.cdk-overlay-container [data-test-id="X"]` fails
+       when every chunk defining `X` uses Luminous `<gem-popover>` without `.cdk-overlay-container`
+       or nearby `mat-menu-item` bindings.
+    2. Scoped host co-location: `<host-tag> [data-test-id="X"]` / `[jslog^="N;"]` fails when the
+       host component tag and target ID/VE never co-occur in any shared JS bundle chunk.
+    """
+    structural_failures: list[SelectorAtom] = []
+
+    has_cdk_overlay = any(
+        a.kind == "class" and a.value == "cdk-overlay-container" for a in atoms
+    )
+    test_id_atoms = [a for a in atoms if a.kind == "data-test-id"]
+
+    if has_cdk_overlay and test_id_atoms:
+        for t_atom in test_id_atoms:
+            matching_sources = [
+                (name, text) for name, text in idx.all_sources if t_atom.value in text
+            ]
+            if not matching_sources:
+                continue
+            has_portal_binding = False
+            uses_gem_popover = False
+            for _, text in matching_sources:
+                if "gem-popover" in text:
+                    uses_gem_popover = True
+                search_pos = 0
+                while True:
+                    pos = text.find(t_atom.value, search_pos)
+                    if pos == -1:
+                        break
+                    # Inspect the enclosing Ivy attribute tuple `[...]` or HTML tag `<...>`
+                    left_bracket = text.rfind("[", max(0, pos - 350), pos)
+                    left_angle = text.rfind("<", max(0, pos - 350), pos)
+                    start = max(left_bracket, left_angle)
+                    if start == -1:
+                        start = max(0, pos - 200)
+                    end_char = "]" if start == left_bracket and left_bracket != -1 else ">"
+                    end = text.find(end_char, pos, min(len(text), pos + 350))
+                    if end == -1:
+                        end = min(len(text), pos + 200)
+                    enclosing = text[start : end + 1]
+                    near_window = text[max(0, pos - 200) : min(len(text), pos + 200)]
+                    if "mat-menu-item" in enclosing or "cdk-overlay-container" in near_window:
+                        has_portal_binding = True
+                        break
+                    search_pos = pos + len(t_atom.value)
+                if has_portal_binding:
+                    break
+            if uses_gem_popover and not has_portal_binding:
+                structural_failures.append(
+                    SelectorAtom(
+                        kind="portal-drift",
+                        value="cdk-overlay-container",
+                        raw=f".cdk-overlay-container ({t_atom.raw} migrated to inline <gem-popover>)",
+                    )
+                )
+
+    host_atoms = [
+        a for a in atoms if a.kind == "tag" and a.value in _SCOPED_HOST_TAGS
+    ]
+    anchored_targets = [a for a in atoms if a.kind in ("data-test-id", "jslog")]
+    if host_atoms and anchored_targets:
+        for h_atom in host_atoms:
+            h_chunks = {
+                name for name, text in idx.all_sources if h_atom.value in text
+            }
+            if not h_chunks:
+                continue
+            for t_atom in anchored_targets:
+                t_chunks = {
+                    name for name, text in idx.all_sources if t_atom.value in text
+                }
+                if t_chunks and not (h_chunks & t_chunks):
+                    structural_failures.append(
+                        SelectorAtom(
+                            kind="co-location-drift",
+                            value=f"{h_atom.raw}!~{t_atom.raw}",
+                            raw=f"{h_atom.raw} + {t_atom.raw} (disjoint JS chunks)",
+                        )
+                    )
+
+    return structural_failures
+
+
 def analyze_dom_selectors(contract: SourceContract, idx: CorpusIndex) -> list[CheckResult]:
     results: list[CheckResult] = []
     atom_cache: dict[SelectorAtom, tuple[bool, list[str]]] = {}
@@ -2771,6 +2877,8 @@ def analyze_dom_selectors(contract: SourceContract, idx: CorpusIndex) -> list[Ch
                         chunks.append(ch)
             else:
                 missing_atoms.append(a)
+        if not missing_atoms:
+            missing_atoms.extend(_verify_selector_structure(atoms, idx))
         return len(missing_atoms) == 0, found_atoms, missing_atoms, chunks[:5]
 
     for group in contract.selector_groups:

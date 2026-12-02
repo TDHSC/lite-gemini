@@ -188,6 +188,119 @@ nonisolated enum IncrementalMarkdownParser {
         return blocks
     }
 
+    /// Returns `true` when `markdown` contains at least one fenced Python code block
+    /// (`python`, `py`, or `python3`), evaluated via a fence-aware `swift-markdown` AST walk.
+    static func containsPythonCode(in markdown: String) -> Bool {
+        guard markdown.contains("```") || markdown.contains("~~~") else {
+            return false
+        }
+        let document = Document(
+            parsing: markdown,
+            options: [.disableSourcePosOpts, .disableSmartOpts]
+        )
+        return containsPythonCodeBlock(in: document.children)
+    }
+
+    /// Normalizes LaTeX `\[...\]` display delimiters to `$$...$$` and `\(...\)` inline delimiters
+    /// to `$...$` outside fenced code blocks, inline backtick code spans, and existing `$` math.
+    static func normalizeLaTeXDelimiters(_ raw: String) -> String {
+        guard raw.contains("\\[") || raw.contains("\\(") else {
+            return raw
+        }
+
+        let normalized = raw.contains("\r")
+            ? raw
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .replacingOccurrences(of: "\r", with: "\n")
+            : raw
+
+        let lines = normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        var outputLines: [String] = []
+        outputLines.reserveCapacity(lines.count)
+
+        var activeFence: (char: Character, length: Int)? = nil
+        var inDollarMathBlock = false
+        var activeBracketBlockDepth: Int? = nil
+
+        for line in lines {
+            if let fence = activeFence {
+                outputLines.append(line)
+                if isClosingCodeFence(line, char: fence.char, minLength: fence.length) {
+                    activeFence = nil
+                }
+                continue
+            }
+
+            if let depth = activeBracketBlockDepth {
+                let (strippedPrefix, content) = stripBlockquotePrefix(from: line, maxDepth: depth)
+                let contentChars = Array(content)
+                if let closeIdx = findUnescapedLaTeXDelimiter("]", in: contentChars, from: 0) {
+                    let beforeClosing = String(contentChars[..<closeIdx])
+                    let afterClosing = String(contentChars[(closeIdx + 2)...])
+                    let normalizedRemainder = normalizeInlineLaTeXDelimiters(in: afterClosing)
+                    outputLines.append(strippedPrefix + beforeClosing + "$$" + normalizedRemainder)
+                    activeBracketBlockDepth = nil
+                } else {
+                    outputLines.append(line)
+                }
+                continue
+            }
+
+            if inDollarMathBlock {
+                outputLines.append(line)
+                let (_, content) = stripContainerPrefix(from: line)
+                if content.contains("$$") {
+                    inDollarMathBlock = false
+                }
+                continue
+            }
+
+            if let openedFence = detectOpeningCodeFence(line) {
+                activeFence = openedFence
+                outputLines.append(line)
+                continue
+            }
+
+            let (prefix, content) = stripContainerPrefix(from: line)
+
+            if content.hasPrefix("$$") {
+                let afterOpening = content.dropFirst(2)
+                if !afterOpening.contains("$$") {
+                    inDollarMathBlock = true
+                    outputLines.append(line)
+                    continue
+                }
+            }
+
+            if content.hasPrefix("\\[") {
+                let afterOpeningChars = Array(content.dropFirst(2))
+                if let closeIdx = findUnescapedLaTeXDelimiter("]", in: afterOpeningChars, from: 0) {
+                    let inner = String(afterOpeningChars[..<closeIdx]).trimmingCharacters(in: .whitespaces)
+                    if !inner.isEmpty {
+                        let afterClosing = String(afterOpeningChars[(closeIdx + 2)...])
+                        if afterClosing.trimmingCharacters(in: .whitespaces).isEmpty {
+                            outputLines.append(prefix + "$$" + inner + "$$")
+                        } else {
+                            outputLines.append(
+                                prefix + "$$" + inner + "$$" + normalizeInlineLaTeXDelimiters(in: afterClosing)
+                            )
+                        }
+                        continue
+                    }
+                } else {
+                    let blockquoteDepth = prefix.reduce(0) { $0 + ($1 == ">" ? 1 : 0) }
+                    activeBracketBlockDepth = blockquoteDepth
+                    outputLines.append(prefix + "$$" + String(afterOpeningChars))
+                    continue
+                }
+            }
+
+            outputLines.append(normalizeInlineLaTeXDelimiters(in: line))
+        }
+
+        return outputLines.joined(separator: "\n")
+    }
+
     /// Computes a deterministic 64-bit FNV-1a hash over the UTF-8 bytes of `markdown`.
     static func contentHash(for markdown: String) -> UInt64 {
         var hash: UInt64 = 14_695_981_039_346_656_037
@@ -201,9 +314,10 @@ nonisolated enum IncrementalMarkdownParser {
     // MARK: - Phase 1: Math Protection & Fence Tracking
 
     private static func preprocess(_ raw: String) -> PreprocessedSource {
-        let normalized = raw
+        let normalizedLineEndings = raw
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
+        let normalized = normalizeLaTeXDelimiters(normalizedLineEndings)
 
         let lines = normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
         var outputLines: [String] = []
@@ -543,6 +657,141 @@ nonisolated enum IncrementalMarkdownParser {
                 // An unescaped `$` that cannot close the span proves the opening `$` was not math
                 // (e.g., currency `$5` preceding a later `$n_1$` span on the same line).
                 return nil
+            }
+            j += 1
+        }
+        return nil
+    }
+
+    private static func containsPythonCodeBlock(in children: MarkupChildren) -> Bool {
+        for child in children {
+            if let codeBlock = child as? CodeBlock,
+               let rawLanguage = codeBlock.language {
+                let infoToken = rawLanguage
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .split(whereSeparator: { $0.isWhitespace || $0 == "," || $0 == "{" })
+                    .first?
+                    .lowercased()
+                if infoToken == "python" || infoToken == "py" || infoToken == "python3" {
+                    return true
+                }
+            }
+            if containsPythonCodeBlock(in: child.children) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func normalizeInlineLaTeXDelimiters(in line: String) -> String {
+        guard line.contains("\\[") || line.contains("\\(") else {
+            return line
+        }
+
+        let chars = Array(line)
+        let count = chars.count
+        var result = String()
+        result.reserveCapacity(line.count)
+
+        var i = 0
+        while i < count {
+            let ch = chars[i]
+
+            if ch == "`" {
+                var tickCount = 0
+                while i + tickCount < count && chars[i + tickCount] == "`" {
+                    tickCount += 1
+                }
+                if let closeEnd = findClosingBackticks(in: chars, from: i + tickCount, tickCount: tickCount) {
+                    result.append(contentsOf: chars[i..<closeEnd])
+                    i = closeEnd
+                } else {
+                    result.append(contentsOf: chars[i..<(i + tickCount)])
+                    i += tickCount
+                }
+                continue
+            }
+
+            if ch == "$" {
+                if i + 1 < count && chars[i + 1] == "$" {
+                    if let closeStart = findClosingDoubleDollar(in: chars, from: i + 2) {
+                        result.append(contentsOf: chars[i..<(closeStart + 2)])
+                        i = closeStart + 2
+                        continue
+                    }
+                    result.append("$$")
+                    i += 2
+                    continue
+                }
+                if i + 1 < count,
+                   !chars[i + 1].isWhitespace,
+                   chars[i + 1] != "$",
+                   let closeIdx = findClosingSingleDollar(in: chars, from: i + 1) {
+                    result.append(contentsOf: chars[i...closeIdx])
+                    i = closeIdx + 1
+                    continue
+                }
+                result.append("$")
+                i += 1
+                continue
+            }
+
+            if ch == "\\" && i + 1 < count {
+                let next = chars[i + 1]
+                if next == "[" {
+                    if let closeIdx = findUnescapedLaTeXDelimiter("]", in: chars, from: i + 2) {
+                        let inner = String(chars[(i + 2)..<closeIdx]).trimmingCharacters(in: .whitespaces)
+                        if !inner.isEmpty {
+                            result.append("$$\(inner)$$")
+                            i = closeIdx + 2
+                            continue
+                        }
+                    }
+                } else if next == "(" {
+                    if let closeIdx = findUnescapedLaTeXDelimiter(")", in: chars, from: i + 2) {
+                        let inner = String(chars[(i + 2)..<closeIdx]).trimmingCharacters(in: .whitespaces)
+                        if !inner.isEmpty {
+                            let nextIndex = closeIdx + 2
+                            let followedByASCIIDigit = (nextIndex < count && chars[nextIndex].isASCII && chars[nextIndex].isNumber)
+                            if inner.contains("$") || followedByASCIIDigit {
+                                result.append("$$\(inner)$$")
+                            } else {
+                                result.append("$\(inner)$")
+                            }
+                            i = nextIndex
+                            continue
+                        }
+                    }
+                }
+                result.append(ch)
+                result.append(next)
+                i += 2
+                continue
+            }
+
+            result.append(ch)
+            i += 1
+        }
+
+        return result
+    }
+
+    private static func findUnescapedLaTeXDelimiter(
+        _ target: Character,
+        in chars: [Character],
+        from start: Int
+    ) -> Int? {
+        let count = chars.count
+        var j = start
+        while j + 1 < count {
+            if chars[j] == "\\" {
+                if chars[j + 1] == target {
+                    return j
+                }
+                if chars[j + 1] == "\\" {
+                    j += 2
+                    continue
+                }
             }
             j += 1
         }

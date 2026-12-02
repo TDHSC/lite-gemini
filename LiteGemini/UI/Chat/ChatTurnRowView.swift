@@ -48,8 +48,7 @@ struct ChatTurnRowView: View {
     @Namespace private var turnFooterGlassNamespace
 
     @State private var isHoveringRow = false
-    @State private var didCopyResponse = false
-    @State private var copyResetTask: Task<Void, Never>?
+    @State private var copyFeedback = CopyFeedbackController()
     @State private var awaitingPulseOpacity: Double = 0.45
 
     private var userBubbleMaxWidth: CGFloat {
@@ -73,7 +72,7 @@ struct ChatTurnRowView: View {
     }
 
     private var turnRenderPlan: TurnRenderPlan {
-        Self.buildTurnRenderPlan(for: turn)
+        TurnRenderPlanCache.shared.plan(for: turn)
     }
 
     private var shouldShowFooter: Bool {
@@ -81,6 +80,7 @@ struct ChatTurnRowView: View {
             return false
         }
         return !turn.assistantMarkdown.isEmpty
+            || turn.hasArtifacts
             || !turn.citations.isEmpty
             || (isLatestTurn && (canEdit || canRegenerate))
             || (!isQuickMode && !isTemporaryChat && onBranchFromTurn != nil)
@@ -105,8 +105,7 @@ struct ChatTurnRowView: View {
             }
         }
         .onDisappear {
-            copyResetTask?.cancel()
-            copyResetTask = nil
+            copyFeedback.cancel()
         }
         .task(id: isAwaitingFirstVisibleContent) {
             guard isAwaitingFirstVisibleContent else {
@@ -324,18 +323,23 @@ struct ChatTurnRowView: View {
     // MARK: - Unified Single-Row Turn Footer
 
     private var unifiedTurnFooter: some View {
-        let markdown = turn.assistantMarkdown
-        let hasMarkdown = !markdown.isEmpty
+        let cleanMarkdown = turnRenderPlan.cleanMarkdown
+        let hasCopyableMarkdown = !cleanMarkdown.isEmpty
         let allowsExtendedActions = !isQuickMode && !isTemporaryChat && !isStreaming
 
         return HStack(spacing: 4) {
             LiquidGlassContainer(spacing: 6) {
                 HStack(spacing: 4) {
-                    if hasMarkdown {
-                        TurnFooterIconButton(
-                            systemName: didCopyResponse ? "checkmark" : "doc.on.doc",
-                            tint: didCopyResponse ? Color.green : nil,
-                            helpText: didCopyResponse ? String(localized: "Copied") : String(localized: "Copy"),
+                    if hasCopyableMarkdown {
+                        GlassIconOrbButton(
+                            systemName: copyFeedback.didCopy ? "checkmark" : "doc.on.doc",
+                            size: 28,
+                            iconSize: 11.5,
+                            iconWeight: .medium,
+                            foregroundColor: copyFeedback.didCopy ? Color.green : nil,
+                            idleOpacity: 0.68,
+                            hoverOpacity: 0.94,
+                            helpText: copyFeedback.didCopy ? String(localized: "Copied") : String(localized: "Copy"),
                             action: copyAssistantResponse
                         )
                         .liquidGlassID("turn-footer-copy", in: turnFooterGlassNamespace)
@@ -344,7 +348,7 @@ struct ChatTurnRowView: View {
                         if let speechController, let onSynthesizeSpeechChunk {
                             TurnSpeechControlView(
                                 turnId: TurnSpeechController.stableTurnUUID(for: turn.id),
-                                markdown: markdown,
+                                markdown: cleanMarkdown,
                                 controller: speechController,
                                 synthesizeChunk: onSynthesizeSpeechChunk
                             )
@@ -378,8 +382,13 @@ struct ChatTurnRowView: View {
                     }
 
                     if isLatestTurn && canEdit {
-                        TurnFooterIconButton(
+                        GlassIconOrbButton(
                             systemName: "pencil",
+                            size: 28,
+                            iconSize: 11.5,
+                            iconWeight: .medium,
+                            idleOpacity: 0.68,
+                            hoverOpacity: 0.94,
                             helpText: String(localized: "Edit"),
                             action: { onEdit?() }
                         )
@@ -388,8 +397,13 @@ struct ChatTurnRowView: View {
                     }
 
                     if allowsExtendedActions, let onBranchFromTurn {
-                        TurnFooterIconButton(
+                        GlassIconOrbButton(
                             systemName: "arrow.triangle.branch",
+                            size: 28,
+                            iconSize: 11.5,
+                            iconWeight: .medium,
+                            idleOpacity: 0.68,
+                            hoverOpacity: 0.94,
                             isBusy: isBranchingThisTurn,
                             helpText: String(localized: "Branch in new chat"),
                             action: onBranchFromTurn
@@ -398,12 +412,12 @@ struct ChatTurnRowView: View {
                         .liquidGlassTransitionMaterialize()
                     }
 
-                    if allowsExtendedActions && hasMarkdown {
+                    if allowsExtendedActions && (hasCopyableMarkdown || turn.hasArtifacts) {
                         ShareExportMenuButton(
                             style: .turnFooterOrb,
                             isBusy: isShareExportBusy,
                             isShareLinkAvailable: onShareThisTurn != nil || onShareEntireChat != nil,
-                            hasPythonCode: ShareExportMenuButton.containsPythonCode(in: markdown),
+                            hasPythonCode: ShareExportMenuButton.containsPythonCode(in: cleanMarkdown),
                             shareLinkLabel: String(localized: "Share This Response"),
                             secondaryShareLinkLabel: String(localized: "Share Entire Chat"),
                             onCreateShareLink: onShareThisTurn,
@@ -433,38 +447,17 @@ struct ChatTurnRowView: View {
 
             Spacer(minLength: 0)
         }
-        .opacity(isHoveringRow || didCopyResponse || isSpeechActiveOnThisTurn || isBranchingThisTurn || !turn.citations.isEmpty ? 1.0 : 0.72)
+        .opacity(isHoveringRow || copyFeedback.didCopy || isSpeechActiveOnThisTurn || isBranchingThisTurn || !turn.citations.isEmpty ? 1.0 : 0.72)
     }
 
     // MARK: - Actions & Helpers
 
     private func copyAssistantResponse() {
-        let rawMarkdown = turn.assistantMarkdown
-        guard !rawMarkdown.isEmpty else {
+        let cleanMarkdown = turnRenderPlan.cleanMarkdown
+        guard !cleanMarkdown.isEmpty else {
             return
         }
-        let cleaned = LmdxParser.stripToCleanMarkdown(rawMarkdown)
-        let markdown = cleaned.isEmpty ? rawMarkdown : cleaned
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(markdown, forType: .string)
-
-        copyResetTask?.cancel()
-        withAnimation(.easeInOut(duration: 0.14)) {
-            didCopyResponse = true
-        }
-        copyResetTask = Task {
-            do {
-                try await Task.sleep(for: .milliseconds(1600))
-            } catch {
-                return
-            }
-            guard !Task.isCancelled else {
-                return
-            }
-            withAnimation(.easeInOut(duration: 0.18)) {
-                didCopyResponse = false
-            }
-        }
+        copyFeedback.copy(cleanMarkdown)
     }
 
     private func formattedByteCount(_ byteCount: Int) -> String {
@@ -659,6 +652,75 @@ struct ChatTurnRowView: View {
 struct TurnRenderPlan {
     let segments: [RenderedAssistantSegment]
     let followUps: FollowUpGroup?
+    let cleanMarkdown: String
+
+    init(segments: [RenderedAssistantSegment], followUps: FollowUpGroup?) {
+        self.segments = segments
+        self.followUps = followUps
+        self.cleanMarkdown = segments.compactMap { segment -> String? in
+            if case .markdown(_, let text) = segment, !text.isEmpty {
+                return text
+            }
+            return nil
+        }.joined(separator: "\n\n")
+    }
+}
+
+/// `@MainActor` LRU memoization cache mapping `(turnId, partsHash, followUps)` to `TurnRenderPlan`
+/// so hover, copy, and scroll invalidations never re-run `LmdxParser.parse`.
+@MainActor
+private final class TurnRenderPlanCache {
+
+    static let shared = TurnRenderPlanCache()
+
+    private struct CacheEntry {
+        let partsHash: Int
+        let parts: [MessagePart]
+        let followUps: FollowUpGroup?
+        let plan: TurnRenderPlan
+        var lastAccessTick: UInt64
+    }
+
+    private let maxEntries: Int
+    private var entries: [String: CacheEntry] = [:]
+    private var accessClock: UInt64 = 0
+
+    init(maxEntries: Int = 256) {
+        self.maxEntries = max(32, maxEntries)
+    }
+
+    func plan(for turn: ChatTurn) -> TurnRenderPlan {
+        var hasher = Hasher()
+        hasher.combine(turn.assistantParts)
+        hasher.combine(turn.followUps)
+        let partsHash = hasher.finalize()
+
+        accessClock &+= 1
+        if var existing = entries[turn.id],
+           existing.partsHash == partsHash,
+           existing.followUps == turn.followUps,
+           existing.parts == turn.assistantParts {
+            existing.lastAccessTick = accessClock
+            entries[turn.id] = existing
+            return existing.plan
+        }
+
+        let computed = ChatTurnRowView.buildTurnRenderPlan(for: turn)
+        entries[turn.id] = CacheEntry(
+            partsHash: partsHash,
+            parts: turn.assistantParts,
+            followUps: turn.followUps,
+            plan: computed,
+            lastAccessTick: accessClock
+        )
+
+        if entries.count > maxEntries,
+           let oldestKey = entries.min(by: { $0.value.lastAccessTick < $1.value.lastAccessTick })?.key {
+            entries.removeValue(forKey: oldestKey)
+        }
+
+        return computed
+    }
 }
 
 enum RenderedAssistantSegment: Identifiable {
@@ -739,15 +801,12 @@ private struct FollowUpSuggestionRowButton: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
-            .background(
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .fill(LiquidGlassColors.recessedCodeSurface.opacity(isHovering ? 0.92 : 0.65))
+            .glassCard(
+                cornerRadius: 12,
+                variant: .clear,
+                tint: isHovering ? LiquidGlassColors.hoverHighlight : LiquidGlassColors.clearCardTint
             )
-            .overlay(
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .strokeBorder(LiquidGlassColors.subtleHairline, lineWidth: LiquidGlassMetrics.hairlineWidth)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
         .buttonStyle(.plain)
         .onHover { hovering in
@@ -757,52 +816,6 @@ private struct FollowUpSuggestionRowButton: View {
         }
         .help(suggestion.query)
         .accessibilityLabel(Text(suggestion.label))
-    }
-}
-
-// MARK: - TurnFooterIconButton
-
-private struct TurnFooterIconButton: View {
-
-    let systemName: String
-    var tint: Color? = nil
-    var isBusy: Bool = false
-    let helpText: String
-    let action: () -> Void
-
-    @State private var isHovering = false
-
-    var body: some View {
-        Button(action: action) {
-            Group {
-                if isBusy {
-                    ProgressView()
-                        .controlSize(.mini)
-                        .scaleEffect(0.72)
-                } else {
-                    Image(systemName: systemName)
-                        .font(.system(size: 11.5, weight: .medium))
-                        .contentTransition(.symbolEffect(.replace))
-                        .foregroundStyle(tint ?? Color.primary.opacity(isHovering ? 0.94 : 0.68))
-                }
-            }
-            .glassOrb(
-                size: 28,
-                variant: .clear,
-                tint: isHovering ? LiquidGlassColors.hoverHighlight : nil,
-                interactive: !isBusy
-            )
-            .contentShape(Circle())
-        }
-        .buttonStyle(.plain)
-        .disabled(isBusy)
-        .onHover { hovering in
-            withAnimation(.easeInOut(duration: 0.14)) {
-                isHovering = hovering
-            }
-        }
-        .help(helpText)
-        .accessibilityLabel(Text(helpText))
     }
 }
 

@@ -20,7 +20,6 @@ struct QuickMiniTopBarView: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHoveringTrafficLights = false
-    @State private var isHoveringNewQuickChat = false
     @Namespace private var quickTopBarGlassNamespace
 
     private static let trafficLightDiameter: CGFloat = 12
@@ -28,21 +27,21 @@ struct QuickMiniTopBarView: View {
     private static let newChatOrbSize: CGFloat = 30
 
     var body: some View {
-        ZStack {
-            WindowDragArea()
+        HStack(spacing: 0) {
+            trafficLightsCluster
 
-            HStack(spacing: 0) {
-                trafficLightsCluster
+            WindowDragArea(
+                usesExplicitWindowDrag: true,
+                onDoubleClick: onZoom
+            )
+            .frame(minWidth: 8, maxWidth: .infinity, maxHeight: .infinity)
 
-                Spacer(minLength: 8)
-
-                LiquidGlassContainer(spacing: 8) {
-                    if showsNewQuickChatButton {
-                        newQuickChatButton
-                    }
+            LiquidGlassContainer(spacing: 8) {
+                if showsNewQuickChatButton {
+                    newQuickChatButton
                 }
-                .padding(.trailing, 12)
             }
+            .padding(.trailing, showsNewQuickChatButton ? 12 : 0)
         }
         .frame(maxWidth: .infinity)
         .frame(height: LiquidGlassMetrics.topBarHeight)
@@ -134,28 +133,18 @@ struct QuickMiniTopBarView: View {
     // MARK: - Trailing New Quick Chat Orb
 
     private var newQuickChatButton: some View {
-        Button(action: onNewQuickChat) {
-            ZStack {
-                Circle()
-                    .fill(isHoveringNewQuickChat ? LiquidGlassColors.hoverHighlight : Color.clear)
-
-                Image(systemName: "plus")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(Color.primary.opacity(isHoveringNewQuickChat ? 0.96 : 0.80))
-            }
-            .glassOrb(size: Self.newChatOrbSize, variant: .clear, interactive: true)
-            .liquidGlassID("quick-top-new-chat", in: quickTopBarGlassNamespace)
-            .liquidGlassTransitionMaterialize()
-            .contentShape(Circle())
-        }
-        .buttonStyle(.plain)
-        .onHover { hovering in
-            withAnimation(.easeInOut(duration: 0.14)) {
-                isHoveringNewQuickChat = hovering
-            }
-        }
-        .help(String(localized: "New Quick Chat"))
-        .accessibilityLabel(Text("New Quick Chat"))
+        GlassIconOrbButton(
+            systemName: "plus",
+            size: Self.newChatOrbSize,
+            iconSize: 13,
+            iconWeight: .medium,
+            idleOpacity: 0.80,
+            hoverOpacity: 0.96,
+            helpText: String(localized: "New Quick Chat"),
+            action: onNewQuickChat
+        )
+        .liquidGlassID("quick-top-new-chat", in: quickTopBarGlassNamespace)
+        .liquidGlassTransitionMaterialize()
     }
 }
 

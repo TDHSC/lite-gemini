@@ -13,6 +13,13 @@ nonisolated struct QuotedPassage: Identifiable, Codable, Equatable, Hashable, Se
     let conversationId: String?
     let turnId: String?
 
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case quotedText
+        case conversationId
+        case turnId
+    }
+
     init(
         id: UUID = UUID(),
         quotedText: String,
@@ -20,14 +27,48 @@ nonisolated struct QuotedPassage: Identifiable, Codable, Equatable, Hashable, Se
         turnId: String? = nil
     ) {
         self.id = id
-        let trimmed = quotedText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.count > Self.maxCharacterCount {
-            self.quotedText = String(trimmed.prefix(Self.maxCharacterCount))
-        } else {
-            self.quotedText = trimmed
-        }
+        self.quotedText = Self.normalizeText(quotedText)
         self.conversationId = conversationId
         self.turnId = turnId
+    }
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        let rawQuotedText = try container.decode(String.self, forKey: .quotedText)
+        self.quotedText = Self.normalizeText(rawQuotedText)
+        self.conversationId = try container.decodeIfPresent(String.self, forKey: .conversationId)
+        self.turnId = try container.decodeIfPresent(String.self, forKey: .turnId)
+    }
+
+    /// Trims surrounding whitespace and truncates `raw` to `maxCharacterCount`.
+    static func normalizeText(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count > maxCharacterCount else {
+            return trimmed
+        }
+        return String(trimmed.prefix(maxCharacterCount))
+    }
+
+    /// Appends `passage` to `staged` unless empty, already staged for the same `(turnId, quotedText)`,
+    /// or `staged.count >= maxCount`. Returns `true` when `passage` is present in `staged`.
+    @discardableResult
+    static func appendUnique(
+        _ passage: QuotedPassage,
+        to staged: inout [QuotedPassage],
+        maxCount: Int = QuotedPassage.maxStagedCount
+    ) -> Bool {
+        guard !passage.quotedText.isEmpty else {
+            return false
+        }
+        if staged.contains(where: { $0.turnId == passage.turnId && $0.quotedText == passage.quotedText }) {
+            return true
+        }
+        guard staged.count < maxCount else {
+            return false
+        }
+        staged.append(passage)
+        return true
     }
 
     /// Formats non-empty staged quotes as Markdown blockquotes prepended above `prompt`.
@@ -55,6 +96,19 @@ nonisolated struct QuotedPassage: Identifiable, Codable, Equatable, Hashable, Se
             return quotedHeader
         }
         return "\(quotedHeader)\n\n\(prompt)"
+    }
+}
+
+extension Array where Element == ChatTurn {
+
+    /// Resolves the most recent turn whose assistant response contains `selectedText`,
+    /// returning `nil` when `selectedText` is empty or unmatched.
+    nonisolated func resolveTurnId(containingSelectedText selectedText: String) -> String? {
+        let trimmed = selectedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return nil
+        }
+        return last(where: { $0.assistantMarkdown.localizedStandardContains(trimmed) })?.id
     }
 }
 

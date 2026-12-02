@@ -18,6 +18,7 @@ struct QuickRootView<Surface: View>: View {
     let onZoom: () -> Void
     let onSignIn: () -> Void
     let onSwitchToWebMode: () -> Void
+    let onVerifyChallenge: ((ChallengeBannerState) -> Void)?
     let onBarHeightChanged: ((CGFloat) -> Void)?
     @ViewBuilder let surface: (_ isExpanded: Bool) -> Surface
 
@@ -28,6 +29,7 @@ struct QuickRootView<Surface: View>: View {
         onZoom: @escaping () -> Void = {},
         onSignIn: @escaping () -> Void = {},
         onSwitchToWebMode: @escaping () -> Void = {},
+        onVerifyChallenge: ((ChallengeBannerState) -> Void)? = nil,
         onBarHeightChanged: ((CGFloat) -> Void)? = nil,
         @ViewBuilder surface: @escaping (_ isExpanded: Bool) -> Surface
     ) {
@@ -41,6 +43,7 @@ struct QuickRootView<Surface: View>: View {
         self.onZoom = onZoom
         self.onSignIn = onSignIn
         self.onSwitchToWebMode = onSwitchToWebMode
+        self.onVerifyChallenge = onVerifyChallenge
         self.onBarHeightChanged = onBarHeightChanged
         self.surface = surface
     }
@@ -68,6 +71,19 @@ struct QuickRootView<Surface: View>: View {
         let expandedShape = RoundedRectangle(cornerRadius: Self.expandedCornerRadius, style: .continuous)
 
         return surface(isExpanded)
+            .environment(
+                \.quickModeChallengeHandlers,
+                QuickModeChallengeHandlers(
+                    onVerifyChallenge: { banner in
+                        if let onVerifyChallenge {
+                            onVerifyChallenge(banner)
+                        } else {
+                            onSignIn()
+                        }
+                    },
+                    onSwitchToWebMode: onSwitchToWebMode
+                )
+            )
             .frame(maxWidth: .infinity, maxHeight: isExpanded ? .infinity : nil, alignment: .bottom)
             .padding(.horizontal, isExpanded ? 0 : 8)
             .padding(.vertical, isExpanded ? 0 : 8)

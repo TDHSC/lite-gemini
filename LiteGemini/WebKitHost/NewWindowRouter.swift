@@ -46,11 +46,11 @@ enum NewWindowRouter {
         }
         let host = url.host?.lowercased() ?? ""
         // 4. Account switching with ?authuser=N, chat links.
-        if host == "gemini.google.com" {
+        if host == GeminiBridgeSelectors.Endpoints.geminiHost {
             return .mainWebView(url)
         }
         // 5. Add account, re-auth, Google OAuth.
-        if host == "accounts.google.com" {
+        if host == GeminiBridgeSelectors.Endpoints.accountsHost {
             return .popup
         }
         let path = url.path.lowercased()
@@ -70,7 +70,7 @@ enum NewWindowRouter {
     /// the handshake with the page that opened it.
     static func isAccountFlow(initialURL: URL?, hadExplicitSize: Bool) -> Bool {
         guard !hadExplicitSize,
-              initialURL?.host?.lowercased() == "accounts.google.com",
+              initialURL?.host?.lowercased() == GeminiBridgeSelectors.Endpoints.accountsHost,
               !(initialURL?.path.lowercased().contains("oauth") ?? false) else {
             return false
         }
@@ -87,17 +87,17 @@ enum NewWindowRouter {
         let path = url.path.lowercased()
         // 1. The add-account flow finished and returned to Gemini.
         if openedForAccount,
-           host == "gemini.google.com",
+           host == GeminiBridgeSelectors.Endpoints.geminiHost,
            path == "/" || path.hasPrefix("/app") || path.hasPrefix("/gem") {
             return .moveToMain(url)
         }
         if startedBlank && isFirstNavigation && !hadExplicitSize {
             // 2.
-            if host == "accounts.google.com" {
+            if host == GeminiBridgeSelectors.Endpoints.accountsHost {
                 return .allow
             }
             // 3.
-            if host == "gemini.google.com" {
+            if host == GeminiBridgeSelectors.Endpoints.geminiHost {
                 return .moveToMain(url)
             }
             // 4. For example Export to Docs.

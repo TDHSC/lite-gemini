@@ -36,6 +36,34 @@ nonisolated enum ChatTransportError: Error, Equatable, LocalizedError, Sendable 
             return message
         }
     }
+
+    /// Categorized UI surfacing outcome for any error thrown by a `ChatTransport` operation.
+    nonisolated enum SurfaceResolution: Equatable, Sendable {
+        case ignored
+        case signedOut
+        case challenge(ChallengeBannerState)
+        case message(String)
+    }
+
+    /// Classifies any thrown error from `ChatTransport` into a canonical UI surfacing resolution.
+    static func classify(_ error: any Error) -> SurfaceResolution {
+        if error is CancellationError {
+            return .ignored
+        }
+        if let transportError = error as? ChatTransportError {
+            switch transportError {
+            case .cancelled:
+                return .ignored
+            case .notSignedIn:
+                return .signedOut
+            case .challengeRequired(let banner):
+                return .challenge(banner)
+            default:
+                return .message(transportError.errorDescription ?? transportError.localizedDescription)
+            }
+        }
+        return .message(error.localizedDescription)
+    }
 }
 
 // MARK: - HomeLoadResult
@@ -141,21 +169,21 @@ protocol ChatTransport: AnyObject {
         isTemporaryChat: Bool
     ) -> AsyncThrowingStream<StreamingDelta, Error>
 
-    /// Submits a prompt with staged quotes and attachments, awaiting completion of the active stream.
-    func sendPrompt(
-        _ text: String,
-        quotes: [QuotedPassage],
-        attachments: [StagedAttachment]
-    ) async
-
     /// Regenerates the latest assistant response with a specific variant and optional model switch, streaming deltas.
     func regenerateLastTurn(
         variant: RegenerateVariant,
-        modelId: String?
+        modelId: String?,
+        conversationId: String?
     ) -> AsyncThrowingStream<StreamingDelta, Error>
 
-    /// Regenerates the latest assistant response with a specific variant and optional model switch.
-    func regenerateLatestResponse(variant: RegenerateVariant, modelId: String?) async
+    /// Replaces the most recent user prompt on `conversationId` (when persisted) and streams the regenerated response.
+    func editLastTurn(
+        newText: String,
+        conversationId: String?
+    ) -> AsyncThrowingStream<StreamingDelta, Error>
+
+    /// Closes any open inline edit form on the underlying session when the user cancels editing.
+    func cancelPendingEdit() async
 
     /// Branches a conversation from the specified turn into a new chat, returning the new `conversationId`.
     func branchConversation(
@@ -211,36 +239,29 @@ extension ChatTransport {
         )
     }
 
-    func sendPrompt(
-        _ text: String,
-        quotes: [QuotedPassage],
-        attachments: [StagedAttachment]
-    ) async {
-        let stream = sendPrompt(
-            text: text,
-            quotes: quotes,
-            attachments: attachments,
-            modelId: nil,
-            isTemporaryChat: false
-        )
-        do {
-            for try await _ in stream {}
-        } catch {}
+    func regenerateLastTurn(
+        variant: RegenerateVariant,
+        modelId: String?,
+        conversationId: String?
+    ) -> AsyncThrowingStream<StreamingDelta, Error> {
+        regenerateLastTurn()
     }
 
     func regenerateLastTurn(
         variant: RegenerateVariant,
         modelId: String?
     ) -> AsyncThrowingStream<StreamingDelta, Error> {
-        regenerateLastTurn()
+        regenerateLastTurn(variant: variant, modelId: modelId, conversationId: nil)
     }
 
-    func regenerateLatestResponse(variant: RegenerateVariant, modelId: String?) async {
-        let stream = regenerateLastTurn(variant: variant, modelId: modelId)
-        do {
-            for try await _ in stream {}
-        } catch {}
+    func editLastTurn(
+        newText: String,
+        conversationId: String?
+    ) -> AsyncThrowingStream<StreamingDelta, Error> {
+        editLastTurn(newText: newText)
     }
+
+    func cancelPendingEdit() async {}
 
     func branchConversation(
         conversationId: String,

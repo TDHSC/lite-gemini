@@ -2,35 +2,8 @@ import Foundation
 
 // MARK: - BtwQuoteItem
 
-/// Lightweight quoted passage attached to a `Btw` side-question turn, capped at `2,000` characters.
-nonisolated struct BtwQuoteItem: Identifiable, Codable, Equatable, Hashable, Sendable {
-
-    let id: UUID
-    let quotedText: String
-    let conversationId: String?
-    let turnId: String?
-
-    init(
-        id: UUID = UUID(),
-        quotedText: String,
-        conversationId: String? = nil,
-        turnId: String? = nil
-    ) {
-        self.id = id
-        self.quotedText = BtwPromptBuilder.normalizeQuoteText(quotedText)
-        self.conversationId = conversationId
-        self.turnId = turnId
-    }
-
-    init(from decoder: any Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
-        let rawQuotedText = try container.decode(String.self, forKey: .quotedText)
-        self.quotedText = BtwPromptBuilder.normalizeQuoteText(rawQuotedText)
-        self.conversationId = try container.decodeIfPresent(String.self, forKey: .conversationId)
-        self.turnId = try container.decodeIfPresent(String.self, forKey: .turnId)
-    }
-}
+/// Shared quoted passage model attached to a `Btw` side-question turn, capped at `2,000` characters.
+typealias BtwQuoteItem = QuotedPassage
 
 // MARK: - BtwPromptBuilder
 
@@ -44,7 +17,7 @@ nonisolated enum BtwPromptBuilder: Sendable {
     static let maxBackgroundChars: Int = 16_000
     static let maxFocusedTurnResponseChars: Int = 8_000
     static let maxRegularTurnResponseChars: Int = 2_400
-    static let maxQuoteChars: Int = 2_000
+    static let maxQuoteChars: Int = QuotedPassage.maxCharacterCount
 
     static let systemInstructionWithQuote: String =
         "You are answering a side question in Btw (an ephemeral side panel) so the main conversation stays clean. Focus on the highlighted passage, using the main conversation only as background. Keep your answer concise—under ~150 words unless asked for detail."
@@ -241,11 +214,7 @@ nonisolated enum BtwPromptBuilder: Sendable {
     // MARK: - Normalization & Truncation Helpers
 
     static func normalizeQuoteText(_ raw: String) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count > maxQuoteChars else {
-            return trimmed
-        }
-        return String(trimmed.prefix(maxQuoteChars))
+        QuotedPassage.normalizeText(raw)
     }
 
     static func truncate(_ text: String, maxChars: Int) -> String {
@@ -269,16 +238,17 @@ nonisolated enum BtwPromptBuilder: Sendable {
         isFocused: Bool
     ) -> String? {
         let userText = turn.userPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        let rawAssistantText = turn.assistantMarkdown.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedAssistantText = LmdxParser.stripToCleanMarkdown(turn.assistantMarkdown)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
 
-        guard !userText.isEmpty || !rawAssistantText.isEmpty else {
+        guard !userText.isEmpty || !cleanedAssistantText.isEmpty else {
             return nil
         }
 
         let responseLimit = isFocused ? maxFocusedTurnResponseChars : maxRegularTurnResponseChars
         let promptLimit = isFocused ? maxFocusedTurnResponseChars : maxRegularTurnResponseChars
         let formattedUser = truncate(userText, maxChars: promptLimit)
-        let formattedAssistant = truncate(rawAssistantText, maxChars: responseLimit)
+        let formattedAssistant = truncate(cleanedAssistantText, maxChars: responseLimit)
 
         let turnIdentifier: String = {
             let trimmedId = turn.id.trimmingCharacters(in: .whitespacesAndNewlines)

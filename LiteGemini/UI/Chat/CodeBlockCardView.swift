@@ -1,4 +1,3 @@
-import AppKit
 import SwiftUI
 
 // MARK: - CodeBlockCardView
@@ -12,9 +11,8 @@ struct CodeBlockCardView: View {
     var isClosed: Bool = true
 
     @Environment(\.colorScheme) private var colorScheme
-    @State private var didCopy = false
+    @State private var copyFeedback = CopyFeedbackController()
     @State private var isHoveringCopy = false
-    @State private var copyResetTask: Task<Void, Never>?
     @State private var highlightedText: AttributedString?
     @State private var highlightedKey: CodeSyntaxCache.Key?
 
@@ -56,8 +54,7 @@ struct CodeBlockCardView: View {
             await refreshSyntaxHighlight(for: currentCacheKey)
         }
         .onDisappear {
-            copyResetTask?.cancel()
-            copyResetTask = nil
+            copyFeedback.cancel()
         }
     }
 
@@ -138,15 +135,18 @@ struct CodeBlockCardView: View {
 
             Spacer(minLength: 8)
 
-            Button(action: copyCode) {
+            Button {
+                copyFeedback.copy(code)
+            } label: {
                 HStack(spacing: 4) {
-                    Image(systemName: didCopy ? "checkmark" : "doc.on.doc")
+                    Image(systemName: copyFeedback.didCopy ? "checkmark" : "doc.on.doc")
                         .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(didCopy ? Color.green : Color.primary.opacity(isHoveringCopy ? 0.92 : 0.68))
+                        .contentTransition(.symbolEffect(.replace))
+                        .foregroundStyle(copyFeedback.didCopy ? Color.green : Color.primary.opacity(isHoveringCopy ? 0.92 : 0.68))
 
-                    Text(didCopy ? "Copied" : "Copy")
+                    Text(copyFeedback.didCopy ? "Copied" : "Copy")
                         .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(didCopy ? Color.primary.opacity(0.90) : Color.primary.opacity(isHoveringCopy ? 0.92 : 0.72))
+                        .foregroundStyle(copyFeedback.didCopy ? Color.primary.opacity(0.90) : Color.primary.opacity(isHoveringCopy ? 0.92 : 0.72))
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
@@ -163,34 +163,9 @@ struct CodeBlockCardView: View {
                     isHoveringCopy = hovering
                 }
             }
-            .accessibilityLabel(didCopy ? Text("Copied") : Text("Copy Code"))
+            .accessibilityLabel(copyFeedback.didCopy ? Text("Copied") : Text("Copy Code"))
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 4)
-    }
-
-    // MARK: - Actions
-
-    private func copyCode() {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(code, forType: .string)
-
-        copyResetTask?.cancel()
-        withAnimation(.easeInOut(duration: 0.15)) {
-            didCopy = true
-        }
-        copyResetTask = Task {
-            do {
-                try await Task.sleep(for: .milliseconds(1600))
-            } catch {
-                return
-            }
-            guard !Task.isCancelled else {
-                return
-            }
-            withAnimation(.easeInOut(duration: 0.18)) {
-                didCopy = false
-            }
-        }
     }
 }

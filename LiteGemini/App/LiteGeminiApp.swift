@@ -1,4 +1,5 @@
 import Combine
+import Foundation
 import Sparkle
 import SwiftUI
 import WebKit
@@ -77,7 +78,7 @@ final class InterfaceModeHandoffCoordinator: ObservableObject {
     private let currentWebURL: () -> URL?
     private let loadWebURL: (URL) -> Void
     private let reloadWebView: () -> Void
-    private let postClassicNewChat: () -> Void
+    private let postClassicNewChat: (Bool?) -> Void
 
     private var lastSyncedNativeState: Bool
 
@@ -88,8 +89,9 @@ final class InterfaceModeHandoffCoordinator: ObservableObject {
         currentWebURL: @escaping () -> URL?,
         loadWebURL: @escaping (URL) -> Void,
         reloadWebView: @escaping () -> Void,
-        postClassicNewChat: @escaping () -> Void = {
-            NotificationCenter.default.post(name: .newChatRequested, object: nil)
+        postClassicNewChat: @escaping (Bool?) -> Void = { temporaryOverride in
+            let userInfo: [AnyHashable: Any]? = temporaryOverride.map { ["temporary": $0] }
+            NotificationCenter.default.post(name: .newChatRequested, object: nil, userInfo: userInfo)
         }
     ) {
         self.workspace = workspace
@@ -113,15 +115,7 @@ final class InterfaceModeHandoffCoordinator: ObservableObject {
         }
 
         let targetURL = workspace.urlForWebModeHandoff(overrideConversationId: overrideConversationId)
-        lastSyncedNativeState = false
-        setInterfaceMode(.web)
-        loadWebURL(targetURL)
-
-        if workspace.session.isStreaming {
-            Task { @MainActor [weak self] in
-                await self?.workspace.session.stop()
-            }
-        }
+        transitionToWebMode(url: targetURL, updateInterfaceMode: true)
     }
 
     /// Async variant of `switchToWebMode` allowing deterministic callers/tests to await stream stop.
@@ -131,8 +125,7 @@ final class InterfaceModeHandoffCoordinator: ObservableObject {
         if workspace.session.isStreaming {
             await workspace.session.stop()
         }
-        setInterfaceMode(.web)
-        loadWebURL(targetURL)
+        applyWebModeTransition(url: targetURL, updateInterfaceMode: true)
         return targetURL
     }
 
@@ -166,21 +159,16 @@ final class InterfaceModeHandoffCoordinator: ObservableObject {
         guard isNowNative != lastSyncedNativeState else {
             return
         }
-        lastSyncedNativeState = isNowNative
 
         if isNowNative {
+            lastSyncedNativeState = true
             let sourceURL = resolvedWebURLForNativeHandoff()
             Task { @MainActor [weak self] in
                 await self?.workspace.syncFromWebModeURL(sourceURL)
             }
         } else {
             let targetURL = workspace.urlForWebModeHandoff()
-            loadWebURL(targetURL)
-            if workspace.session.isStreaming {
-                Task { @MainActor [weak self] in
-                    await self?.workspace.session.stop()
-                }
-            }
+            transitionToWebMode(url: targetURL, updateInterfaceMode: false)
         }
     }
 
@@ -213,47 +201,79 @@ final class InterfaceModeHandoffCoordinator: ObservableObject {
     }
 
     /// Starts a fresh chat in whichever interface mode is currently active (triggered by File menu).
-    func requestNewChat() {
+    func requestNewChat(temporaryOverride: Bool? = nil) {
+        if !WindowVisibility.shared.isMainWindowVisible {
+            WindowVisibility.shared.show()
+        }
         if isNativeUIActiveProvider() {
-            handleNewChatNotificationInNativeMode()
+            handleNewChatNotificationInNativeMode(temporaryOverride: temporaryOverride)
         } else {
-            postClassicNewChat()
+            postClassicNewChat(temporaryOverride)
         }
     }
 
     /// Handles `.newChatRequested` notifications while Native Mode is active.
-    func handleNewChatNotificationInNativeMode() {
+    func handleNewChatNotificationInNativeMode(temporaryOverride: Bool? = nil) {
         guard isNativeUIActiveProvider() else {
             return
         }
         Task { @MainActor [weak self] in
-            await self?.workspace.startNewChat()
+            await self?.workspace.startNewChat(temporary: temporaryOverride)
         }
     }
 
     /// Opens an authentication or challenge recovery URL in Classic Web Mode over the shared
     /// `WKWebsiteDataStore` (Wave 2 merge routes this through `GeminiSessionEngine`'s popup flow).
     func openAuthOrChallengeURL(_ url: URL) {
+        transitionToWebMode(url: url, updateInterfaceMode: true)
+    }
+
+    // MARK: - Private Helpers
+
+    private func applyWebModeTransition(url: URL, updateInterfaceMode: Bool) {
         lastSyncedNativeState = false
+        if updateInterfaceMode {
+            setInterfaceMode(.web)
+        }
+        loadWebURL(url)
+    }
+
+    private func transitionToWebMode(url: URL, updateInterfaceMode: Bool) {
+        applyWebModeTransition(url: url, updateInterfaceMode: updateInterfaceMode)
         if workspace.session.isStreaming {
             Task { @MainActor [weak self] in
                 await self?.workspace.session.stop()
             }
         }
-        loadWebURL(url)
-        setInterfaceMode(.web)
     }
-
-    // MARK: - Private Helpers
 
     private func resolvedWebURLForNativeHandoff() -> URL {
         currentWebURL() ?? GeminiURLRoute.newChat(authUser: workspace.activeAuthUserIndex).canonicalURL
     }
 }
 
-// MARK: - LiteGeminiApp
+// MARK: - Entry Point
 
 @main
+@MainActor
+enum LiteGeminiMain {
+    static func main() {
+        if LiveSmokeRunner.shouldInterceptLaunch(
+            arguments: CommandLine.arguments,
+            environment: ProcessInfo.processInfo.environment
+        ) {
+            LiveSmokeRunner.runAndExit(
+                arguments: CommandLine.arguments,
+                environment: ProcessInfo.processInfo.environment
+            )
+        } else {
+            LiteGeminiApp.main()
+        }
+    }
+}
+
+// MARK: - LiteGeminiApp
+
 struct LiteGeminiApp: App {
 
     // Persist lifecycle across window hide/reopen transitions.
@@ -281,12 +301,12 @@ struct LiteGeminiApp: App {
                 QuitCommand()
             }
 
-            // Cmd+Shift+N: start a fresh chat in whichever interface mode is active.
+            // File menu: New Chat (normal) & New Temporary Chat.
             CommandGroup(replacing: .newItem) {
-                Button("New Chat") {
-                    appCoordinator.handoffCoordinator.requestNewChat()
-                }
-                .keyboardShortcut("n", modifiers: [.command, .shift])
+                NewChatMenuCommands(
+                    handoffCoordinator: appCoordinator.handoffCoordinator,
+                    onFocusMainComposer: { appCoordinator.focusMainComposer() }
+                )
             }
 
             // Cmd+W: close settings window when focused; hide app when main window is focused.
@@ -337,6 +357,39 @@ struct LiteGeminiApp: App {
 }
 
 // MARK: - Menu Commands
+
+/// File-menu items for starting a normal or temporary chat without hijacking remapped global shortcuts.
+private struct NewChatMenuCommands: View {
+    @ObservedObject private var settings = SettingsManager.shared
+    let handoffCoordinator: InterfaceModeHandoffCoordinator
+    let onFocusMainComposer: () -> Void
+
+    var body: some View {
+        if settings.newChatHotKey == .newChatDefaultHotKey {
+            Button("New Chat") {
+                handoffCoordinator.requestNewChat(temporaryOverride: false)
+                if settings.isNativeUIActive {
+                    onFocusMainComposer()
+                }
+            }
+            .keyboardShortcut("n", modifiers: [.command, .shift])
+        } else {
+            Button("New Chat") {
+                handoffCoordinator.requestNewChat(temporaryOverride: false)
+                if settings.isNativeUIActive {
+                    onFocusMainComposer()
+                }
+            }
+        }
+
+        Button("New Temporary Chat") {
+            handoffCoordinator.requestNewChat(temporaryOverride: true)
+            if settings.isNativeUIActive {
+                onFocusMainComposer()
+            }
+        }
+    }
+}
 
 /// View-menu items for switching between Native Liquid Glass and Classic Web Mode (`⌘⇧M`).
 private struct InterfaceModeCommands: View {

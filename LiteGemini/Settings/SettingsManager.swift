@@ -4,7 +4,7 @@ import Carbon
 import ServiceManagement
 
 /// Custom global hotkey, stores Carbon keyCode and modifiers
-nonisolated struct CustomHotKey: Codable, Equatable, Sendable {
+nonisolated struct CustomHotKey: Codable, Equatable, Hashable, Sendable {
     /// Carbon virtual key code
     var keyCode: UInt32
     /// Carbon modifier mask (controlKey / optionKey / cmdKey / shiftKey)
@@ -34,20 +34,25 @@ nonisolated struct CustomHotKey: Codable, Equatable, Sendable {
         modifiers: UInt32(optionKey | shiftKey)
     )
 
-    /// Validation: requires at least one modifier key + one regular key
+    /// Validation: requires at least one modifier key + a valid virtual key code (`kVK_ANSI_A == 0` is valid!)
     var isValid: Bool {
-        return modifiers != 0 && keyCode != 0
+        return modifiers != 0 && keyCode <= 0x7F
+    }
+
+    /// Discrete keycap tokens for this shortcut (e.g. `["⌘", "⇧", "N"]`).
+    var keyTokens: [String] {
+        var tokens: [String] = []
+        if modifiers & UInt32(controlKey) != 0 { tokens.append("⌃") }
+        if modifiers & UInt32(optionKey) != 0  { tokens.append("⌥") }
+        if modifiers & UInt32(shiftKey) != 0   { tokens.append("⇧") }
+        if modifiers & UInt32(cmdKey) != 0     { tokens.append("⌘") }
+        tokens.append(Self.keyName(for: keyCode))
+        return tokens
     }
 
     /// Convert keyCode + modifiers to a human-readable string, e.g. "⌃`"
     var displayName: String {
-        var parts: [String] = []
-        if modifiers & UInt32(controlKey) != 0 { parts.append("⌃") }
-        if modifiers & UInt32(optionKey) != 0  { parts.append("⌥") }
-        if modifiers & UInt32(shiftKey) != 0   { parts.append("⇧") }
-        if modifiers & UInt32(cmdKey) != 0     { parts.append("⌘") }
-        parts.append(Self.keyName(for: keyCode))
-        return parts.joined()
+        keyTokens.joined()
     }
 
     /// Map Carbon keyCode to a human-readable key name
@@ -199,6 +204,110 @@ nonisolated enum InterfaceMode: String, CaseIterable, Codable, Sendable, Identif
     var id: String { rawValue }
 }
 
+/// Identifies each global shortcut slot along with its persistence key, default shortcut,
+/// Carbon hotkey ID, and UI-mode requirement.
+nonisolated enum HotKeySlot: String, CaseIterable, Identifiable, Sendable {
+    case showHideWindow
+    case newChat
+    case newTemporaryChat
+    case quickNewChat
+    case quickNewTemporaryChat
+    case quickRecentChat
+
+    var id: String { rawValue }
+
+    var localizedTitle: String {
+        switch self {
+        case .showHideWindow:
+            return String(localized: "Show/Hide Window")
+        case .newChat:
+            return String(localized: "New Chat")
+        case .newTemporaryChat:
+            return String(localized: "New Temporary Chat")
+        case .quickNewChat:
+            return String(localized: "New Quick Chat")
+        case .quickNewTemporaryChat:
+            return String(localized: "New Temporary Quick Chat")
+        case .quickRecentChat:
+            return String(localized: "Recent Quick Chat")
+        }
+    }
+
+    var storageKey: String {
+        switch self {
+        case .showHideWindow:
+            return "customHotKey"
+        case .newChat:
+            return "newChatHotKey"
+        case .newTemporaryChat:
+            return "newTemporaryChatHotKey"
+        case .quickNewChat:
+            return "quickNewHotKey"
+        case .quickNewTemporaryChat:
+            return "quickNewTemporaryHotKey"
+        case .quickRecentChat:
+            return "quickRecentHotKey"
+        }
+    }
+
+    var defaultHotKey: CustomHotKey? {
+        switch self {
+        case .showHideWindow:
+            return .defaultHotKey
+        case .newChat:
+            return .newChatDefaultHotKey
+        case .newTemporaryChat:
+            return nil
+        case .quickNewChat:
+            return .quickNewDefaultHotKey
+        case .quickNewTemporaryChat:
+            return nil
+        case .quickRecentChat:
+            return .quickRecentDefaultHotKey
+        }
+    }
+
+    var carbonID: UInt32 {
+        switch self {
+        case .showHideWindow:
+            return 1
+        case .newChat:
+            return 2
+        case .quickNewChat:
+            return 3
+        case .quickRecentChat:
+            return 4
+        case .newTemporaryChat:
+            return 5
+        case .quickNewTemporaryChat:
+            return 6
+        }
+    }
+
+    var requiresNativeUI: Bool {
+        switch self {
+        case .showHideWindow, .newChat, .newTemporaryChat:
+            return false
+        case .quickNewChat, .quickNewTemporaryChat, .quickRecentChat:
+            return true
+        }
+    }
+
+    /// Priority order used when deduplicating colliding shortcuts on launch.
+    static let bootDeduplicationOrder: [HotKeySlot] = [
+        .showHideWindow,
+        .quickNewChat,
+        .quickRecentChat,
+        .newChat,
+        .quickNewTemporaryChat,
+        .newTemporaryChat,
+    ]
+
+    static func from(carbonID: UInt32) -> HotKeySlot? {
+        allCases.first { $0.carbonID == carbonID }
+    }
+}
+
 /// App settings manager using UserDefaults + @Published for persistence and reactive binding.
 /// All configurable parameters are centrally managed and referenced by other modules.
 class SettingsManager: ObservableObject {
@@ -216,10 +325,6 @@ class SettingsManager: ObservableObject {
         ]
         static let launchAtLogin = false
         static let alwaysOnTop = false
-        static let customHotKey: CustomHotKey? = CustomHotKey.defaultHotKey
-        static let newChatHotKey: CustomHotKey? = CustomHotKey.newChatDefaultHotKey
-        static let quickNewHotKey: CustomHotKey? = CustomHotKey.quickNewDefaultHotKey
-        static let quickRecentHotKey: CustomHotKey? = CustomHotKey.quickRecentDefaultHotKey
         static let windowAnimation = true
         static let defaultTemporaryChat = false
         static let quickModeTemporaryChat = false
@@ -234,10 +339,6 @@ class SettingsManager: ObservableObject {
         static let userAgent = "customUserAgent"
         static let launchAtLogin = "launchAtLogin"
         static let alwaysOnTop = "alwaysOnTop"
-        static let customHotKey = "customHotKey"
-        static let newChatHotKey = "newChatHotKey"
-        static let quickNewHotKey = "quickNewHotKey"
-        static let quickRecentHotKey = "quickRecentHotKey"
         static let legacyHotKeyPreset = "hotKeyPreset"
         static let language = "appLanguage"
         static let windowAnimation = "windowAnimation"
@@ -285,61 +386,32 @@ class SettingsManager: ObservableObject {
 
     /// Custom global hotkey (nil means disabled)
     @Published var customHotKey: CustomHotKey? {
-        didSet {
-            if let hotKey = customHotKey {
-                if let data = try? JSONEncoder().encode(hotKey) {
-                    UserDefaults.standard.set(data, forKey: Keys.customHotKey)
-                }
-            } else {
-                // Store empty Data to mark "cleared", distinct from "never set"
-                UserDefaults.standard.set(Data(), forKey: Keys.customHotKey)
-            }
-            HotKeyManager.shared.reRegister()
-        }
+        didSet { didUpdateHotKey(customHotKey, for: .showHideWindow) }
     }
 
-    /// New-chat global hotkey (nil means disabled)
+    /// New normal (non-temporary) chat global hotkey (nil means disabled)
     @Published var newChatHotKey: CustomHotKey? {
-        didSet {
-            if let hotKey = newChatHotKey {
-                if let data = try? JSONEncoder().encode(hotKey) {
-                    UserDefaults.standard.set(data, forKey: Keys.newChatHotKey)
-                }
-            } else {
-                UserDefaults.standard.set(Data(), forKey: Keys.newChatHotKey)
-            }
-            HotKeyManager.shared.reRegister()
-        }
+        didSet { didUpdateHotKey(newChatHotKey, for: .newChat) }
     }
 
-    /// Quick Mode new-chat global hotkey (default `⌥Space`; nil means disabled)
+    /// New temporary chat global hotkey (default `nil`; nil means disabled)
+    @Published var newTemporaryChatHotKey: CustomHotKey? {
+        didSet { didUpdateHotKey(newTemporaryChatHotKey, for: .newTemporaryChat) }
+    }
+
+    /// Quick Mode new normal (non-temporary) chat global hotkey (default `⌥Space`; nil means disabled)
     @Published var quickNewHotKey: CustomHotKey? {
-        didSet {
-            if let hotKey = quickNewHotKey {
-                if let data = try? JSONEncoder().encode(hotKey) {
-                    UserDefaults.standard.set(data, forKey: Keys.quickNewHotKey)
-                }
-            } else {
-                // Store empty Data to mark "cleared", distinct from "never set"
-                UserDefaults.standard.set(Data(), forKey: Keys.quickNewHotKey)
-            }
-            HotKeyManager.shared.reRegister()
-        }
+        didSet { didUpdateHotKey(quickNewHotKey, for: .quickNewChat) }
+    }
+
+    /// Quick Mode new temporary chat global hotkey (default `nil`; nil means disabled)
+    @Published var quickNewTemporaryHotKey: CustomHotKey? {
+        didSet { didUpdateHotKey(quickNewTemporaryHotKey, for: .quickNewTemporaryChat) }
     }
 
     /// Quick Mode recent-chat global hotkey (default `⌥⇧Space`; nil means disabled)
     @Published var quickRecentHotKey: CustomHotKey? {
-        didSet {
-            if let hotKey = quickRecentHotKey {
-                if let data = try? JSONEncoder().encode(hotKey) {
-                    UserDefaults.standard.set(data, forKey: Keys.quickRecentHotKey)
-                }
-            } else {
-                // Store empty Data to mark "cleared", distinct from "never set"
-                UserDefaults.standard.set(Data(), forKey: Keys.quickRecentHotKey)
-            }
-            HotKeyManager.shared.reRegister()
-        }
+        didSet { didUpdateHotKey(quickRecentHotKey, for: .quickRecentChat) }
     }
 
     /// App language override
@@ -419,27 +491,42 @@ class SettingsManager: ObservableObject {
         self.alwaysOnTop = defaults.bool(forKey: Keys.alwaysOnTop)
         self.keepRunningInBackground = defaults.bool(forKey: Keys.keepRunningInBackground)
 
-        // Read custom hotkey (prefer new format, fallback to legacy preset format)
-        if let data = defaults.data(forKey: Keys.customHotKey) {
-            if data.isEmpty {
-                // Empty Data means user has explicitly cleared the hotkey
-                self.customHotKey = nil
-            } else if let hotKey = try? JSONDecoder().decode(CustomHotKey.self, from: data) {
-                self.customHotKey = hotKey
-            } else {
-                self.customHotKey = Defaults.customHotKey
+        // Load all shortcut slots into a local map first so startup deduplication never triggers
+        // `@Published didSet` -> `HotKeyManager.shared.reRegister()` -> `SettingsManager.shared` re-entrancy!
+        var loadedHotKeys: [HotKeySlot: CustomHotKey] = [:]
+        for slot in HotKeySlot.allCases {
+            if let hotKey = Self.loadHotKey(for: slot, from: defaults) {
+                loadedHotKeys[slot] = hotKey
             }
-        } else if let legacyRaw = defaults.string(forKey: Keys.legacyHotKeyPreset),
-                  let migrated = CustomHotKey.fromLegacyPreset(legacyRaw) {
-            // Migrate legacy preset format
-            self.customHotKey = migrated
-            if let data = try? JSONEncoder().encode(migrated) {
-                defaults.set(data, forKey: Keys.customHotKey)
-            }
-            defaults.removeObject(forKey: Keys.legacyHotKeyPreset)
-        } else {
-            self.customHotKey = Defaults.customHotKey
         }
+
+        // Heal legacy v1 `newChatHotKey == ⌥Space` colliding with v2's `quickNewHotKey == ⌥Space`.
+        if let newHK = loadedHotKeys[.newChat],
+           let quickHK = loadedHotKeys[.quickNewChat],
+           newHK == quickHK {
+            let fallback = HotKeySlot.newChat.defaultHotKey
+            let usedByOthers = Set(loadedHotKeys.filter { $0.key != .newChat }.values)
+            let resolved = fallback.flatMap { usedByOthers.contains($0) ? nil : $0 }
+            loadedHotKeys[.newChat] = resolved
+            Self.persistHotKey(resolved, for: .newChat, in: defaults)
+        }
+
+        // Deduplicate any remaining collisions across all slots on boot.
+        var seenBootHotKeys: Set<CustomHotKey> = []
+        for slot in HotKeySlot.bootDeduplicationOrder {
+            guard let hk = loadedHotKeys[slot] else { continue }
+            if !seenBootHotKeys.insert(hk).inserted {
+                loadedHotKeys[slot] = nil
+                Self.persistHotKey(nil, for: slot, in: defaults)
+            }
+        }
+
+        self.customHotKey = loadedHotKeys[.showHideWindow]
+        self.newChatHotKey = loadedHotKeys[.newChat]
+        self.newTemporaryChatHotKey = loadedHotKeys[.newTemporaryChat]
+        self.quickNewHotKey = loadedHotKeys[.quickNewChat]
+        self.quickNewTemporaryHotKey = loadedHotKeys[.quickNewTemporaryChat]
+        self.quickRecentHotKey = loadedHotKeys[.quickRecentChat]
 
         if let langRaw = defaults.string(forKey: Keys.language),
            let lang = AppLanguage(rawValue: langRaw) {
@@ -448,78 +535,95 @@ class SettingsManager: ObservableObject {
             self.language = .system
         }
 
-        // Read new-chat hotkey
-        if let data = defaults.data(forKey: Keys.newChatHotKey) {
-            if data.isEmpty {
-                self.newChatHotKey = nil
-            } else if let hotKey = try? JSONDecoder().decode(CustomHotKey.self, from: data) {
-                self.newChatHotKey = hotKey
-            } else {
-                self.newChatHotKey = Defaults.newChatHotKey
-            }
-        } else {
-            self.newChatHotKey = Defaults.newChatHotKey
-        }
-
-        // Read Quick Mode new-chat hotkey
-        if let data = defaults.data(forKey: Keys.quickNewHotKey) {
-            if data.isEmpty {
-                self.quickNewHotKey = nil
-            } else if let hotKey = try? JSONDecoder().decode(CustomHotKey.self, from: data) {
-                self.quickNewHotKey = hotKey
-            } else {
-                self.quickNewHotKey = Defaults.quickNewHotKey
-            }
-        } else {
-            self.quickNewHotKey = Defaults.quickNewHotKey
-        }
-
-        // Read Quick Mode recent-chat hotkey
-        if let data = defaults.data(forKey: Keys.quickRecentHotKey) {
-            if data.isEmpty {
-                self.quickRecentHotKey = nil
-            } else if let hotKey = try? JSONDecoder().decode(CustomHotKey.self, from: data) {
-                self.quickRecentHotKey = hotKey
-            } else {
-                self.quickRecentHotKey = Defaults.quickRecentHotKey
-            }
-        } else {
-            self.quickRecentHotKey = Defaults.quickRecentHotKey
-        }
-
-        // windowAnimation defaults to true; only read if user has explicitly set it
-        if defaults.object(forKey: Keys.windowAnimation) != nil {
-            self.windowAnimation = defaults.bool(forKey: Keys.windowAnimation)
-        } else {
-            self.windowAnimation = Defaults.windowAnimation
-        }
-
-        // defaultTemporaryChat defaults to false; only read if user has explicitly set it
-        if defaults.object(forKey: Keys.defaultTemporaryChat) != nil {
-            self.defaultTemporaryChat = defaults.bool(forKey: Keys.defaultTemporaryChat)
-        } else {
-            self.defaultTemporaryChat = Defaults.defaultTemporaryChat
-        }
-
-        // quickModeTemporaryChat defaults to false; persisted independently from main window
-        if defaults.object(forKey: Keys.quickModeTemporaryChat) != nil {
-            self.quickModeTemporaryChat = defaults.bool(forKey: Keys.quickModeTemporaryChat)
-        } else {
-            self.quickModeTemporaryChat = Defaults.quickModeTemporaryChat
-        }
-
-        // enableNativeUI defaults to true starting in v2.0
-        if defaults.object(forKey: Keys.enableNativeUI) != nil {
-            self.enableNativeUI = defaults.bool(forKey: Keys.enableNativeUI)
-        } else {
-            self.enableNativeUI = Defaults.enableNativeUI
-        }
+        self.windowAnimation = Self.loadBool(from: defaults, key: Keys.windowAnimation, defaultValue: Defaults.windowAnimation)
+        self.defaultTemporaryChat = Self.loadBool(from: defaults, key: Keys.defaultTemporaryChat, defaultValue: Defaults.defaultTemporaryChat)
+        self.quickModeTemporaryChat = Self.loadBool(from: defaults, key: Keys.quickModeTemporaryChat, defaultValue: Defaults.quickModeTemporaryChat)
+        self.enableNativeUI = Self.loadBool(from: defaults, key: Keys.enableNativeUI, defaultValue: Defaults.enableNativeUI)
 
         if let modeRaw = defaults.string(forKey: Keys.interfaceMode),
            let mode = InterfaceMode(rawValue: modeRaw) {
             self.interfaceMode = mode
         } else {
             self.interfaceMode = Defaults.interfaceMode
+        }
+    }
+
+    // MARK: - HotKey Conflict Detection & Persistence Helpers
+
+    /// Returns the currently configured shortcut for `slot`.
+    func hotKey(for slot: HotKeySlot) -> CustomHotKey? {
+        self[keyPath: Self.hotKeyKeyPath(for: slot)]
+    }
+
+    /// Returns the first other `HotKeySlot` that already uses `candidate`, or `nil` if unique.
+    func conflictingSlot(for candidate: CustomHotKey, excluding slot: HotKeySlot) -> HotKeySlot? {
+        HotKeySlot.allCases.first { other in
+            other != slot && hotKey(for: other) == candidate
+        }
+    }
+
+    private func didUpdateHotKey(_ hotKey: CustomHotKey?, for slot: HotKeySlot) {
+        Self.persistHotKey(hotKey, for: slot)
+        HotKeyManager.shared.reRegister()
+    }
+
+    private static func hotKeyKeyPath(for slot: HotKeySlot) -> ReferenceWritableKeyPath<SettingsManager, CustomHotKey?> {
+        switch slot {
+        case .showHideWindow:
+            return \.customHotKey
+        case .newChat:
+            return \.newChatHotKey
+        case .newTemporaryChat:
+            return \.newTemporaryChatHotKey
+        case .quickNewChat:
+            return \.quickNewHotKey
+        case .quickNewTemporaryChat:
+            return \.quickNewTemporaryHotKey
+        case .quickRecentChat:
+            return \.quickRecentHotKey
+        }
+    }
+
+    private static func loadBool(
+        from defaults: UserDefaults,
+        key: String,
+        defaultValue: Bool
+    ) -> Bool {
+        defaults.object(forKey: key) != nil ? defaults.bool(forKey: key) : defaultValue
+    }
+
+    private static func loadHotKey(
+        for slot: HotKeySlot,
+        from defaults: UserDefaults
+    ) -> CustomHotKey? {
+        if let data = defaults.data(forKey: slot.storageKey) {
+            if data.isEmpty {
+                return nil
+            }
+            return (try? JSONDecoder().decode(CustomHotKey.self, from: data)) ?? slot.defaultHotKey
+        }
+        if slot == .showHideWindow,
+           let legacyRaw = defaults.string(forKey: Keys.legacyHotKeyPreset),
+           let migrated = CustomHotKey.fromLegacyPreset(legacyRaw) {
+            persistHotKey(migrated, for: slot, in: defaults)
+            defaults.removeObject(forKey: Keys.legacyHotKeyPreset)
+            return migrated
+        }
+        return slot.defaultHotKey
+    }
+
+    private static func persistHotKey(
+        _ hotKey: CustomHotKey?,
+        for slot: HotKeySlot,
+        in defaults: UserDefaults = .standard
+    ) {
+        if let hotKey {
+            if let data = try? JSONEncoder().encode(hotKey) {
+                defaults.set(data, forKey: slot.storageKey)
+            }
+        } else {
+            // Store empty Data to mark "cleared", distinct from "never set".
+            defaults.set(Data(), forKey: slot.storageKey)
         }
     }
 

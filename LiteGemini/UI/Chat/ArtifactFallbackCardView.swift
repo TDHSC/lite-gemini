@@ -151,18 +151,11 @@ struct ArtifactFallbackCardView: View {
 
     private func deepResearchProgressBody(progress: DeepResearchProgress) -> some View {
         HStack(spacing: 12) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(LiquidGlassColors.sendButtonBlue.opacity(0.14))
-                ProgressView()
-                    .controlSize(.small)
-                    .scaleEffect(0.85)
-            }
-            .frame(width: 32, height: 32)
+            ArtifactIconBadgeView(systemName: iconName, isLoading: true)
 
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
-                    kindBadge(label: String(localized: "Deep Research"))
+                    ArtifactKindPillBadgeView(label: String(localized: "Deep Research"))
                     if let sourceCount = progress.browsedSourceCount, sourceCount > 0 {
                         Text("\(sourceCount) sources")
                             .font(.system(size: 10.5, weight: .medium))
@@ -205,28 +198,11 @@ struct ArtifactFallbackCardView: View {
     // MARK: - Subviews
 
     private var iconBadge: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .fill(LiquidGlassColors.sendButtonBlue.opacity(0.14))
-
-            Image(systemName: iconName)
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(LiquidGlassColors.sendButtonBlue)
-        }
-        .frame(width: 32, height: 32)
-        .accessibilityHidden(true)
+        ArtifactIconBadgeView(systemName: iconName)
     }
 
     private func kindBadge(label: String) -> some View {
-        Text(label)
-            .font(.system(size: 10.5, weight: .semibold))
-            .foregroundStyle(LiquidGlassColors.sendButtonBlue)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 1.5)
-            .background(
-                Capsule(style: .continuous)
-                    .fill(LiquidGlassColors.sendButtonBlue.opacity(0.12))
-            )
+        ArtifactKindPillBadgeView(label: label)
     }
 
     private var metadataColumn: some View {
@@ -486,11 +462,11 @@ struct InlineVisualizationCardView: View {
 
     private var streamingProgressBody: some View {
         HStack(alignment: .center, spacing: 12) {
-            iconBadge(isLoading: true)
+            ArtifactIconBadgeView(systemName: "chart.xyaxis.line", isLoading: true)
 
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
-                    pillBadge(label: String(localized: "Generating Visualization…"))
+                    ArtifactKindPillBadgeView(label: String(localized: "Generating Visualization…"))
                 }
 
                 Text(resolvedTitle)
@@ -523,11 +499,11 @@ struct InlineVisualizationCardView: View {
 
     private var summaryFallbackBody: some View {
         HStack(alignment: .center, spacing: 12) {
-            iconBadge(isLoading: false)
+            ArtifactIconBadgeView(systemName: "chart.xyaxis.line", isLoading: false)
 
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
-                    pillBadge(label: String(localized: "Interactive Visualization"))
+                    ArtifactKindPillBadgeView(label: String(localized: "Interactive Visualization"))
                 }
 
                 Text(resolvedTitle)
@@ -566,10 +542,18 @@ struct InlineVisualizationCardView: View {
             tint: LiquidGlassColors.clearCardTint
         )
     }
+}
 
-    // MARK: - Badges
+// MARK: - Shared Artifact Badges
 
-    private func iconBadge(isLoading: Bool) -> some View {
+/// Shared `32×32` rounded-`9pt` tinted icon/spinner badge used across Canvas, Deep Research,
+/// inline visualization, and inline image placeholder cards.
+struct ArtifactIconBadgeView: View {
+
+    let systemName: String
+    var isLoading: Bool = false
+
+    var body: some View {
         ZStack {
             RoundedRectangle(cornerRadius: 9, style: .continuous)
                 .fill(LiquidGlassColors.sendButtonBlue.opacity(0.14))
@@ -579,7 +563,7 @@ struct InlineVisualizationCardView: View {
                     .controlSize(.small)
                     .scaleEffect(0.84)
             } else {
-                Image(systemName: "chart.xyaxis.line")
+                Image(systemName: systemName)
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(LiquidGlassColors.sendButtonBlue)
             }
@@ -587,8 +571,14 @@ struct InlineVisualizationCardView: View {
         .frame(width: 32, height: 32)
         .accessibilityHidden(true)
     }
+}
 
-    private func pillBadge(label: String) -> some View {
+/// Shared tinted category capsule badge used across Canvas, Deep Research, and visualization cards.
+struct ArtifactKindPillBadgeView: View {
+
+    let label: String
+
+    var body: some View {
         Text(label)
             .font(.system(size: 10.5, weight: .semibold))
             .foregroundStyle(LiquidGlassColors.sendButtonBlue)

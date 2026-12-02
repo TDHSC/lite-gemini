@@ -385,7 +385,7 @@ struct ConversationSearchModalView: View {
                                 )
                         }
 
-                        Text(Self.formattedRelativeDate(item.updatedAt))
+                        Text(RelativeTimestampFormatter.string(for: item.updatedAt))
                             .font(.system(size: 11).monospacedDigit())
                             .foregroundStyle(.tertiary)
                             .fixedSize()
@@ -508,20 +508,7 @@ struct ConversationSearchModalView: View {
         return true
     }
 
-    // MARK: - Formatting & Highlighting
-
-    private static let relativeDateFormatter: RelativeDateTimeFormatter = {
-        let formatter = RelativeDateTimeFormatter()
-        formatter.unitsStyle = .abbreviated
-        return formatter
-    }()
-
-    private static func formattedRelativeDate(_ date: Date, relativeTo now: Date = Date()) -> String {
-        if abs(now.timeIntervalSince(date)) < 60 {
-            return String(localized: "Now")
-        }
-        return relativeDateFormatter.localizedString(for: date, relativeTo: now)
-    }
+    // MARK: - Highlighting
 
     private static func highlightedText(
         _ source: String,

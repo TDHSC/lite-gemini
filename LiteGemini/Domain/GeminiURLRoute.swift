@@ -122,27 +122,31 @@ nonisolated enum GeminiURLRoute: Equatable, Hashable, Sendable {
         }
     }
 
-    /// Builds the canonical `https://gemini.google.com/...` URL preserving `?authuser=N` when set.
+    /// Builds the canonical `https://gemini.google.com/...` URL using `/u/<N>/...` multi-login
+    /// path routing when `authUser` is specified (matching Gemini Web's OneGoogle Bar & router).
     var canonicalURL: URL {
         var components = URLComponents()
         components.scheme = "https"
         components.host = Self.canonicalHost
 
-        switch self {
-        case .newChat:
-            components.path = "/app"
-        case .conversation(let id, _):
-            components.path = "/app/\(id)"
-        case .gem(let gemId, let conversationId, _):
-            if let conversationId, !conversationId.isEmpty {
-                components.path = "/gem/\(gemId)/\(conversationId)"
-            } else {
-                components.path = "/gem/\(gemId)"
-            }
+        let accountPrefix: String
+        if let authUser, authUser >= 0 {
+            accountPrefix = "/u/\(authUser)"
+        } else {
+            accountPrefix = ""
         }
 
-        if let authUser, authUser >= 0 {
-            components.queryItems = [URLQueryItem(name: "authuser", value: String(authUser))]
+        switch self {
+        case .newChat:
+            components.path = "\(accountPrefix)/app"
+        case .conversation(let id, _):
+            components.path = "\(accountPrefix)/app/\(id)"
+        case .gem(let gemId, let conversationId, _):
+            if let conversationId, !conversationId.isEmpty {
+                components.path = "\(accountPrefix)/gem/\(gemId)/\(conversationId)"
+            } else {
+                components.path = "\(accountPrefix)/gem/\(gemId)"
+            }
         }
 
         // All components are static valid scheme/host/path values, so url construction cannot fail.

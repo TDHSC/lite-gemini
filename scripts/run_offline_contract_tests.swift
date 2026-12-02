@@ -1002,6 +1002,286 @@ struct OfflineContractTestRunner {
             try expectEqual(rpcCards[0].id, "im_eb10dabc59e717af")
             try expectEqual(rpcCards[0].isInlineVisualization, true)
             try expectEqual(rpcCards[0].supportsLiveWebPreview, true)
+
+            // Test `AccountRegistry` non-destructive multi-account switching, metadata enrichment & persistence
+            let suiteName = "io.github.tdhsc.LiteGemini.tests.\(UUID().uuidString)"
+            let testDefaults = try unwrap(UserDefaults(suiteName: suiteName), "Expected isolated UserDefaults suite")
+            defer { testDefaults.removePersistentDomain(forName: suiteName) }
+
+            let registry = AccountRegistry(defaults: testDefaults)
+            let acc0 = AccountScope(email: "teddyhoosc@gmail.com", gaiaId: "1001", displayName: "Teddy", authUserIndex: 0)
+            let acc1 = AccountScope(email: "teddie.hoosc@gmail.com", gaiaId: "1002", displayName: "Teddy H", authUserIndex: 1)
+
+            // 1. Record account 0, then switch to account 1: BOTH must remain in `accounts`!
+            _ = registry.recordSignedIn(active: acc0)
+            let stateAfter1 = registry.recordSignedIn(active: acc1)
+            try expectEqual(stateAfter1.availableAccounts.count, 2)
+            try expectEqual(registry.lastActiveAuthUserIndex, 1)
+            try expectEqual(registry.defaultHomeURL.absoluteString, "https://gemini.google.com/u/1/app")
+
+            // 2. Switch back to account 0 (even with an early partial boot snapshot missing email):
+            //    account 1 must NEVER disappear, and account 0's cached email/displayName must stay intact!
+            let partialBootAcc0 = AccountScope(email: "", gaiaId: "1001", displayName: nil, authUserIndex: 0)
+            let stateBackTo0 = registry.recordSignedIn(active: partialBootAcc0)
+            try expectEqual(stateBackTo0.availableAccounts.count, 2)
+            try expectEqual(stateBackTo0.activeAccount?.email, "teddyhoosc@gmail.com")
+            try expectEqual(registry.lastActiveAuthUserIndex, 0)
+            try expectEqual(registry.defaultHomeURL.absoluteString, "https://gemini.google.com/u/0/app")
+
+            // 3. Switch back to account 1 and verify cold-start persistence in a fresh AccountRegistry instance!
+            _ = registry.recordSignedIn(active: acc1)
+            let reloadedRegistry = AccountRegistry(defaults: testDefaults)
+            try expectEqual(reloadedRegistry.accounts.count, 2)
+            try expectEqual(reloadedRegistry.lastActiveAuthUserIndex, 1)
+            try expectEqual(reloadedRegistry.preferredActiveAccount?.email, "teddie.hoosc@gmail.com")
+        }
+
+        runTest("ComposerNSTextView IME marked-text placeholder lifecycle & unmarkText reentrancy") {
+            final class RecordingDelegate: NSObject, NSTextViewDelegate {
+                var committedText: String = ""
+                var textDidChangeEvents: [String] = []
+                var placeholderVisibleSnapshots: [Bool] = []
+                var hasMarkedText: Bool = false
+
+                func textDidChange(_ notification: Notification) {
+                    guard let tv = notification.object as? ComposerNSTextView else { return }
+                    committedText = tv.string
+                    hasMarkedText = tv.hasVisibleMarkedText
+                    textDidChangeEvents.append(tv.string)
+                    placeholderVisibleSnapshots.append(committedText.isEmpty && !hasMarkedText)
+                }
+            }
+
+            let textStorage = NSTextStorage()
+            let layoutManager = NSLayoutManager()
+            textStorage.addLayoutManager(layoutManager)
+            let textContainer = NSTextContainer(containerSize: NSSize(width: 400, height: CGFloat.greatestFiniteMagnitude))
+            layoutManager.addTextContainer(textContainer)
+            let tv = ComposerNSTextView(frame: NSRect(x: 0, y: 0, width: 400, height: 22), textContainer: textContainer)
+            let delegate = RecordingDelegate()
+            tv.delegate = delegate
+
+            var markedCallbacks: [Bool] = []
+            tv.onMarkedTextChanged = { hasMarked in
+                markedCallbacks.append(hasMarked)
+                delegate.hasMarkedText = hasMarked
+                delegate.placeholderVisibleSnapshots.append(delegate.committedText.isEmpty && !hasMarked)
+            }
+
+            // 1. Typing first pinyin letter hides placeholder immediately without mutating committed draft text.
+            tv.setMarkedText("s", selectedRange: NSRange(location: 1, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+            try expectEqual(tv.hasVisibleMarkedText, true, "Marked text must be visible after setMarkedText(\"s\")")
+            try expectEqual(delegate.committedText, "", "Committed draft text must remain empty during IME composition")
+            try expectEqual(delegate.textDidChangeEvents.count, 0)
+            try expectEqual(markedCallbacks, [true])
+            try expectEqual(delegate.committedText.isEmpty && !delegate.hasMarkedText, false, "Placeholder must be hidden while composing")
+
+            // 2. Extending pinyin emits marked-text update for wrap/height sync while keeping placeholder hidden.
+            tv.setMarkedText("shijie", selectedRange: NSRange(location: 6, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+            try expectEqual(tv.hasVisibleMarkedText, true)
+            try expectEqual(markedCallbacks, [true, true])
+
+            // 3. Cancelling composition via Backspace/Esc (empty marked text) restores placeholder immediately.
+            tv.setMarkedText("", selectedRange: NSRange(location: 0, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+            try expectEqual(tv.hasVisibleMarkedText, false)
+            try expectEqual(delegate.committedText, "")
+            try expectEqual(markedCallbacks, [true, true, false])
+            try expectEqual(delegate.committedText.isEmpty && !delegate.hasMarkedText, true, "Placeholder must reappear after cancelling IME")
+
+            // 4. Composing then committing with insertText transitions without any placeholder flicker.
+            delegate.placeholderVisibleSnapshots.removeAll()
+            markedCallbacks.removeAll()
+            tv.setMarkedText("s", selectedRange: NSRange(location: 1, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+            tv.insertText("是", replacementRange: NSRange(location: NSNotFound, length: 0))
+            try expectEqual(tv.hasVisibleMarkedText, false)
+            try expectEqual(delegate.committedText, "是")
+            try expectEqual(markedCallbacks, [true, false])
+            try expect(!delegate.placeholderVisibleSnapshots.contains(true), "Placeholder must never flicker visible during IME commit")
+
+            // 5. Direct unmarkText() suppresses nested setMarkedText("") intermediate state (no placeholder flicker).
+            tv.string = ""
+            delegate.committedText = ""
+            delegate.hasMarkedText = false
+            delegate.placeholderVisibleSnapshots.removeAll()
+            markedCallbacks.removeAll()
+            tv.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+            tv.unmarkText()
+            try expectEqual(tv.hasVisibleMarkedText, false)
+            try expectEqual(delegate.committedText, "ni")
+            try expectEqual(markedCallbacks, [true, false])
+            try expect(!delegate.placeholderVisibleSnapshots.contains(true), "Placeholder must never flicker visible during unmarkText()")
+
+            // 6. Dead key (e.g. Option+E accent) hides placeholder as marked text.
+            tv.string = ""
+            delegate.committedText = ""
+            delegate.hasMarkedText = false
+            tv.setMarkedText("´", selectedRange: NSRange(location: 0, length: 1), replacementRange: NSRange(location: NSNotFound, length: 0))
+            try expectEqual(tv.hasVisibleMarkedText, true)
+            try expectEqual(delegate.committedText.isEmpty && !delegate.hasMarkedText, false)
+        }
+
+        runTest("ComposerFocusPolicy window activation auto-focus & non-stealing guards") {
+            let mainComposer = ComposerNSTextView(frame: .zero, textContainer: nil)
+            let btwComposer = ComposerNSTextView(frame: .zero, textContainer: nil)
+            let nonEditableTranscript = NSTextView()
+            nonEditableTranscript.isEditable = false
+            let editableField = NSTextField()
+            editableField.isEditable = true
+            let readOnlyLabel = NSTextField()
+            readOnlyLabel.isEditable = false
+
+            // Responder classification
+            try expectEqual(ComposerFocusPolicy.isAnotherEditableTextInput(mainComposer, excluding: mainComposer), false)
+            try expectEqual(ComposerFocusPolicy.isAnotherEditableTextInput(btwComposer, excluding: mainComposer), true)
+            try expectEqual(ComposerFocusPolicy.isAnotherEditableTextInput(nonEditableTranscript, excluding: mainComposer), false)
+            try expectEqual(ComposerFocusPolicy.isAnotherEditableTextInput(editableField, excluding: mainComposer), true)
+            try expectEqual(ComposerFocusPolicy.isAnotherEditableTextInput(readOnlyLabel, excluding: mainComposer), false)
+            try expectEqual(ComposerFocusPolicy.isAnotherEditableTextInput(nil, excluding: mainComposer), false)
+
+            // Auto-focus when window becomes key via hotkey or mouse
+            try expectEqual(
+                ComposerFocusPolicy.shouldFocus(
+                    isEditable: true,
+                    isHidden: false,
+                    isWindowMiniaturized: false,
+                    hasBlockingModalOrChild: false,
+                    hasDifferentActiveKeyWindow: false,
+                    forced: false,
+                    allowsAutoFocus: true,
+                    isWindowVisible: true,
+                    isWindowKey: true,
+                    firstResponderIsAnotherEditableInput: false
+                ),
+                true,
+                "Visible key window with no competing editable input should auto-focus composer"
+            )
+
+            // Must not steal focus when Search modal / Btw disables auto-focus
+            try expectEqual(
+                ComposerFocusPolicy.shouldFocus(
+                    isEditable: true,
+                    isHidden: false,
+                    isWindowMiniaturized: false,
+                    hasBlockingModalOrChild: false,
+                    hasDifferentActiveKeyWindow: false,
+                    forced: false,
+                    allowsAutoFocus: false,
+                    isWindowVisible: true,
+                    isWindowKey: true,
+                    firstResponderIsAnotherEditableInput: false
+                ),
+                false,
+                "Auto-focus must yield when allowsAutoFocus is false"
+            )
+
+            // Must not steal focus from another editable text input
+            try expectEqual(
+                ComposerFocusPolicy.shouldFocus(
+                    isEditable: true,
+                    isHidden: false,
+                    isWindowMiniaturized: false,
+                    hasBlockingModalOrChild: false,
+                    hasDifferentActiveKeyWindow: false,
+                    forced: false,
+                    allowsAutoFocus: true,
+                    isWindowVisible: true,
+                    isWindowKey: true,
+                    firstResponderIsAnotherEditableInput: true
+                ),
+                false,
+                "Auto-focus must not steal focus from another editable text input"
+            )
+
+            // Must not focus while a sheet/popover/Settings window owns key focus
+            try expectEqual(
+                ComposerFocusPolicy.shouldFocus(
+                    isEditable: true,
+                    isHidden: false,
+                    isWindowMiniaturized: false,
+                    hasBlockingModalOrChild: true,
+                    hasDifferentActiveKeyWindow: false,
+                    forced: true,
+                    allowsAutoFocus: true,
+                    isWindowVisible: true,
+                    isWindowKey: true,
+                    firstResponderIsAnotherEditableInput: false
+                ),
+                false,
+                "Forced focus must yield to attached sheets and key child popovers"
+            )
+            try expectEqual(
+                ComposerFocusPolicy.shouldFocus(
+                    isEditable: true,
+                    isHidden: false,
+                    isWindowMiniaturized: false,
+                    hasBlockingModalOrChild: false,
+                    hasDifferentActiveKeyWindow: true,
+                    forced: true,
+                    allowsAutoFocus: true,
+                    isWindowVisible: true,
+                    isWindowKey: false,
+                    firstResponderIsAnotherEditableInput: false
+                ),
+                false,
+                "Must not focus background window while another window (e.g. Settings) is key"
+            )
+
+            // Forced focus pre-arms responder while window is opening (before isKeyWindow flips true)
+            try expectEqual(
+                ComposerFocusPolicy.shouldFocus(
+                    isEditable: true,
+                    isHidden: false,
+                    isWindowMiniaturized: false,
+                    hasBlockingModalOrChild: false,
+                    hasDifferentActiveKeyWindow: false,
+                    forced: true,
+                    allowsAutoFocus: true,
+                    isWindowVisible: true,
+                    isWindowKey: false,
+                    firstResponderIsAnotherEditableInput: false
+                ),
+                true,
+                "Explicit focus trigger should pre-arm responder during window open transition"
+            )
+        }
+
+        runTest("ConversationDOM regenerate selectors cover Luminous gem-popover, Islands & avoid Canvas redo") {
+            typealias DOM = GeminiBridgeSelectors.ConversationDOM
+
+            // Luminous `.cdk-overlay-popover` (`<gem-popover>`) inline menus live outside `.cdk-overlay-container`.
+            try expectEqual(
+                DOM.regenerateMenuOption.primary,
+                #".cdk-overlay-popover [data-test-id="regenerate-option"]"#
+            )
+            try expect(
+                DOM.regenerateMenuOption.all.contains(#"regenerate-button [data-test-id="regenerate-option"]"#),
+                "Expected regenerate-button inline popover fallback"
+            )
+            try expect(
+                DOM.regenerateMenuOption.all.contains(#".cdk-overlay-container [data-test-id="regenerate-option"]"#),
+                "Expected legacy .cdk-overlay-container fallback"
+            )
+            try expectEqual(DOM.overlayMenuItems.primary, ".cdk-overlay-popover gem-menu-item")
+
+            // Islands React turn & action-bar fallbacks (`data-testid` without hyphen).
+            try expect(
+                DOM.modelResponse.all.contains("[data-model-response-turn-id]"),
+                "Expected Islands model-response turn container fallback"
+            )
+            try expect(
+                DOM.regenerateButton.all.contains(#"[data-testid="response-regenerate-button"]"#),
+                "Expected Islands response-regenerate-button fallback"
+            )
+            try expect(
+                DOM.moreActionsButton.all.contains(#"[data-testid="response-more-button"]"#),
+                "Expected Islands response-more-button overflow fallback"
+            )
+
+            // `[data-test-id="redo-button"]` is Canvas/Draft Next Version, never Modify Response.
+            try expect(
+                !DOM.modifyResponseButton.all.contains { $0.contains("redo-button") },
+                "modifyResponseButton must never target Canvas/Draft redo-button"
+            )
         }
 
         print("Offline Contract Tests Summary: \(passedTests) passed, \(failedTests) failed.")

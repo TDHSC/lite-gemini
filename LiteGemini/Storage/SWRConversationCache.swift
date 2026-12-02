@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 import os
 
@@ -45,7 +44,7 @@ final class SWRConversationCache {
     // MARK: - Constants
 
     static let defaultMaxCachedConversations = 20
-    static let defaultClearDataNotificationName = Notification.Name("BrowsingDataCleared")
+    nonisolated static let defaultClearDataNotificationName: Notification.Name = .browsingDataCleared
 
     private static let logger = Logger(subsystem: "io.github.tdhsc.LiteGemini", category: "SWRConversationCache")
 
@@ -58,13 +57,20 @@ final class SWRConversationCache {
     /// Notification name that triggers a synchronous full wipe of `baseDirectory`.
     let clearDataNotificationName: Notification.Name
 
-    private let fileManager: FileManager
+    let fileManager: FileManager
+    let decoder: JSONDecoder
     private let notificationCenter: NotificationCenter
     private let encoder: JSONEncoder
-    private let decoder: JSONDecoder
     private var clearDataObserver: (any NSObjectProtocol)?
 
     // MARK: - Initialization
+
+    /// Returns a configured `JSONDecoder` matching the cache's on-disk date format.
+    nonisolated static func makeDecoder() -> JSONDecoder {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .secondsSince1970
+        return decoder
+    }
 
     /// Returns the default on-disk cache root: `~/Library/Application Support/LiteGemini/Cache/v2/`.
     nonisolated static func defaultBaseDirectory(fileManager: FileManager = .default) -> URL {
@@ -94,26 +100,13 @@ final class SWRConversationCache {
         encoder.outputFormatting = [.sortedKeys]
         self.encoder = encoder
 
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .secondsSince1970
-        self.decoder = decoder
+        self.decoder = Self.makeDecoder()
 
-        self.clearDataObserver = notificationCenter.addObserver(
+        self.clearDataObserver = notificationCenter.addMainActorObserver(
             forName: clearDataNotificationName,
-            object: nil,
-            queue: nil
-        ) { [weak self] _ in
-            if Thread.isMainThread {
-                MainActor.assumeIsolated {
-                    self?.clearAll()
-                }
-            } else {
-                DispatchQueue.main.sync {
-                    MainActor.assumeIsolated {
-                        self?.clearAll()
-                    }
-                }
-            }
+            object: nil
+        ) { [weak self] in
+            self?.clearAll()
         }
     }
 
@@ -353,15 +346,40 @@ final class SWRConversationCache {
             return trimmed
         }
 
-        let digest = SHA256.hash(data: Data(trimmed.utf8))
-        let hexAlphabet = Array("0123456789abcdef".utf8)
-        var bytes: [UInt8] = []
-        bytes.reserveCapacity(32)
-        for byte in digest.prefix(16) {
-            bytes.append(hexAlphabet[Int(byte >> 4)])
-            bytes.append(hexAlphabet[Int(byte & 0x0F)])
+        return "h_" + hexDigestPrefix(for: trimmed, byteCount: 16)
+    }
+
+    /// Computes a lowercase hexadecimal SHA-256 prefix of `byteCount` bytes for safe filename hashing.
+    nonisolated static func hexDigestPrefix(for input: String, byteCount: Int) -> String {
+        AccountScope.sha256HexPrefix(for: input, byteCount: byteCount)
+    }
+
+    /// Strips any leading `"c_"` wire prefix so local and cloud conversation IDs deduplicate consistently.
+    nonisolated static func normalizedConversationLookupKey(_ rawId: String) -> String {
+        let trimmed = rawId.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.hasPrefix("c_") ? String(trimmed.dropFirst(2)) : trimmed
+    }
+
+    // MARK: - Internal Path Helpers
+
+    nonisolated static func accountDirectory(in baseDirectory: URL, for accountScopeId: String?) -> URL? {
+        guard let validScopeId = validatedIdentifier(accountScopeId) else {
+            return nil
         }
-        return "h_" + String(decoding: bytes, as: UTF8.self)
+        let sanitized = sanitizeFilenameComponent(validScopeId)
+        return baseDirectory.appendingPathComponent(sanitized, isDirectory: true)
+    }
+
+    func accountDirectory(for accountScopeId: String?) -> URL? {
+        Self.accountDirectory(in: baseDirectory, for: accountScopeId)
+    }
+
+    nonisolated static func conversationsDirectory(in scopeDirectory: URL) -> URL {
+        scopeDirectory.appendingPathComponent("conversations", isDirectory: true)
+    }
+
+    func conversationsDirectory(in scopeDirectory: URL) -> URL {
+        Self.conversationsDirectory(in: scopeDirectory)
     }
 
     // MARK: - Private Helpers
@@ -376,18 +394,6 @@ final class SWRConversationCache {
 
     private nonisolated static func conversationFilename(for conversationId: String) -> String {
         "\(sanitizeFilenameComponent(conversationId)).json"
-    }
-
-    private func accountDirectory(for accountScopeId: String?) -> URL? {
-        guard let validScopeId = Self.validatedIdentifier(accountScopeId) else {
-            return nil
-        }
-        let sanitized = Self.sanitizeFilenameComponent(validScopeId)
-        return baseDirectory.appendingPathComponent(sanitized, isDirectory: true)
-    }
-
-    private func conversationsDirectory(in scopeDirectory: URL) -> URL {
-        scopeDirectory.appendingPathComponent("conversations", isDirectory: true)
     }
 
     private func indexURL(in scopeDirectory: URL) -> URL {

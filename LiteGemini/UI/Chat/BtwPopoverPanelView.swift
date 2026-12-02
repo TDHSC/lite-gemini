@@ -6,10 +6,10 @@ import SwiftUI
 /// Floating `360pt`-wide (up to `460pt`-tall) Liquid Glass side-question panel backed by an
 /// isolated ephemeral `BtwSessionStore`.
 ///
-/// Renders `Btw` responses using `MarkdownBlockListView` (preserving native SwiftMath equations
-/// and syntax-highlighted code blocks), displays staged quote chips, provides a compact CJK-safe
-/// bottom prompt input (`↩` submit, `⇧↩` newline, `⎋` dismiss), and supports summarizing takeaways
-/// back into the main conversation composer.
+/// Renders `Btw` responses using `MarkdownContentView` (preserving native SwiftMath equations
+/// and syntax-highlighted code blocks while stripping `lmdx` tags), displays staged quote chips,
+/// reuses `ComposerTextView` (`.btwCompact`) for CJK-safe bottom prompt input (`↩` submit,
+/// `⇧↩` newline, `⎋` dismiss), and supports summarizing takeaways back into the main composer.
 struct BtwPopoverPanelView: View {
 
     // MARK: - Layout Constants
@@ -23,6 +23,7 @@ struct BtwPopoverPanelView: View {
 
     @Bindable var store: BtwSessionStore
     let mainTurns: [ChatTurn]
+    var shouldAutoFocusOnWindowKey: () -> Bool = { true }
     var onSendNotesToMainChat: ((String) -> Void)? = nil
     var onClose: (() -> Void)? = nil
 
@@ -31,10 +32,10 @@ struct BtwPopoverPanelView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Namespace private var btwGlassNamespace
 
-    @State private var measuredInputHeight: CGFloat = BtwPromptTextView.singleLineHeight
+    @State private var measuredInputHeight: CGFloat = PromptEditorConfiguration.btwCompact.singleLineHeight
+    @State private var hasMarkedText: Bool = false
     @State private var isHoveringClear: Bool = false
     @State private var isHoveringSendNotes: Bool = false
-    @State private var isHoveringClose: Bool = false
     @State private var isHoveringSubmit: Bool = false
 
     private var canClear: Bool {
@@ -107,8 +108,8 @@ struct BtwPopoverPanelView: View {
             handleDismiss()
         }
         .onChange(of: store.inputText) { _, newValue in
-            if newValue.isEmpty {
-                measuredInputHeight = BtwPromptTextView.singleLineHeight
+            if newValue.isEmpty && !hasMarkedText {
+                measuredInputHeight = PromptEditorConfiguration.btwCompact.singleLineHeight
             }
         }
     }
@@ -213,28 +214,17 @@ struct BtwPopoverPanelView: View {
                     .help(String(localized: "Summarize takeaways into main composer"))
                     .accessibilityLabel(Text("Send to main chat"))
 
-                    Button {
-                        handleDismiss()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(Color.primary.opacity(isHoveringClose ? 0.96 : 0.68))
-                            .glassOrb(
-                                size: 24,
-                                variant: .clear,
-                                tint: isHoveringClose ? LiquidGlassColors.hoverHighlight : nil,
-                                interactive: true
-                            )
-                            .contentShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .onHover { hovering in
-                        withAnimation(.easeInOut(duration: 0.12)) {
-                            isHoveringClose = hovering
-                        }
-                    }
-                    .help(String(localized: "Close Btw (Esc)"))
-                    .accessibilityLabel(Text("Close Btw"))
+                    GlassIconOrbButton(
+                        systemName: "xmark",
+                        size: 24,
+                        iconSize: 10,
+                        iconWeight: .semibold,
+                        idleOpacity: 0.68,
+                        hoverOpacity: 0.96,
+                        helpText: String(localized: "Close Btw (Esc)"),
+                        accessibilityLabelText: String(localized: "Close Btw"),
+                        action: handleDismiss
+                    )
                 }
             }
         }
@@ -369,23 +359,26 @@ struct BtwPopoverPanelView: View {
 
         return HStack(alignment: .bottom, spacing: 8) {
             ZStack(alignment: .topLeading) {
-                if store.inputText.isEmpty {
+                if store.inputText.isEmpty && !hasMarkedText {
                     Text("Ask a side question…")
                         .font(.system(size: 13, weight: .regular))
                         .foregroundStyle(.tertiary)
-                        .padding(.top, BtwPromptTextView.verticalTextInset)
+                        .padding(.top, PromptEditorConfiguration.btwCompact.verticalTextInset)
                         .lineLimit(1)
                         .truncationMode(.tail)
                         .allowsHitTesting(false)
                 }
 
-                BtwPromptTextView(
+                ComposerTextView(
                     text: $store.inputText,
+                    hasMarkedText: $hasMarkedText,
                     measuredHeight: $measuredInputHeight,
                     focusTrigger: store.focusTrigger,
                     isEditable: !store.isSummarizing,
+                    configuration: .btwCompact,
+                    shouldAutoFocusOnWindowKey: shouldAutoFocusOnWindowKey,
                     onSubmit: handleSubmit,
-                    onEscape: handleDismiss
+                    onCancelContext: handleDismiss
                 )
                 .frame(height: measuredInputHeight)
             }
@@ -481,10 +474,16 @@ private struct BtwEntryRowView: View {
     let entry: BtwSessionStore.Entry
 
     @State private var isHoveringAssistant: Bool = false
-    @State private var didCopy: Bool = false
-    @State private var copyResetTask: Task<Void, Never>?
+    @State private var copyFeedback = CopyFeedbackController(defaultResetDuration: .milliseconds(1500))
+
+    private var cleanedAssistantMarkdown: String {
+        LmdxParser.stripToCleanMarkdown(entry.assistantMarkdown)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 
     var body: some View {
+        let cleanMarkdown = cleanedAssistantMarkdown
+
         VStack(alignment: .leading, spacing: 8) {
             // User side question (clean prompt + attached quotes only; never the packed 16K background)
             HStack(spacing: 0) {
@@ -532,7 +531,7 @@ private struct BtwEntryRowView: View {
                 }
             }
 
-            // Assistant side response rendered with MarkdownBlockListView (math + syntax-highlighted code)
+            // Assistant side response rendered with MarkdownContentView (math + syntax-highlighted code)
             HStack(alignment: .top, spacing: 8) {
                 MonochromeSparkShape()
                     .fill(
@@ -550,7 +549,7 @@ private struct BtwEntryRowView: View {
                     .accessibilityHidden(true)
 
                 VStack(alignment: .leading, spacing: 6) {
-                    if entry.isStreaming && entry.assistantMarkdown.isEmpty {
+                    if entry.isStreaming && cleanMarkdown.isEmpty {
                         HStack(spacing: 6) {
                             ProgressView()
                                 .controlSize(.mini)
@@ -560,22 +559,13 @@ private struct BtwEntryRowView: View {
                                 .foregroundStyle(.secondary)
                         }
                         .padding(.top, 1)
-                    } else if !entry.assistantMarkdown.isEmpty {
-                        let blocks = MarkdownRenderCache.shared.blocks(
-                            for: entry.assistantMarkdown,
+                    } else if !cleanMarkdown.isEmpty {
+                        MarkdownContentView(
+                            markdown: cleanMarkdown,
                             turnId: "btw-\(entry.id.uuidString)",
-                            partIndex: 0
+                            partIndex: 0,
+                            baseFontSize: 12.5
                         )
-                        MarkdownBlockListView(
-                            blocks: blocks,
-                            baseFontSize: 12.5,
-                            foregroundOpacity: 0.92,
-                            listDepth: 0
-                        )
-                        .environment(\.openURL, OpenURLAction { url in
-                            NSWorkspace.shared.open(url)
-                            return .handled
-                        })
                     }
 
                     if let errorMessage = entry.errorMessage, !errorMessage.isEmpty {
@@ -597,14 +587,17 @@ private struct BtwEntryRowView: View {
                         )
                     }
 
-                    if !entry.isStreaming && !entry.assistantMarkdown.isEmpty {
+                    if !entry.isStreaming && !cleanMarkdown.isEmpty {
                         HStack(spacing: 4) {
-                            Button(action: copyResponse) {
+                            Button {
+                                copyFeedback.copy(cleanMarkdown)
+                            } label: {
                                 HStack(spacing: 3) {
-                                    Image(systemName: didCopy ? "checkmark" : "doc.on.doc")
+                                    Image(systemName: copyFeedback.didCopy ? "checkmark" : "doc.on.doc")
                                         .font(.system(size: 9.5, weight: .semibold))
-                                        .foregroundStyle(didCopy ? Color.green : .secondary)
-                                    Text(didCopy ? "Copied" : "Copy")
+                                        .contentTransition(.symbolEffect(.replace))
+                                        .foregroundStyle(copyFeedback.didCopy ? Color.green : .secondary)
+                                    Text(copyFeedback.didCopy ? "Copied" : "Copy")
                                         .font(.system(size: 10.5, weight: .medium))
                                         .foregroundStyle(.secondary)
                                 }
@@ -614,8 +607,8 @@ private struct BtwEntryRowView: View {
                                 .contentShape(Capsule(style: .continuous))
                             }
                             .buttonStyle(.plain)
-                            .opacity(isHoveringAssistant || didCopy ? 1.0 : 0.65)
-                            .accessibilityLabel(didCopy ? Text("Copied") : Text("Copy"))
+                            .opacity(isHoveringAssistant || copyFeedback.didCopy ? 1.0 : 0.65)
+                            .accessibilityLabel(copyFeedback.didCopy ? Text("Copied") : Text("Copy"))
 
                             Spacer(minLength: 0)
                         }
@@ -630,35 +623,7 @@ private struct BtwEntryRowView: View {
             }
         }
         .onDisappear {
-            copyResetTask?.cancel()
-            copyResetTask = nil
-        }
-    }
-
-    private func copyResponse() {
-        let text = entry.assistantMarkdown
-        guard !text.isEmpty else {
-            return
-        }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
-
-        copyResetTask?.cancel()
-        withAnimation(.easeInOut(duration: 0.14)) {
-            didCopy = true
-        }
-        copyResetTask = Task {
-            do {
-                try await Task.sleep(for: .milliseconds(1500))
-            } catch {
-                return
-            }
-            guard !Task.isCancelled else {
-                return
-            }
-            withAnimation(.easeInOut(duration: 0.16)) {
-                didCopy = false
-            }
+            copyFeedback.cancel()
         }
     }
 }
@@ -712,231 +677,5 @@ private struct BtwStagedQuoteChipView: View {
             tint: LiquidGlassColors.clearCardTint,
             interactive: true
         )
-    }
-}
-
-// MARK: - BtwPromptTextView
-
-/// Compact `NSTextView` wrapper reusing `ComposerNSTextView`'s CJK IME-safe `Return` submit,
-/// `Shift+Return` newline, and `Esc` dismiss handling inside `BtwPopoverPanelView`.
-private struct BtwPromptTextView: NSViewRepresentable {
-
-    static let singleLineHeight: CGFloat = 20
-    static let maxVisibleHeight: CGFloat = 80
-    static let verticalTextInset: CGFloat = 2
-    static let promptFont: NSFont = .systemFont(ofSize: 13, weight: .regular)
-
-    @Binding var text: String
-    @Binding var measuredHeight: CGFloat
-    let focusTrigger: Int
-    let isEditable: Bool
-    let onSubmit: () -> Void
-    let onEscape: () -> Void
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(parent: self)
-    }
-
-    func makeNSView(context: Context) -> NSScrollView {
-        let scrollView = NSScrollView()
-        scrollView.drawsBackground = false
-        scrollView.borderType = .noBorder
-        scrollView.hasVerticalScroller = true
-        scrollView.hasHorizontalScroller = false
-        scrollView.autohidesScrollers = true
-        scrollView.scrollerStyle = .overlay
-
-        let textStorage = NSTextStorage()
-        let layoutManager = NSLayoutManager()
-        textStorage.addLayoutManager(layoutManager)
-
-        let textContainer = NSTextContainer(
-            containerSize: NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
-        )
-        textContainer.widthTracksTextView = true
-        textContainer.lineFragmentPadding = 0
-        layoutManager.addTextContainer(textContainer)
-
-        let textView = ComposerNSTextView(frame: .zero, textContainer: textContainer)
-        textView.delegate = context.coordinator
-        textView.minSize = NSSize(width: 0, height: Self.singleLineHeight)
-        textView.maxSize = NSSize(
-            width: CGFloat.greatestFiniteMagnitude,
-            height: CGFloat.greatestFiniteMagnitude
-        )
-        textView.autoresizingMask = [.width]
-        textView.textContainerInset = NSSize(width: 0, height: Self.verticalTextInset)
-
-        let paragraphStyle = NSMutableParagraphStyle()
-        paragraphStyle.lineSpacing = 3
-
-        textView.font = Self.promptFont
-        textView.defaultParagraphStyle = paragraphStyle
-        textView.textColor = .labelColor
-        textView.insertionPointColor = .labelColor
-        textView.typingAttributes = [
-            .font: Self.promptFont,
-            .foregroundColor: NSColor.labelColor,
-            .paragraphStyle: paragraphStyle
-        ]
-        textView.isEditable = isEditable
-        textView.isSelectable = true
-        textView.string = text
-
-        scrollView.documentView = textView
-
-        context.coordinator.scrollView = scrollView
-        context.coordinator.textView = textView
-        context.coordinator.bindCallbacks(on: textView)
-
-        if focusTrigger > 0 {
-            context.coordinator.lastHandledFocusTrigger = focusTrigger
-            context.coordinator.focusIfWindowIsKeyAsync()
-        }
-
-        context.coordinator.scheduleHeightSync()
-        return scrollView
-    }
-
-    func updateNSView(_ scrollView: NSScrollView, context: Context) {
-        let coordinator = context.coordinator
-        coordinator.parent = self
-
-        guard let textView = coordinator.textView else {
-            return
-        }
-
-        coordinator.bindCallbacks(on: textView)
-
-        if textView.isEditable != isEditable {
-            textView.isEditable = isEditable
-        }
-
-        let isComposing = textView.hasMarkedText()
-        if textView.string != text {
-            if !isComposing {
-                textView.string = text
-                let endLocation = (text as NSString).length
-                textView.setSelectedRange(NSRange(location: endLocation, length: 0))
-            } else if text.isEmpty && !coordinator.lastReportedText.isEmpty {
-                textView.unmarkText()
-                textView.string = ""
-            }
-            coordinator.lastReportedText = text
-        }
-
-        if focusTrigger != coordinator.lastHandledFocusTrigger {
-            coordinator.lastHandledFocusTrigger = focusTrigger
-            coordinator.focusIfWindowIsKeyAsync()
-        }
-
-        coordinator.scheduleHeightSync()
-    }
-
-    @MainActor
-    final class Coordinator: NSObject, NSTextViewDelegate {
-
-        var parent: BtwPromptTextView
-        weak var scrollView: NSScrollView?
-        weak var textView: ComposerNSTextView?
-        var lastHandledFocusTrigger: Int = 0
-        var lastReportedText: String
-        private var isHeightSyncScheduled: Bool = false
-
-        init(parent: BtwPromptTextView) {
-            self.parent = parent
-            self.lastReportedText = parent.text
-        }
-
-        func bindCallbacks(on textView: ComposerNSTextView) {
-            textView.onSubmit = { [weak self] in
-                self?.parent.onSubmit()
-            }
-            textView.onCancelContext = { [weak self] in
-                self?.parent.onEscape()
-            }
-            textView.onEditLastTurn = nil
-            textView.onAttachmentsAdded = nil
-            textView.onDirectoryDropped = nil
-        }
-
-        func focusIfWindowIsKeyAsync() {
-            DispatchQueue.main.async { [weak self] in
-                guard let textView = self?.textView,
-                      let window = textView.window,
-                      window.isKeyWindow else {
-                    return
-                }
-                if window.firstResponder !== textView {
-                    window.makeFirstResponder(textView)
-                }
-            }
-        }
-
-        func textDidChange(_ notification: Notification) {
-            guard let textView else {
-                return
-            }
-            let updatedText = textView.string
-            lastReportedText = updatedText
-            if parent.text != updatedText {
-                parent.text = updatedText
-            }
-            syncHeightImmediately()
-        }
-
-        func scheduleHeightSync() {
-            guard !isHeightSyncScheduled else {
-                return
-            }
-            isHeightSyncScheduled = true
-            DispatchQueue.main.async { [weak self] in
-                guard let self else {
-                    return
-                }
-                self.isHeightSyncScheduled = false
-                self.syncHeightImmediately()
-            }
-        }
-
-        private func syncHeightImmediately() {
-            guard let textView,
-                  let layoutManager = textView.layoutManager,
-                  let textContainer = textView.textContainer else {
-                return
-            }
-
-            let availableWidth = scrollView?.contentSize.width ?? textView.bounds.width
-            if availableWidth > 1 {
-                if abs(textView.frame.width - availableWidth) > 0.5 {
-                    textView.frame.size.width = availableWidth
-                }
-                if abs(textContainer.containerSize.width - availableWidth) > 0.5 {
-                    textContainer.containerSize = NSSize(
-                        width: availableWidth,
-                        height: CGFloat.greatestFiniteMagnitude
-                    )
-                }
-            }
-
-            layoutManager.ensureLayout(for: textContainer)
-            var usedHeight = layoutManager.usedRect(for: textContainer).height
-            if usedHeight < 1 {
-                usedHeight = layoutManager.defaultLineHeight(for: BtwPromptTextView.promptFont)
-            }
-            let extraRect = layoutManager.extraLineFragmentRect
-            if extraRect.height > 0 && extraRect.maxY > usedHeight {
-                usedHeight = extraRect.maxY
-            }
-
-            let rawTotal = ceil(usedHeight + textView.textContainerInset.height * 2)
-            let clamped = min(
-                max(rawTotal, BtwPromptTextView.singleLineHeight),
-                BtwPromptTextView.maxVisibleHeight
-            )
-            if abs(parent.measuredHeight - clamped) > 0.5 {
-                parent.measuredHeight = clamped
-            }
-        }
     }
 }

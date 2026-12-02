@@ -24,16 +24,6 @@ final class QuickWorkspaceController: ObservableObject {
 
     private static let logger = Logger(subsystem: "io.github.tdhsc.LiteGemini", category: "QuickWorkspaceController")
 
-    private nonisolated static let mainQueueSpecificKey: DispatchSpecificKey<Bool> = {
-        let key = DispatchSpecificKey<Bool>()
-        DispatchQueue.main.setSpecific(key: key, value: true)
-        return key
-    }()
-
-    private nonisolated static var isOnMainQueue: Bool {
-        Thread.isMainThread || DispatchQueue.getSpecific(key: mainQueueSpecificKey) == true
-    }
-
     // MARK: - Published State
 
     /// Current presentation phase (`.barOnly` prior to first send, `.expanded` after first send).
@@ -120,22 +110,11 @@ final class QuickWorkspaceController: ObservableObject {
         self.now = now
         self.isTemporaryChatPreference = quickModeTempGetter()
 
-        self.clearDataObserver = notificationCenter.addObserver(
+        self.clearDataObserver = notificationCenter.addMainActorObserver(
             forName: clearDataNotificationName,
-            object: nil,
-            queue: nil
-        ) { [weak self] _ in
-            if QuickWorkspaceController.isOnMainQueue {
-                MainActor.assumeIsolated {
-                    self?.handleBrowsingDataCleared()
-                }
-            } else {
-                DispatchQueue.main.sync {
-                    MainActor.assumeIsolated {
-                        self?.handleBrowsingDataCleared()
-                    }
-                }
-            }
+            object: nil
+        ) { [weak self] in
+            self?.handleBrowsingDataCleared()
         }
     }
 
@@ -148,25 +127,48 @@ final class QuickWorkspaceController: ObservableObject {
 
     // MARK: - Global HotKey Triggers
 
-    /// Handles the New Quick Chat hotkey (`⌥Space`):
+    /// Handles the New Quick Chat / New Temporary Quick Chat hotkeys:
+    /// - `temporaryOverride`: when `false` (`New Quick Chat`) or `true` (`New Temporary Quick Chat`),
+    ///   forces Quick Mode into that exact mode; when `nil` (cold-launch fallback from `Recent Quick Chat`),
+    ///   inherits `quickModeTemporaryChat`.
+    /// - Visible `.barOnly`: if `temporaryOverride` differs from the active mode, switches the visible
+    ///   bar to that mode immediately while preserving unsent draft text; otherwise hides `.barOnly`.
     /// - Hidden `.barOnly`: re-shows the floating bar with unsent draft text & attachments intact.
-    /// - Visible `.barOnly`: hides the floating bar while preserving unsent draft state.
     /// - `.expanded` (visible or closed): archives the session into `mostRecentQuickSession`,
-    ///   resets to a fresh `.barOnly` bar inheriting `quickModeTemporaryChat`, and focuses input.
-    func triggerNewQuickChat() {
+    ///   resets to a fresh `.barOnly` bar in the requested mode, and focuses input.
+    func triggerNewQuickChat(temporaryOverride: Bool? = nil) {
+        let desiredTemp = temporaryOverride ?? quickModeTempGetter()
+
         switch phase {
         case .barOnly:
             if isVisible {
+                let currentTemp = _session?.isTemporaryChat ?? isTemporaryChatPreference
+                if let explicitTemp = temporaryOverride, explicitTemp != currentTemp {
+                    persistTemporaryChatPreferenceImmediately(explicitTemp)
+                    Task { @MainActor [weak self] in
+                        await self?.setQuickModeTemporaryChat(explicitTemp)
+                    }
+                    focusTrigger &+= 1
+                    return
+                }
                 dismissPreSendBar()
                 return
             }
 
-            _ = ensureSession()
-            let desiredTemp = quickModeTempGetter()
+            let (store, _) = ensureSession()
+            if temporaryOverride != nil {
+                quickModeTempSetter(desiredTemp)
+            }
             isTemporaryChatPreference = desiredTemp
 
             if !hasCompletedInitialHomeLoad && !isPerformingHomeLoad {
+                store.handleTransportEvent(.temporaryChatStateChanged(desiredTemp))
                 scheduleHomeLoad(temporaryChat: desiredTemp)
+            } else if store.isTemporaryChat != desiredTemp {
+                store.handleTransportEvent(.temporaryChatStateChanged(desiredTemp))
+                Task { @MainActor [weak self] in
+                    await self?.setQuickModeTemporaryChat(desiredTemp)
+                }
             }
 
             isVisible = true
@@ -177,7 +179,9 @@ final class QuickWorkspaceController: ObservableObject {
             let wasStreaming = store.isStreaming
             captureMostRecentQuickSessionIfNeeded()
 
-            let desiredTemp = quickModeTempGetter()
+            if temporaryOverride != nil {
+                quickModeTempSetter(desiredTemp)
+            }
             isTemporaryChatPreference = desiredTemp
             store.resetToEmptyState(temporary: desiredTemp, preserveDraft: false)
 
@@ -345,6 +349,19 @@ final class QuickWorkspaceController: ObservableObject {
         isTemporaryChatPreference = enabled
     }
 
+    /// Marks the active Quick Mode transport for re-sync when the user switches accounts in Main Window.
+    func handleActiveAccountSwitched() {
+        guard let store = _session, !store.isStreaming else {
+            return
+        }
+        hasCompletedInitialHomeLoad = false
+        if phase == .barOnly && !isVisible {
+            cancelPendingHomeLoad()
+        } else if phase == .barOnly && isVisible {
+            scheduleHomeLoad(temporaryChat: store.isTemporaryChat)
+        }
+    }
+
     /// Resets Quick Mode to a clean signed-out state when browsing data is cleared (`§4 #5`).
     func handleBrowsingDataCleared() {
         cancelPendingHomeLoad()
@@ -494,23 +511,28 @@ final class QuickWorkspaceController: ObservableObject {
                 }
                 self.hasCompletedInitialHomeLoad = true
                 self.applyHomeLoadResult(result)
-            } catch let error as ChatTransportError {
-                guard !Task.isCancelled, self.homeLoadGeneration == generation else {
-                    return
-                }
-                if case .notSignedIn = error {
-                    self.authState = .signedOut
-                    self._session?.updateAccountScope(nil)
-                } else if case .challengeRequired(let banner) = error {
-                    self._session?.challengeBanner = banner
-                } else {
-                    Self.logger.error("Quick Mode home load failed: \(error.localizedDescription, privacy: .public)")
-                }
             } catch {
                 guard !Task.isCancelled, self.homeLoadGeneration == generation else {
                     return
                 }
-                Self.logger.error("Quick Mode home load failed: \(error.localizedDescription, privacy: .public)")
+                if let store = self._session {
+                    let isNonAuthFailure = store.applyHomeLoadError(error) {
+                        self.authState = .signedOut
+                        store.updateAccountScope(nil)
+                    }
+                    if isNonAuthFailure {
+                        Self.logger.error("Quick Mode home load failed: \(error.localizedDescription, privacy: .public)")
+                    }
+                } else {
+                    switch ChatTransportError.classify(error) {
+                    case .signedOut:
+                        self.authState = .signedOut
+                    case .ignored:
+                        break
+                    case .challenge, .message:
+                        Self.logger.error("Quick Mode home load failed: \(error.localizedDescription, privacy: .public)")
+                    }
+                }
             }
         }
     }
@@ -522,6 +544,8 @@ final class QuickWorkspaceController: ObservableObject {
             return
         }
 
+        store.applyHomeMetadata(result)
+
         switch result.authState {
         case .signedIn(let active, _):
             store.updateAccountScope(active.scopeId)
@@ -532,12 +556,6 @@ final class QuickWorkspaceController: ObservableObject {
             }
         case .unknown:
             store.updateAccountScope(nil)
-        }
-
-        if !result.availableModels.isEmpty {
-            store.handleTransportEvent(
-                .modelsUpdated(available: result.availableModels, selectedId: result.selectedModelId)
-            )
         }
     }
 

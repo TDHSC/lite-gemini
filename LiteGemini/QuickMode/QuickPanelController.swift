@@ -4,12 +4,43 @@ import Foundation
 import QuartzCore
 import SwiftUI
 
+// MARK: - QuickPanelResizeEdge
+
+/// Perimeter edge or corner handle supporting interactive resizing on Quick Mode's `.expanded` borderless panel.
+nonisolated enum QuickPanelResizeEdge: String, CaseIterable, Equatable, Sendable {
+    case top
+    case bottom
+    case left
+    case right
+    case topLeft
+    case topRight
+    case bottomLeft
+    case bottomRight
+
+    var adjustsLeft: Bool {
+        self == .left || self == .topLeft || self == .bottomLeft
+    }
+
+    var adjustsRight: Bool {
+        self == .right || self == .topRight || self == .bottomRight
+    }
+
+    var adjustsTop: Bool {
+        self == .top || self == .topLeft || self == .topRight
+    }
+
+    var adjustsBottom: Bool {
+        self == .bottom || self == .bottomLeft || self == .bottomRight
+    }
+}
+
 // MARK: - QuickPanelLayout
 
-/// Pure frame geometry calculator for Quick Mode's floating bar and bottom-anchored upward expansion.
+/// Pure frame geometry calculator for Quick Mode's floating bar, bottom-anchored upward expansion,
+/// and interactive 8-direction mini-window resizing.
 nonisolated struct QuickPanelLayout: Equatable, Sendable {
 
-    /// Fixed width of both the `.barOnly` composer bar and `.expanded` mini-window.
+    /// Default width of the `.barOnly` composer bar and initial `.expanded` mini-window.
     static let panelWidth: CGFloat = 548
     /// Default compact height of the single-row `.barOnly` composer pill with vertical shadow clearance.
     static let defaultBarHeight: CGFloat = 68
@@ -17,14 +48,27 @@ nonisolated struct QuickPanelLayout: Equatable, Sendable {
     static let minBarHeight: CGFloat = 68
     /// Maximum `.barOnly` panel height (multi-line text + attachment tiles).
     static let maxBarHeight: CGFloat = 230
-    /// Standard height of the `.expanded` Quick Mode mini-window.
+    /// Standard default height of the `.expanded` Quick Mode mini-window.
     static let expandedHeight: CGFloat = 500
+    /// Minimum interactive width of the `.expanded` Quick Mode mini-window.
+    static let minExpandedWidth: CGFloat = 380
+    /// Minimum interactive height of the `.expanded` Quick Mode mini-window.
+    static let minExpandedHeight: CGFloat = 320
     /// Compact height used when presenting the signed-out welcome gate inside Quick Mode.
     static let signedOutHeight: CGFloat = 390
     /// Taller height toggled by the green Zoom traffic light in `.expanded` phase.
     static let zoomedHeight: CGFloat = 760
-    /// Minimum inset kept between the floating panel and visible screen edges.
+    /// Minimum inset kept between the floating panel and visible screen edges during automatic layout.
     static let screenEdgeMargin: CGFloat = 16
+    /// Perimeter hit-test thickness along the four border edges of the `.expanded` panel.
+    static let resizeEdgeHitThickness: CGFloat = 5
+    /// Corner square hit-test dimension along the four rounded corners of the `.expanded` panel.
+    static let resizeCornerHitSize: CGFloat = 12
+
+    /// Default initial size of the `.expanded` Quick Mode mini-window (`548 × 500pt`).
+    static var defaultExpandedSize: CGSize {
+        CGSize(width: panelWidth, height: expandedHeight)
+    }
 
     /// Clamps an intrinsic composer measurement to the supported `.barOnly` height range (`68...230pt`).
     static func clampBarHeight(_ rawHeight: CGFloat) -> CGFloat {
@@ -34,91 +78,277 @@ nonisolated struct QuickPanelLayout: Equatable, Sendable {
         return min(max(ceil(rawHeight), minBarHeight), maxBarHeight)
     }
 
+    /// Clamps a candidate `.expanded` window size to supported bounds inside `visibleFrame`.
+    static func clampedExpandedSize(_ size: CGSize, in visibleFrame: CGRect) -> CGSize {
+        let maxAvailableWidth = max(360, visibleFrame.width - screenEdgeMargin * 2)
+        let minWidth = min(minExpandedWidth, maxAvailableWidth)
+        let rawWidth = size.width.isFinite ? size.width : panelWidth
+        let resolvedWidth = round(min(max(rawWidth, minWidth), maxAvailableWidth))
+
+        let maxAvailableHeight = max(minBarHeight, visibleFrame.height - screenEdgeMargin * 2)
+        let minHeight = min(minExpandedHeight, maxAvailableHeight)
+        let rawHeight = size.height.isFinite ? size.height : expandedHeight
+        let resolvedHeight = round(min(max(rawHeight, minHeight), maxAvailableHeight))
+
+        return CGSize(width: resolvedWidth, height: resolvedHeight)
+    }
+
     /// Computes the initial centered frame on `visibleFrame`, bottom-anchored so that upward expansion
-    /// to `548 × 500pt` lands centered comfortably in the active display.
+    /// lands centered comfortably in the active display.
     static func defaultFrame(
         for phase: QuickPhase,
         barHeight: CGFloat = defaultBarHeight,
+        expandedSize: CGSize? = nil,
         authState: AuthState = .unknown,
         in visibleFrame: CGRect
     ) -> CGRect {
-        let targetWidth = resolvedWidth(in: visibleFrame)
-        let targetHeight = resolvedHeight(for: phase, barHeight: barHeight, authState: authState, in: visibleFrame)
-        let expandedReferenceHeight = min(
-            expandedHeight,
-            max(minBarHeight, visibleFrame.height - screenEdgeMargin * 2)
+        let targetSize = resolvedSize(
+            for: phase,
+            barHeight: barHeight,
+            expandedSize: expandedSize,
+            authState: authState,
+            in: visibleFrame
         )
+        let referenceExpandedSize = clampedExpandedSize(expandedSize ?? defaultExpandedSize, in: visibleFrame)
 
-        let originX = round(visibleFrame.midX - targetWidth / 2)
-        let idealBottomY = round(visibleFrame.midY - expandedReferenceHeight / 2)
-        let originY = clampOriginY(idealBottomY, height: targetHeight, in: visibleFrame)
+        let originX = clampOriginX(
+            round(visibleFrame.midX - targetSize.width / 2),
+            width: targetSize.width,
+            in: visibleFrame
+        )
+        let idealBottomY = round(visibleFrame.midY - referenceExpandedSize.height / 2)
+        let originY = clampOriginY(idealBottomY, height: targetSize.height, in: visibleFrame)
 
-        return CGRect(x: originX, y: originY, width: targetWidth, height: targetHeight)
+        return CGRect(x: originX, y: originY, width: targetSize.width, height: targetSize.height)
     }
 
     /// Computes the updated frame when transitioning between `.barOnly` and `.expanded` (or resizing
-    /// the pre-send composer), preserving the bottom origin so the composer remains visually anchored
-    /// while the window expands upward.
+    /// the pre-send composer), preserving both the bottom origin and horizontal center (`midX`) so a
+    /// compact `548pt` bar expands symmetrically into any custom `.expanded` width and back without drift.
     static func bottomAnchoredFrame(
         from currentFrame: CGRect,
         targetPhase: QuickPhase,
         barHeight: CGFloat,
+        expandedSize: CGSize? = nil,
         authState: AuthState = .unknown,
         in visibleFrame: CGRect
     ) -> CGRect {
-        let targetWidth = resolvedWidth(in: visibleFrame)
-        let targetHeight = resolvedHeight(for: targetPhase, barHeight: barHeight, authState: authState, in: visibleFrame)
+        let targetSize = resolvedSize(
+            for: targetPhase,
+            barHeight: barHeight,
+            expandedSize: expandedSize,
+            authState: authState,
+            in: visibleFrame
+        )
 
-        let minX = visibleFrame.minX + screenEdgeMargin
-        let maxX = max(minX, visibleFrame.maxX - targetWidth - screenEdgeMargin)
-        let originX = min(max(currentFrame.origin.x, minX), maxX)
+        let desiredOriginX = round(currentFrame.midX - targetSize.width / 2)
+        let originX = clampOriginX(desiredOriginX, width: targetSize.width, in: visibleFrame)
+        let originY = clampOriginY(currentFrame.origin.y, height: targetSize.height, in: visibleFrame)
+
+        return CGRect(x: round(originX), y: round(originY), width: targetSize.width, height: round(targetSize.height))
+    }
+
+    /// Restores a previously positioned `.expanded` frame on reopen (`⌥⇧Space`), keeping exact user-dragged
+    /// edge placement when the size already matches and the titlebar remains reachable inside `visibleFrame`.
+    static func reopenedExpandedFrame(
+        from currentFrame: CGRect,
+        expandedSize: CGSize?,
+        in visibleFrame: CGRect
+    ) -> CGRect {
+        let targetSize = clampedExpandedSize(expandedSize ?? defaultExpandedSize, in: visibleFrame)
+        let sizeMatches = abs(currentFrame.width - targetSize.width) < 1
+            && abs(currentFrame.height - targetSize.height) < 1
+
+        guard sizeMatches else {
+            return bottomAnchoredFrame(
+                from: currentFrame,
+                targetPhase: .expanded,
+                barHeight: defaultBarHeight,
+                expandedSize: targetSize,
+                authState: .unknown,
+                in: visibleFrame
+            )
+        }
+
+        let minReachableWidth = min(120, targetSize.width)
+        let minOriginX = visibleFrame.minX - targetSize.width + minReachableWidth
+        let maxOriginX = visibleFrame.maxX - minReachableWidth
+        let originX = round(min(max(currentFrame.origin.x, minOriginX), maxOriginX))
+
+        let maxOriginY = visibleFrame.maxY - targetSize.height
+        let minOriginY = min(maxOriginY, visibleFrame.minY - targetSize.height + LiquidGlassMetrics.topBarHeight)
+        let originY = round(min(max(currentFrame.origin.y, minOriginY), maxOriginY))
+
+        return CGRect(x: originX, y: originY, width: targetSize.width, height: targetSize.height)
+    }
+
+    /// Computes the toggled zoom frame for `.expanded` mode while keeping the bottom edge and horizontal
+    /// center anchored inside `visibleFrame`, preserving any custom user width.
+    static func zoomedFrame(
+        from currentFrame: CGRect,
+        isZoomed: Bool,
+        expandedSize: CGSize? = nil,
+        in visibleFrame: CGRect
+    ) -> CGRect {
+        let baseSize = clampedExpandedSize(expandedSize ?? defaultExpandedSize, in: visibleFrame)
+        let maxAvailableHeight = max(minBarHeight, visibleFrame.height - screenEdgeMargin * 2)
+        let standardZoomHeight = min(zoomedHeight, maxAvailableHeight)
+
+        let targetWidth = baseSize.width
+        let targetHeight: CGFloat
+        if isZoomed {
+            targetHeight = (baseSize.height >= standardZoomHeight - 8) ? maxAvailableHeight : standardZoomHeight
+        } else {
+            targetHeight = baseSize.height
+        }
+
+        let desiredOriginX = round(currentFrame.midX - targetWidth / 2)
+        let originX = clampOriginX(desiredOriginX, width: targetWidth, in: visibleFrame)
         let originY = clampOriginY(currentFrame.origin.y, height: targetHeight, in: visibleFrame)
 
         return CGRect(x: round(originX), y: round(originY), width: targetWidth, height: round(targetHeight))
     }
 
-    /// Computes the toggled zoom frame for `.expanded` mode while keeping the bottom edge anchored
-    /// and clamping inside `visibleFrame`.
-    static func zoomedFrame(
-        from currentFrame: CGRect,
-        isZoomed: Bool,
-        in visibleFrame: CGRect
+    /// Hit-tests `point` (in non-flipped view coordinates where `minY` is bottom and `maxY` is top)
+    /// against the 4 corners and 4 edges of `bounds`.
+    static func hitTestResizeEdge(
+        at point: CGPoint,
+        in bounds: CGRect,
+        edgeThickness: CGFloat = resizeEdgeHitThickness,
+        cornerSize: CGFloat = resizeCornerHitSize
+    ) -> QuickPanelResizeEdge? {
+        guard bounds.width > cornerSize * 2,
+              bounds.height > cornerSize * 2,
+              bounds.contains(point) else {
+            return nil
+        }
+
+        let leftDist = point.x - bounds.minX
+        let rightDist = bounds.maxX - point.x
+        let bottomDist = point.y - bounds.minY
+        let topDist = bounds.maxY - point.y
+
+        if leftDist <= cornerSize && topDist <= cornerSize {
+            return .topLeft
+        }
+        if rightDist <= cornerSize && topDist <= cornerSize {
+            return .topRight
+        }
+        if leftDist <= cornerSize && bottomDist <= cornerSize {
+            return .bottomLeft
+        }
+        if rightDist <= cornerSize && bottomDist <= cornerSize {
+            return .bottomRight
+        }
+        if leftDist <= edgeThickness {
+            return .left
+        }
+        if rightDist <= edgeThickness {
+            return .right
+        }
+        if topDist <= edgeThickness {
+            return .top
+        }
+        if bottomDist <= edgeThickness {
+            return .bottom
+        }
+        return nil
+    }
+
+    /// Computes a live-resized window frame from `initialFrame` and screen-space `delta`, keeping the
+    /// opposite edge/corner strictly anchored while clamping minimum size and active screen boundaries.
+    static func resizedFrame(
+        from initialFrame: CGRect,
+        edge: QuickPanelResizeEdge,
+        delta: CGVector,
+        in visibleFrame: CGRect?
     ) -> CGRect {
-        let targetWidth = resolvedWidth(in: visibleFrame)
-        let maxAvailableHeight = max(minBarHeight, visibleFrame.height - screenEdgeMargin * 2)
-        let desiredHeight = isZoomed ? zoomedHeight : expandedHeight
-        let targetHeight = min(desiredHeight, maxAvailableHeight)
+        let effectiveMinWidth: CGFloat
+        let effectiveMinHeight: CGFloat
+        if let visibleFrame {
+            effectiveMinWidth = min(minExpandedWidth, max(240, visibleFrame.width))
+            effectiveMinHeight = min(minExpandedHeight, max(minBarHeight, visibleFrame.height))
+        } else {
+            effectiveMinWidth = minExpandedWidth
+            effectiveMinHeight = minExpandedHeight
+        }
 
-        let minX = visibleFrame.minX + screenEdgeMargin
-        let maxX = max(minX, visibleFrame.maxX - targetWidth - screenEdgeMargin)
-        let originX = min(max(currentFrame.origin.x, minX), maxX)
-        let originY = clampOriginY(currentFrame.origin.y, height: targetHeight, in: visibleFrame)
+        var originX = round(initialFrame.origin.x)
+        var width = round(initialFrame.size.width)
 
-        return CGRect(x: round(originX), y: round(originY), width: targetWidth, height: round(targetHeight))
+        if edge.adjustsRight {
+            var candidateMaxX = initialFrame.maxX + delta.dx
+            if let visibleFrame {
+                candidateMaxX = min(candidateMaxX, visibleFrame.maxX)
+            }
+            width = max(effectiveMinWidth, round(candidateMaxX - initialFrame.minX))
+            originX = round(initialFrame.minX)
+        } else if edge.adjustsLeft {
+            var candidateMinX = initialFrame.minX + delta.dx
+            if let visibleFrame {
+                candidateMinX = max(candidateMinX, visibleFrame.minX)
+            }
+            width = max(effectiveMinWidth, round(initialFrame.maxX - candidateMinX))
+            originX = round(initialFrame.maxX - width)
+        }
+
+        var originY = round(initialFrame.origin.y)
+        var height = round(initialFrame.size.height)
+
+        if edge.adjustsTop {
+            var candidateMaxY = initialFrame.maxY + delta.dy
+            if let visibleFrame {
+                candidateMaxY = min(candidateMaxY, visibleFrame.maxY)
+            }
+            height = max(effectiveMinHeight, round(candidateMaxY - initialFrame.minY))
+            originY = round(initialFrame.minY)
+        } else if edge.adjustsBottom {
+            var candidateMinY = initialFrame.minY + delta.dy
+            if let visibleFrame {
+                candidateMinY = max(candidateMinY, visibleFrame.minY)
+            }
+            height = max(effectiveMinHeight, round(initialFrame.maxY - candidateMinY))
+            originY = round(initialFrame.maxY - height)
+        }
+
+        return CGRect(x: originX, y: originY, width: width, height: height)
     }
 
     // MARK: - Private Geometry Helpers
 
-    private static func resolvedWidth(in visibleFrame: CGRect) -> CGFloat {
+    private static func resolvedCompactWidth(in visibleFrame: CGRect) -> CGFloat {
         min(panelWidth, max(360, visibleFrame.width - screenEdgeMargin * 2))
     }
 
-    private static func resolvedHeight(
+    private static func resolvedSize(
         for phase: QuickPhase,
         barHeight: CGFloat,
+        expandedSize: CGSize?,
         authState: AuthState,
         in visibleFrame: CGRect
-    ) -> CGFloat {
+    ) -> CGSize {
         let maxAvailableHeight = max(minBarHeight, visibleFrame.height - screenEdgeMargin * 2)
         if authState == .signedOut {
-            return min(signedOutHeight, maxAvailableHeight)
+            return CGSize(
+                width: resolvedCompactWidth(in: visibleFrame),
+                height: min(signedOutHeight, maxAvailableHeight)
+            )
         }
         switch phase {
         case .barOnly:
-            return min(clampBarHeight(barHeight), maxAvailableHeight)
+            return CGSize(
+                width: resolvedCompactWidth(in: visibleFrame),
+                height: min(clampBarHeight(barHeight), maxAvailableHeight)
+            )
         case .expanded:
-            return min(expandedHeight, maxAvailableHeight)
+            return clampedExpandedSize(expandedSize ?? defaultExpandedSize, in: visibleFrame)
         }
+    }
+
+    private static func clampOriginX(_ rawX: CGFloat, width: CGFloat, in visibleFrame: CGRect) -> CGFloat {
+        let minX = visibleFrame.minX + screenEdgeMargin
+        let maxX = max(minX, visibleFrame.maxX - width - screenEdgeMargin)
+        return min(max(rawX, minX), maxX)
     }
 
     private static func clampOriginY(_ rawY: CGFloat, height: CGFloat, in visibleFrame: CGRect) -> CGFloat {
@@ -221,6 +451,241 @@ final class QuickFloatingPanel: NSPanel {
     }
 }
 
+// MARK: - QuickPanelResizeOverlayView
+
+/// Transparent top-layer AppKit view intercepting pointer events strictly along the 4 edges and
+/// 4 corners of Quick Mode's `.expanded` borderless panel to drive native macOS frame-resize cursors
+/// and jitter-free screen-space window resizing without mutating `NSWindow.StyleMask`.
+@MainActor
+final class QuickPanelResizeOverlayView: NSView {
+
+    private struct ActiveResizeSession {
+        let edge: QuickPanelResizeEdge
+        let initialScreenPoint: CGPoint
+        let initialWindowFrame: CGRect
+        let visibleFrame: CGRect?
+    }
+
+    var isResizeEnabled: Bool = false {
+        didSet {
+            if !isResizeEnabled {
+                cancelActiveResizeAndResetCursor()
+            }
+        }
+    }
+
+    var onResizeFrame: (@MainActor (_ newFrame: CGRect, _ isFinished: Bool) -> Void)?
+
+    private var trackingAreaRef: NSTrackingArea?
+    private var activeSession: ActiveResizeSession?
+    private var isShowingResizeCursor: Bool = false
+
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        isResizeEnabled
+    }
+
+    override func updateTrackingAreas() {
+        if let trackingAreaRef {
+            removeTrackingArea(trackingAreaRef)
+        }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .mouseMoved, .cursorUpdate, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingAreaRef = area
+        super.updateTrackingAreas()
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard isResizeEnabled, !isHidden, alphaValue > 0 else {
+            return nil
+        }
+        if activeSession != nil {
+            return self
+        }
+        let localPoint = superview.map { convert(point, from: $0) } ?? point
+        guard QuickPanelLayout.hitTestResizeEdge(at: localPoint, in: bounds) != nil else {
+            return nil
+        }
+        return self
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        updateHoverCursor(with: event)
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        updateHoverCursor(with: event)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        guard activeSession == nil else {
+            return
+        }
+        resetResizeCursorIfNeeded()
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        if let activeSession {
+            applyResizeCursor(for: activeSession.edge)
+            return
+        }
+        guard isResizeEnabled else {
+            resetResizeCursorIfNeeded()
+            super.cursorUpdate(with: event)
+            return
+        }
+        let localPoint = convert(event.locationInWindow, from: nil)
+        if let edge = QuickPanelLayout.hitTestResizeEdge(at: localPoint, in: bounds) {
+            applyResizeCursor(for: edge)
+        } else {
+            resetResizeCursorIfNeeded()
+            super.cursorUpdate(with: event)
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard isResizeEnabled, let window else {
+            super.mouseDown(with: event)
+            return
+        }
+        let localPoint = convert(event.locationInWindow, from: nil)
+        guard let edge = QuickPanelLayout.hitTestResizeEdge(at: localPoint, in: bounds) else {
+            super.mouseDown(with: event)
+            return
+        }
+
+        if !window.isKeyWindow {
+            window.orderFrontRegardless()
+            window.makeKey()
+        }
+
+        let visibleFrame = window.screen?.visibleFrame ?? NSScreen.main?.visibleFrame
+        activeSession = ActiveResizeSession(
+            edge: edge,
+            initialScreenPoint: NSEvent.mouseLocation,
+            initialWindowFrame: window.frame,
+            visibleFrame: visibleFrame
+        )
+        applyResizeCursor(for: edge)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let session = activeSession else {
+            super.mouseDragged(with: event)
+            return
+        }
+        applyResizeCursor(for: session.edge)
+        let currentPoint = NSEvent.mouseLocation
+        let delta = CGVector(
+            dx: currentPoint.x - session.initialScreenPoint.x,
+            dy: currentPoint.y - session.initialScreenPoint.y
+        )
+        let nextFrame = QuickPanelLayout.resizedFrame(
+            from: session.initialWindowFrame,
+            edge: session.edge,
+            delta: delta,
+            in: session.visibleFrame
+        )
+        onResizeFrame?(nextFrame, false)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard let session = activeSession else {
+            super.mouseUp(with: event)
+            return
+        }
+        let currentPoint = NSEvent.mouseLocation
+        let delta = CGVector(
+            dx: currentPoint.x - session.initialScreenPoint.x,
+            dy: currentPoint.y - session.initialScreenPoint.y
+        )
+        let finalFrame = QuickPanelLayout.resizedFrame(
+            from: session.initialWindowFrame,
+            edge: session.edge,
+            delta: delta,
+            in: session.visibleFrame
+        )
+        activeSession = nil
+        onResizeFrame?(finalFrame, true)
+        updateHoverCursor(with: event)
+    }
+
+    private func updateHoverCursor(with event: NSEvent) {
+        if let activeSession {
+            applyResizeCursor(for: activeSession.edge)
+            return
+        }
+        guard isResizeEnabled else {
+            resetResizeCursorIfNeeded()
+            return
+        }
+        let localPoint = convert(event.locationInWindow, from: nil)
+        if let edge = QuickPanelLayout.hitTestResizeEdge(at: localPoint, in: bounds) {
+            applyResizeCursor(for: edge)
+        } else {
+            resetResizeCursorIfNeeded()
+        }
+    }
+
+    private func applyResizeCursor(for edge: QuickPanelResizeEdge) {
+        isShowingResizeCursor = true
+        Self.cursor(for: edge).set()
+    }
+
+    private func resetResizeCursorIfNeeded() {
+        guard isShowingResizeCursor else {
+            return
+        }
+        isShowingResizeCursor = false
+        NSCursor.arrow.set()
+        if let window, let contentView = window.contentView {
+            window.invalidateCursorRects(for: contentView)
+        }
+    }
+
+    private func cancelActiveResizeAndResetCursor() {
+        activeSession = nil
+        resetResizeCursorIfNeeded()
+    }
+
+    private static func cursor(for edge: QuickPanelResizeEdge) -> NSCursor {
+        if #available(macOS 15.0, *) {
+            let position: NSCursor.FrameResizePosition = switch edge {
+            case .top:
+                .top
+            case .bottom:
+                .bottom
+            case .left:
+                .left
+            case .right:
+                .right
+            case .topLeft:
+                .topLeft
+            case .topRight:
+                .topRight
+            case .bottomLeft:
+                .bottomLeft
+            case .bottomRight:
+                .bottomRight
+            }
+            return NSCursor.frameResize(position: position, directions: .all)
+        } else {
+            switch edge {
+            case .left, .right:
+                return .resizeLeftRight
+            case .top, .bottom, .topLeft, .topRight, .bottomLeft, .bottomRight:
+                return .resizeUpDown
+            }
+        }
+    }
+}
+
 // MARK: - QuickPanelPresenting
 
 /// Window-presentation abstraction allowing `QuickPanelController` to drive a real `QuickFloatingPanel`
@@ -234,8 +699,17 @@ protocol QuickPanelPresenting: AnyObject {
     /// Current screen-coordinate frame of the floating panel.
     var panelFrame: CGRect { get }
 
+    /// Visible frame of the display currently hosting the panel, or `nil` when unmounted/headless.
+    var panelScreenVisibleFrame: CGRect? { get }
+
     /// Whether an attached sheet or child popover currently owns focus and should suppress resign-key auto-hide.
     var hasAttachedSheetOrChildPopover: Bool { get }
+
+    /// Whether interactive 8-direction edge/corner resizing is active on the panel.
+    var isResizeEnabled: Bool { get set }
+
+    /// Whether clicking non-interactive window background areas can drag the panel.
+    var allowsBackgroundWindowDrag: Bool { get set }
 
     /// Called when the panel loses key window focus outside any attached sheet or child popover.
     var onResignKey: (@MainActor () -> Void)? { get set }
@@ -245,6 +719,12 @@ protocol QuickPanelPresenting: AnyObject {
 
     /// Called on `Esc`; returns `true` if handled.
     var onEscapeRequested: (@MainActor () -> Bool)? { get set }
+
+    /// Called when the user interactively drags the panel to a new screen origin.
+    var onUserMoveFrame: (@MainActor (CGRect) -> Void)? { get set }
+
+    /// Called when the user interactively resizes the panel via an edge or corner handle.
+    var onUserResizeFrame: (@MainActor (CGRect) -> Void)? { get set }
 
     /// Updates the panel's screen frame, optionally animating smoothly.
     func setFrame(_ frame: CGRect, animated: Bool)
@@ -259,6 +739,10 @@ protocol QuickPanelPresenting: AnyObject {
     func minimize()
 }
 
+extension QuickPanelPresenting {
+    var panelScreenVisibleFrame: CGRect? { nil }
+}
+
 // MARK: - AppKitQuickPanelPresenter
 
 /// Production `QuickPanelPresenting` implementation lazily creating and managing `QuickFloatingPanel`.
@@ -270,6 +754,20 @@ final class AppKitQuickPanelPresenter: QuickPanelPresenting {
     var onResignKey: (@MainActor () -> Void)?
     var onCloseRequested: (@MainActor () -> Void)?
     var onEscapeRequested: (@MainActor () -> Bool)?
+    var onUserMoveFrame: (@MainActor (CGRect) -> Void)?
+    var onUserResizeFrame: (@MainActor (CGRect) -> Void)?
+
+    var isResizeEnabled: Bool = false {
+        didSet {
+            resizeOverlayView?.isResizeEnabled = isResizeEnabled
+        }
+    }
+
+    var allowsBackgroundWindowDrag: Bool = true {
+        didSet {
+            panel?.isMovableByWindowBackground = allowsBackgroundWindowDrag
+        }
+    }
 
     var isPanelVisible: Bool {
         panel?.isVisible ?? false
@@ -279,18 +777,12 @@ final class AppKitQuickPanelPresenter: QuickPanelPresenting {
         panel?.frame ?? pendingFrame
     }
 
-    var hasAttachedSheetOrChildPopover: Bool {
-        panel?.hasBlockingSheetOrChildWindow ?? false
+    var panelScreenVisibleFrame: CGRect? {
+        panel?.screen?.visibleFrame
     }
 
-    private nonisolated static let mainQueueSpecificKey: DispatchSpecificKey<Bool> = {
-        let key = DispatchSpecificKey<Bool>()
-        DispatchQueue.main.setSpecific(key: key, value: true)
-        return key
-    }()
-
-    private nonisolated static var isOnMainQueue: Bool {
-        Thread.isMainThread || DispatchQueue.getSpecific(key: mainQueueSpecificKey) == true
+    var hasAttachedSheetOrChildPopover: Bool {
+        panel?.hasBlockingSheetOrChildWindow ?? false
     }
 
     private let contentViewBuilder: @MainActor () -> NSView
@@ -298,8 +790,12 @@ final class AppKitQuickPanelPresenter: QuickPanelPresenting {
     private let animationDuration: TimeInterval
 
     private var panel: QuickFloatingPanel?
+    private var resizeOverlayView: QuickPanelResizeOverlayView?
     private var pendingFrame: CGRect
     private var resignKeyObserver: (any NSObjectProtocol)?
+    private var didMoveObserver: (any NSObjectProtocol)?
+    private var programmaticFrameChangeDepth: Int = 0
+    private var isInteractivelyResizing: Bool = false
 
     // MARK: - Initialization
 
@@ -314,6 +810,7 @@ final class AppKitQuickPanelPresenter: QuickPanelPresenting {
         self.animationDuration = animationDuration
         self.contentViewBuilder = {
             let hostingView = NSHostingView(rootView: content())
+            hostingView.sizingOptions = []
             hostingView.wantsLayer = true
             hostingView.layer?.backgroundColor = NSColor.clear.cgColor
             return hostingView
@@ -323,6 +820,9 @@ final class AppKitQuickPanelPresenter: QuickPanelPresenting {
     isolated deinit {
         if let resignKeyObserver {
             notificationCenter.removeObserver(resignKeyObserver)
+        }
+        if let didMoveObserver {
+            notificationCenter.removeObserver(didMoveObserver)
         }
         panel?.orderOut(nil)
     }
@@ -336,25 +836,48 @@ final class AppKitQuickPanelPresenter: QuickPanelPresenting {
         }
 
         if animated {
+            programmaticFrameChangeDepth += 1
             NSAnimationContext.runAnimationGroup { context in
                 context.duration = animationDuration
                 context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
                 panel.animator().setFrame(frame, display: true)
-            } completionHandler: { [weak panel] in
+            } completionHandler: { [weak self, weak panel] in
                 Task { @MainActor in
+                    if let self {
+                        self.programmaticFrameChangeDepth = max(0, self.programmaticFrameChangeDepth - 1)
+                    }
                     panel?.invalidateShadow()
                 }
             }
         } else {
+            programmaticFrameChangeDepth += 1
+            defer {
+                programmaticFrameChangeDepth = max(0, programmaticFrameChangeDepth - 1)
+            }
             panel.setFrame(frame, display: true)
             panel.invalidateShadow()
         }
     }
 
     func showAndFocus() {
+        // If the app was previously hidden (via `NSApp.hide` or `⌘H`), order out any main windows
+        // first and unhide without activating the app so QuickFloatingPanel appears on screen
+        // immediately without dragging the main window back up.
+        if NSApp.isHidden {
+            for mainWindow in WindowVisibility.shared.mainWindows {
+                mainWindow.orderOut(nil)
+            }
+            NSApp.unhideWithoutActivation()
+        }
+
         let panel = ensurePanel()
+        if panel.isMiniaturized {
+            panel.deminiaturize(nil)
+        }
         if panel.frame != pendingFrame {
+            programmaticFrameChangeDepth += 1
             panel.setFrame(pendingFrame, display: true)
+            programmaticFrameChangeDepth = max(0, programmaticFrameChangeDepth - 1)
         }
         panel.invalidateShadow()
         panel.orderFrontRegardless()
@@ -377,7 +900,28 @@ final class AppKitQuickPanelPresenter: QuickPanelPresenting {
         }
 
         let created = QuickFloatingPanel(contentRect: pendingFrame)
-        created.contentView = contentViewBuilder()
+        created.isMovableByWindowBackground = allowsBackgroundWindowDrag
+
+        let containerBounds = NSRect(origin: .zero, size: pendingFrame.size)
+        let containerView = NSView(frame: containerBounds)
+        containerView.wantsLayer = true
+        containerView.layer?.backgroundColor = NSColor.clear.cgColor
+
+        let hostedContent = contentViewBuilder()
+        hostedContent.frame = containerBounds
+        hostedContent.autoresizingMask = [.width, .height]
+
+        let overlay = QuickPanelResizeOverlayView(frame: containerBounds)
+        overlay.autoresizingMask = [.width, .height]
+        overlay.isResizeEnabled = isResizeEnabled
+        overlay.onResizeFrame = { [weak self] newFrame, isFinished in
+            self?.handleInteractiveResize(to: newFrame, isFinished: isFinished)
+        }
+
+        containerView.addSubview(hostedContent)
+        containerView.addSubview(overlay)
+        created.contentView = containerView
+        self.resizeOverlayView = overlay
 
         created.onCloseRequested = { [weak self] in
             self?.onCloseRequested?()
@@ -386,22 +930,18 @@ final class AppKitQuickPanelPresenter: QuickPanelPresenting {
             self?.onEscapeRequested?() ?? false
         }
 
-        resignKeyObserver = notificationCenter.addObserver(
+        resignKeyObserver = notificationCenter.addMainActorObserver(
             forName: NSWindow.didResignKeyNotification,
-            object: created,
-            queue: nil
-        ) { [weak self] _ in
-            if AppKitQuickPanelPresenter.isOnMainQueue {
-                MainActor.assumeIsolated {
-                    self?.handleDidResignKey()
-                }
-            } else {
-                DispatchQueue.main.async {
-                    MainActor.assumeIsolated {
-                        self?.handleDidResignKey()
-                    }
-                }
-            }
+            object: created
+        ) { [weak self] in
+            self?.handleDidResignKey()
+        }
+
+        didMoveObserver = notificationCenter.addMainActorObserver(
+            forName: NSWindow.didMoveNotification,
+            object: created
+        ) { [weak self] in
+            self?.handleWindowDidMove()
         }
 
         self.panel = created
@@ -414,12 +954,36 @@ final class AppKitQuickPanelPresenter: QuickPanelPresenting {
         }
         onResignKey?()
     }
+
+    private func handleWindowDidMove() {
+        guard programmaticFrameChangeDepth == 0,
+              !isInteractivelyResizing,
+              let panel else {
+            return
+        }
+        pendingFrame = panel.frame
+        onUserMoveFrame?(panel.frame)
+    }
+
+    private func handleInteractiveResize(to newFrame: CGRect, isFinished: Bool) {
+        isInteractivelyResizing = true
+        pendingFrame = newFrame
+        if let panel, panel.frame != newFrame {
+            panel.setFrame(newFrame, display: true)
+        }
+        onUserResizeFrame?(newFrame)
+        if isFinished {
+            isInteractivelyResizing = false
+            panel?.invalidateShadow()
+        }
+    }
 }
 
 // MARK: - QuickPanelController
 
 /// Coordinates `QuickWorkspaceController` state transitions with `QuickPanelPresenting` geometry,
-/// bottom-anchored upward expansion animations, resign-key filtering, and `Cmd+W` / `Esc` actions.
+/// session-scoped custom `.expanded` sizing/positioning, bottom-anchored upward expansion animations,
+/// resign-key filtering, and `Cmd+W` / `Esc` actions.
 @MainActor
 final class QuickPanelController {
 
@@ -433,6 +997,9 @@ final class QuickPanelController {
 
     /// Most recent intrinsic height reported by the `.barOnly` composer (`68...230pt`).
     private(set) var currentBarHeight: CGFloat = QuickPanelLayout.defaultBarHeight
+
+    /// Session-scoped custom `.expanded` size chosen by interactive edge/corner resizing (`nil` until resized).
+    private(set) var customExpandedSize: CGSize?
 
     /// Whether the `.expanded` mini-window is currently toggled to its taller zoomed height.
     private(set) var isZoomed: Bool = false
@@ -468,6 +1035,7 @@ final class QuickPanelController {
         self.lastAppliedFocusTrigger = controller.focusTrigger
         self.lastAppliedAuthState = controller.authState
 
+        syncPresenterInteractionMode(phase: controller.phase, authState: controller.authState)
         wirePresenterCallbacks()
         observeControllerState()
     }
@@ -503,12 +1071,13 @@ final class QuickPanelController {
             return
         }
 
-        let visibleFrame = activeScreenVisibleFrame()
+        let visibleFrame = resolvedVisibleFrame()
         let baseFrame = hasPositionedPanel
             ? presenter.panelFrame
             : QuickPanelLayout.defaultFrame(
                 for: .barOnly,
                 barHeight: currentBarHeight,
+                expandedSize: customExpandedSize,
                 authState: lastAppliedAuthState,
                 in: visibleFrame
             )
@@ -516,6 +1085,7 @@ final class QuickPanelController {
             from: baseFrame,
             targetPhase: .barOnly,
             barHeight: currentBarHeight,
+            expandedSize: customExpandedSize,
             authState: lastAppliedAuthState,
             in: visibleFrame
         )
@@ -534,16 +1104,19 @@ final class QuickPanelController {
         presenter.minimize()
     }
 
-    /// Handles the green Zoom traffic light button in `.expanded` phase.
+    /// Handles the green Zoom traffic light button or titlebar double-click in `.expanded` phase.
     func handleZoomButton() {
-        guard lastAppliedPhase == .expanded, lastAppliedVisible else {
+        guard lastAppliedPhase == .expanded,
+              lastAppliedAuthState != .signedOut,
+              lastAppliedVisible else {
             return
         }
         isZoomed.toggle()
-        let visibleFrame = activeScreenVisibleFrame()
+        let visibleFrame = resolvedVisibleFrame()
         let targetFrame = QuickPanelLayout.zoomedFrame(
             from: presenter.panelFrame,
             isZoomed: isZoomed,
+            expandedSize: customExpandedSize,
             in: visibleFrame
         )
         presenter.setFrame(targetFrame, animated: animationsEnabled())
@@ -572,6 +1145,21 @@ final class QuickPanelController {
 
     // MARK: - Private Wiring & State Reconciliation
 
+    private func resolvedVisibleFrame() -> CGRect {
+        if hasPositionedPanel,
+           let panelScreen = presenter.panelScreenVisibleFrame,
+           panelScreen.intersects(presenter.panelFrame) {
+            return panelScreen
+        }
+        return activeScreenVisibleFrame()
+    }
+
+    private func syncPresenterInteractionMode(phase: QuickPhase, authState: AuthState) {
+        let isSignedOut = (authState == .signedOut)
+        presenter.isResizeEnabled = (phase == .expanded && !isSignedOut)
+        presenter.allowsBackgroundWindowDrag = (phase == .barOnly && !isSignedOut)
+    }
+
     private func wirePresenterCallbacks() {
         presenter.onResignKey = { [weak self] in
             guard let self, !self.presenter.hasAttachedSheetOrChildPopover else {
@@ -586,6 +1174,21 @@ final class QuickPanelController {
 
         presenter.onEscapeRequested = { [weak self] in
             self?.controller.handleEscapeKey() ?? false
+        }
+
+        presenter.onUserMoveFrame = { [weak self] _ in
+            self?.hasPositionedPanel = true
+        }
+
+        presenter.onUserResizeFrame = { [weak self] newFrame in
+            guard let self else {
+                return
+            }
+            self.hasPositionedPanel = true
+            if self.lastAppliedPhase == .expanded, self.lastAppliedAuthState != .signedOut {
+                self.isZoomed = false
+                self.customExpandedSize = newFrame.size
+            }
         }
     }
 
@@ -624,7 +1227,16 @@ final class QuickPanelController {
         lastAppliedFocusTrigger = focusTrigger
         lastAppliedAuthState = authState
 
-        let visibleFrame = activeScreenVisibleFrame()
+        syncPresenterInteractionMode(phase: phase, authState: authState)
+
+        if phaseChanged,
+           phase == .barOnly,
+           let activeSession = controller.activeSessionIfLoaded,
+           !activeSession.draft.hasUnsentContent {
+            currentBarHeight = QuickPanelLayout.defaultBarHeight
+        }
+
+        let visibleFrame = resolvedVisibleFrame()
 
         if !isVisible {
             if visibilityChanged {
@@ -636,6 +1248,7 @@ final class QuickPanelController {
                     from: presenter.panelFrame,
                     targetPhase: phase,
                     barHeight: currentBarHeight,
+                    expandedSize: customExpandedSize,
                     authState: authState,
                     in: visibleFrame
                 )
@@ -652,15 +1265,23 @@ final class QuickPanelController {
                 targetFrame = QuickPanelLayout.defaultFrame(
                     for: phase,
                     barHeight: currentBarHeight,
+                    expandedSize: customExpandedSize,
                     authState: authState,
                     in: visibleFrame
                 )
                 hasPositionedPanel = true
+            } else if phase == .expanded && authState != .signedOut && !phaseChanged && !signedOutChanged {
+                targetFrame = QuickPanelLayout.reopenedExpandedFrame(
+                    from: presenter.panelFrame,
+                    expandedSize: customExpandedSize,
+                    in: visibleFrame
+                )
             } else {
                 targetFrame = QuickPanelLayout.bottomAnchoredFrame(
                     from: presenter.panelFrame,
                     targetPhase: phase,
                     barHeight: currentBarHeight,
+                    expandedSize: customExpandedSize,
                     authState: authState,
                     in: visibleFrame
                 )
@@ -672,16 +1293,12 @@ final class QuickPanelController {
 
         if phaseChanged || signedOutChanged {
             isZoomed = false
-            if phase == .barOnly,
-               let activeSession = controller.activeSessionIfLoaded,
-               !activeSession.draft.hasUnsentContent {
-                currentBarHeight = QuickPanelLayout.defaultBarHeight
-            }
             let baseFrame = hasPositionedPanel
                 ? presenter.panelFrame
                 : QuickPanelLayout.defaultFrame(
                     for: phase,
                     barHeight: currentBarHeight,
+                    expandedSize: customExpandedSize,
                     authState: authState,
                     in: visibleFrame
                 )
@@ -690,6 +1307,7 @@ final class QuickPanelController {
                 from: baseFrame,
                 targetPhase: phase,
                 barHeight: currentBarHeight,
+                expandedSize: customExpandedSize,
                 authState: authState,
                 in: visibleFrame
             )

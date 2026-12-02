@@ -11,7 +11,6 @@ struct RecentChatsPopover: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var hoveredConversationId: String?
-    @State private var isHoveringRefresh = false
     @State private var isHoveringSearch = false
 
     private static let maxDisplayedItems = 20
@@ -72,30 +71,19 @@ struct RecentChatsPopover: View {
                     .scaleEffect(0.75)
                     .frame(width: 28, height: 28)
             } else if store.authState.isSignedIn {
-                Button {
+                GlassIconOrbButton(
+                    systemName: "arrow.clockwise",
+                    size: 28,
+                    iconSize: 11,
+                    iconWeight: .medium,
+                    idleOpacity: 0.62,
+                    hoverOpacity: 0.92,
+                    helpText: String(localized: "Refresh Recent Chats")
+                ) {
                     Task {
                         await store.refreshRecentConversations()
                     }
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(Color.secondary.opacity(isHoveringRefresh ? 1.0 : 0.85))
-                        .glassOrb(
-                            size: 28,
-                            variant: .clear,
-                            tint: isHoveringRefresh ? LiquidGlassColors.hoverHighlight : nil,
-                            interactive: true
-                        )
-                        .contentShape(Circle())
                 }
-                .buttonStyle(.plain)
-                .onHover { hovering in
-                    withAnimation(.easeInOut(duration: 0.14)) {
-                        isHoveringRefresh = hovering
-                    }
-                }
-                .help(String(localized: "Refresh Recent Chats"))
-                .accessibilityLabel(Text("Refresh Recent Chats"))
             }
         }
         .padding(.horizontal, 12)
@@ -204,7 +192,7 @@ struct RecentChatsPopover: View {
 
                 Spacer(minLength: 6)
 
-                Text(Self.formattedRelativeDate(summary.updatedAt))
+                Text(RelativeTimestampFormatter.string(for: summary.updatedAt))
                     .font(.system(size: 11))
                     .foregroundStyle(.tertiary)
                     .fixedSize()
@@ -239,20 +227,5 @@ struct RecentChatsPopover: View {
             return LiquidGlassColors.hoverHighlight
         }
         return .clear
-    }
-
-    // MARK: - Formatting
-
-    private static let relativeDateFormatter: RelativeDateTimeFormatter = {
-        let formatter = RelativeDateTimeFormatter()
-        formatter.unitsStyle = .abbreviated
-        return formatter
-    }()
-
-    private static func formattedRelativeDate(_ date: Date, relativeTo now: Date = Date()) -> String {
-        if abs(now.timeIntervalSince(date)) < 60 {
-            return String(localized: "Now")
-        }
-        return relativeDateFormatter.localizedString(for: date, relativeTo: now)
     }
 }

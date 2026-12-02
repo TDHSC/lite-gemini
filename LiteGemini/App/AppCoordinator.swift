@@ -5,18 +5,39 @@ import WebKit
 
 // MARK: - HiddenSessionWebViewHost
 
-/// Mounts a `GeminiSessionEngine`'s `WKWebView` with valid non-zero geometry behind the opaque/glass
-/// native layer so WebKit keeps layout and `requestAnimationFrame` active for `GeminiActionDriver`
-/// without intercepting clicks or accessibility traversal.
-struct HiddenSessionWebViewHost: NSViewRepresentable {
+/// Mounts a `GeminiSessionEngine`'s `WKWebView` with desktop viewport geometry (`1280×800`) inside a
+/// `1×1` non-expanding SwiftUI anchor so Gemini Web always renders desktop controls (`isDesktop = true`,
+/// `<gem-popover>` menus instead of mobile bottom sheets) without affecting narrow `360×400` window sizing.
+struct HiddenSessionWebViewHost: View {
+
+    static let desktopViewportSize = CGSize(width: 1280, height: 800)
 
     let webView: WKWebView
 
-    func makeNSView(context: Context) -> WKWebView {
-        webView
+    var body: some View {
+        Color.clear
+            .frame(width: 1, height: 1)
+            .overlay(alignment: .topLeading) {
+                Representable(webView: webView)
+                    .frame(
+                        width: Self.desktopViewportSize.width,
+                        height: Self.desktopViewportSize.height
+                    )
+            }
+            .opacity(0.001)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
     }
 
-    func updateNSView(_ nsView: WKWebView, context: Context) {}
+    private struct Representable: NSViewRepresentable {
+        let webView: WKWebView
+
+        func makeNSView(context: Context) -> WKWebView {
+            webView
+        }
+
+        func updateNSView(_ nsView: WKWebView, context: Context) {}
+    }
 }
 
 // MARK: - NativeEmptyConversationView
@@ -86,6 +107,9 @@ final class AppCoordinator: ObservableObject {
 
     // MARK: - Owned Subsystems
 
+    let accountRegistry: AccountRegistry
+    let popupCoordinator: PopupCoordinator
+    let downloadManager: DownloadManager
     let classicWebViewModel: ClassicWebViewModel
     let mainSessionEngine: GeminiSessionEngine
     let workspaceStore: MainWorkspaceStore
@@ -111,32 +135,44 @@ final class AppCoordinator: ObservableObject {
 
     // MARK: - Initialization
 
-    init(settings: SettingsManager = .shared) {
-        let classicVM = ClassicWebViewModel()
+    init(
+        settings: SettingsManager = .shared,
+        accountRegistry: AccountRegistry = .shared,
+        popupCoordinator: PopupCoordinator = PopupCoordinator(),
+        downloadManager: DownloadManager = DownloadManager()
+    ) {
+        self.accountRegistry = accountRegistry
+        self.popupCoordinator = popupCoordinator
+        self.downloadManager = downloadManager
+
+        let classicVM = ClassicWebViewModel(
+            popupCoordinator: popupCoordinator,
+            downloadManager: downloadManager
+        )
         let sharedCache = SWRConversationCache()
         let weakBox = WeakCoordinatorBox()
 
-        let mainEngine = GeminiSessionEngine(
-            websiteDataStore: .default(),
-            downloadManager: classicVM.downloadManager,
+        let mainEngine = Self.makeSessionEngine(
+            popupCoordinator: popupCoordinator,
+            downloadManager: downloadManager,
+            accountRegistry: accountRegistry,
             userAgent: settings.userAgent,
-            surfaceBackgroundColor: AppDelegate.geminiSurfaceNSColor,
             defaultTemporaryChat: { SettingsManager.shared.defaultTemporaryChat }
         )
 
         let workspace = MainWorkspaceStore(
             transport: mainEngine,
             cache: sharedCache,
-            btwTransportFactory: { [weak classicVM] in
-                let btwEngine = GeminiSessionEngine(
-                    websiteDataStore: .default(),
+            btwTransportFactory: {
+                let btwEngine = weakBox.coordinator?.makeSessionEngine(
+                    defaultTemporaryChat: { true }
+                ) ?? Self.makeSessionEngine(
+                    popupCoordinator: popupCoordinator,
+                    downloadManager: downloadManager,
+                    accountRegistry: accountRegistry,
                     userAgent: SettingsManager.shared.userAgent,
-                    surfaceBackgroundColor: AppDelegate.geminiSurfaceNSColor,
                     defaultTemporaryChat: { true }
                 )
-                btwEngine.onDownloadNotice = { [weak classicVM] notice in
-                    classicVM?.downloadNotice = notice
-                }
                 weakBox.coordinator?.activeBtwEngine = btwEngine
                 return btwEngine
             },
@@ -156,10 +192,15 @@ final class AppCoordinator: ObservableObject {
                 classicVM?.webView.url
             },
             loadWebURL: { [weak classicVM] url in
-                classicVM?.webView.load(URLRequest(url: url))
+                classicVM?.loadURL(url)
             },
             reloadWebView: { [weak classicVM] in
-                classicVM?.webView.reload()
+                guard let classicVM else { return }
+                if classicVM.webView.url != nil {
+                    classicVM.webView.reload()
+                } else {
+                    classicVM.activateIfNeeded()
+                }
             }
         )
 
@@ -169,34 +210,45 @@ final class AppCoordinator: ObservableObject {
         self.handoffCoordinator = handoff
 
         let quickController = QuickWorkspaceController(
-            transportFactory: { [weak classicVM] in
-                let quickEngine = GeminiSessionEngine(
-                    websiteDataStore: .default(),
+            transportFactory: {
+                let quickEngine = weakBox.coordinator?.makeSessionEngine(
+                    defaultTemporaryChat: { SettingsManager.shared.quickModeTemporaryChat }
+                ) ?? Self.makeSessionEngine(
+                    popupCoordinator: popupCoordinator,
+                    downloadManager: downloadManager,
+                    accountRegistry: accountRegistry,
                     userAgent: SettingsManager.shared.userAgent,
-                    surfaceBackgroundColor: AppDelegate.geminiSurfaceNSColor,
                     defaultTemporaryChat: { SettingsManager.shared.quickModeTemporaryChat }
                 )
-                quickEngine.onDownloadNotice = { [weak classicVM] notice in
-                    classicVM?.downloadNotice = notice
-                }
                 weakBox.coordinator?.activeQuickEngine = quickEngine
                 return quickEngine
             },
             cache: sharedCache,
-            activeAuthUserProvider: { [weak workspace] in
-                workspace?.activeAuthUserIndex
+            activeAuthUserProvider: { [weak workspace, weak accountRegistry] in
+                workspace?.activeAuthUserIndex ?? accountRegistry?.lastActiveAuthUserIndex
             }
         )
         self.quickWorkspaceController = quickController
         weakBox.coordinator = self
 
-        mainEngine.onDownloadNotice = { [weak classicVM] notice in
-            classicVM?.downloadNotice = notice
+        accountRegistry.onActiveAccountIndexChanged = { [weak quickController] _ in
+            quickController?.handleActiveAccountSwitched()
         }
 
         self.quickPanelController = QuickPanelController(controller: quickController) { [weak self] in
             guard let self else { return AnyView(EmptyView()) }
             return AnyView(self.makeQuickPanelContent())
+        }
+
+        // Restore cached active account & recent chats in 0ms on cold launch; when Native Mode is active,
+        // `bootstrapMainNativeEngineIfNeeded()` runs `loadInitialState` immediately after and triggers
+        // revalidation once home auth completes so we don't start and cancel a duplicate navigation.
+        if let restoredActive = accountRegistry.preferredActiveAccount {
+            _ = workspace.restoreOnColdStart(
+                for: restoredActive,
+                availableAccounts: accountRegistry.accounts,
+                scheduleRevalidation: !settings.isNativeUIActive
+            )
         }
 
         bindSettingsAndHotKeys(settings: settings)
@@ -206,14 +258,49 @@ final class AppCoordinator: ObservableObject {
         }
     }
 
+    // MARK: - Session Engine Factory
+
+    /// Builds a `GeminiSessionEngine` wired to the coordinator's shared `PopupCoordinator`,
+    /// `DownloadManager`, `AccountRegistry`, and active `userAgent`.
+    func makeSessionEngine(
+        defaultTemporaryChat: @escaping () -> Bool
+    ) -> GeminiSessionEngine {
+        Self.makeSessionEngine(
+            popupCoordinator: popupCoordinator,
+            downloadManager: downloadManager,
+            accountRegistry: accountRegistry,
+            userAgent: SettingsManager.shared.userAgent,
+            defaultTemporaryChat: defaultTemporaryChat
+        )
+    }
+
+    private static func makeSessionEngine(
+        popupCoordinator: PopupCoordinator,
+        downloadManager: DownloadManager,
+        accountRegistry: AccountRegistry,
+        userAgent: String,
+        defaultTemporaryChat: @escaping () -> Bool
+    ) -> GeminiSessionEngine {
+        GeminiSessionEngine(
+            websiteDataStore: .default(),
+            popupCoordinator: popupCoordinator,
+            downloadManager: downloadManager,
+            userAgent: userAgent,
+            surfaceBackgroundColor: AppDelegate.geminiSurfaceNSColor,
+            defaultTemporaryChat: defaultTemporaryChat,
+            accountRegistry: accountRegistry
+        )
+    }
+
     // MARK: - Public Actions
 
     func bootstrapMainNativeEngineIfNeeded() {
         guard !hasBootstrappedMainNativeEngine else { return }
         hasBootstrappedMainNativeEngine = true
+        let initialAuthUser = accountRegistry.lastActiveAuthUserIndex
         Task { @MainActor [weak self] in
             guard let self else { return }
-            await self.workspaceStore.loadInitialState()
+            await self.workspaceStore.loadInitialState(authUser: initialAuthUser)
         }
     }
 
@@ -269,6 +356,7 @@ final class AppCoordinator: ObservableObject {
             workspaceStore.openBtwPanel(withQuotedText: selectedText)
         } else if workspaceStore.btwStore.isPresented {
             workspaceStore.btwStore.close()
+            focusMainComposer()
         } else {
             workspaceStore.openBtwPanel(withQuotedText: nil)
         }
@@ -287,7 +375,7 @@ final class AppCoordinator: ObservableObject {
     }
 
     func saveInlineImage(_ attachment: ImageAttachment) {
-        classicWebViewModel.downloadManager.saveImageAttachment(attachment)
+        downloadManager.saveImageAttachment(attachment)
     }
 
     func openArtifactInMainWebMode(conversationId: String?) {
@@ -311,8 +399,8 @@ final class AppCoordinator: ObservableObject {
     // MARK: - Private Wiring
 
     private func bindSettingsAndHotKeys(settings: SettingsManager) {
-        HotKeyManager.shared.onQuickNewHotKey = { [weak self] in
-            self?.quickWorkspaceController.triggerNewQuickChat()
+        HotKeyManager.shared.onQuickNewHotKey = { [weak self] temporary in
+            self?.quickWorkspaceController.triggerNewQuickChat(temporaryOverride: temporary)
         }
         HotKeyManager.shared.onQuickRecentHotKey = { [weak self] in
             self?.quickWorkspaceController.triggerRecentQuickChat()
@@ -336,15 +424,19 @@ final class AppCoordinator: ObservableObject {
             .store(in: &cancellables)
     }
 
+    private func closeQuickAndOpenMainWebMode(conversationId: String? = nil) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.quickWorkspaceController.closeQuickWindow()
+            self.openArtifactInMainWebMode(conversationId: conversationId)
+        }
+    }
+
     @ViewBuilder
     private func makeQuickPanelContent() -> some View {
         ZStack {
             if let quickEngine = activeQuickEngine {
                 HiddenSessionWebViewHost(webView: quickEngine.webView)
-                    .frame(width: 320, height: 240)
-                    .opacity(0.001)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
             }
 
             QuickRootView(
@@ -364,11 +456,7 @@ final class AppCoordinator: ObservableObject {
                     self.activeQuickEngine?.openSignInPopup()
                 },
                 onSwitchToWebMode: { [weak self] in
-                    guard let self else { return }
-                    Task { @MainActor in
-                        await self.quickWorkspaceController.closeQuickWindow()
-                        self.openArtifactInMainWebMode(conversationId: nil)
-                    }
+                    self?.closeQuickAndOpenMainWebMode()
                 },
                 onBarHeightChanged: { [weak self] height in
                     self?.quickPanelController.updateIntrinsicBarHeight(height)
@@ -384,11 +472,7 @@ final class AppCoordinator: ObservableObject {
                             coordinator?.openQuickArtifactInMainWindow(artifact)
                         },
                         onOpenInWebMode: { [weak coordinator] convId in
-                            guard let coordinator else { return }
-                            Task { @MainActor in
-                                await coordinator.quickWorkspaceController.closeQuickWindow()
-                                coordinator.openArtifactInMainWebMode(conversationId: convId)
-                            }
+                            coordinator?.closeQuickAndOpenMainWebMode(conversationId: convId)
                         },
                         onSaveInlineImage: { [weak coordinator] attachment in
                             coordinator?.saveInlineImage(attachment)
@@ -411,11 +495,7 @@ final class AppCoordinator: ObservableObject {
                                     quickModeTempBinding: coordinator.quickWorkspaceController.temporaryChatBinding,
                                     focusTrigger: coordinator.quickWorkspaceController.focusTrigger,
                                     onOpenFolderInWebMode: { [weak coordinator] in
-                                        guard let coordinator else { return }
-                                        Task { @MainActor in
-                                            await coordinator.quickWorkspaceController.closeQuickWindow()
-                                            coordinator.openArtifactInMainWebMode(conversationId: nil)
-                                        }
+                                        coordinator?.closeQuickAndOpenMainWebMode()
                                     },
                                     onEscapeUnhandled: { [weak coordinator] in
                                         _ = coordinator?.quickWorkspaceController.handleEscapeKey()

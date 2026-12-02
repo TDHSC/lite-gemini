@@ -34,23 +34,32 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if flag {
-            return true
-        } else {
-            // Show the main window, not any key window: a popup could otherwise be
-            // brought forward instead of the main window
-            if sender.windows.contains(where: { $0.delegate is AppDelegate }) {
+        let mainWindows = WindowVisibility.shared.mainWindows
+        if !mainWindows.isEmpty {
+            let visibleMainWindow = mainWindows.first { $0.isVisible && !$0.isMiniaturized }
+            if visibleMainWindow == nil {
+                // Show the main window (including deminiaturizing or recovering when only a popup/Quick Mode/Settings is open)
                 WindowVisibility.shared.show()
+                return false
+            }
+            if let visibleMainWindow, NSApp.keyWindow == nil || NSApp.keyWindow === visibleMainWindow {
+                visibleMainWindow.makeKeyAndOrderFront(nil)
+                NotificationCenter.default.post(name: .mainWindowDidShow, object: visibleMainWindow)
                 return false
             }
             return true
         }
+        return true
     }
 
-    /// Every way back into the app (reopening it, the hotkey, a notification) brings back
-    /// the Dock icon and menu bar that hiding to the background removed
+    /// Every way back into the main app (reopening it, the main hotkey, a notification) brings back
+    /// the Dock icon and menu bar that hiding to the background removed, without promoting the Dock
+    /// icon when only a non-activating floating panel (Quick Mode) is summoned.
     func applicationWillBecomeActive(_ notification: Notification) {
-        if NSApp.activationPolicy() != .regular {
+        let hasVisibleStandardWindow = NSApp.windows.contains { window in
+            window.isVisible && window.canBecomeKey && !((window as? NSPanel)?.isFloatingPanel ?? false)
+        }
+        if hasVisibleStandardWindow && NSApp.activationPolicy() != .regular {
             NSApp.setActivationPolicy(.regular)
         }
     }
@@ -105,6 +114,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.isMovableByWindowBackground = false
         Self.applyWindowSurfaceAppearance(for: window, isNativeUIActive: SettingsManager.shared.isNativeUIActive)
         window.toolbar = nil
+        if window.isVisible && (NSApp.isActive || window.isKeyWindow) {
+            NotificationCenter.default.post(name: .mainWindowDidShow, object: window)
+        }
     }
 }
 

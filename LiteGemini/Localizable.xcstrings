@@ -1131,6 +1131,16 @@
         }
       }
     },
+    "Main Window" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "主窗口"
+          }
+        }
+      }
+    },
     "New Chat" : {
       "localizations" : {
         "zh-Hans" : {
@@ -1157,6 +1167,36 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "新建快速对话"
+          }
+        }
+      }
+    },
+    "New Temporary Chat" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "新建临时对话"
+          }
+        }
+      }
+    },
+    "New Temporary Quick Chat" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "新建临时快速对话"
+          }
+        }
+      }
+    },
+    "Shortcut %@ is already used by \"%@\"." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "快捷键 %@ 已被「%@」占用。"
           }
         }
       }

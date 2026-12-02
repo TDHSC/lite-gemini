@@ -178,15 +178,16 @@ struct ComposerQuoteBannerListView: View {
             Spacer(minLength: 4)
 
             if let onDismissMaxCapBanner {
-                Button(action: onDismissMaxCapBanner) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .glassOrb(size: 20, variant: .clear, interactive: true)
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(Text("Dismiss"))
+                GlassIconOrbButton(
+                    systemName: "xmark",
+                    size: 20,
+                    iconSize: 9,
+                    iconWeight: .semibold,
+                    idleOpacity: 0.62,
+                    hoverOpacity: 0.94,
+                    accessibilityLabelText: String(localized: "Dismiss"),
+                    action: onDismissMaxCapBanner
+                )
             }
         }
         .padding(.horizontal, 10)
@@ -208,7 +209,6 @@ private struct ComposerQuoteBannerRowView: View {
     let onExpandOverflow: () -> Void
     let onRemove: () -> Void
 
-    @State private var isHoveringDismiss: Bool = false
     @State private var isHoveringOverflow: Bool = false
 
     var body: some View {
@@ -257,26 +257,16 @@ private struct ComposerQuoteBannerRowView: View {
                     .accessibilityLabel(Text("Show \(overflowCount) more quotes"))
                 }
 
-                Button(action: onRemove) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(Color.primary.opacity(isHoveringDismiss ? 0.94 : 0.62))
-                        .glassOrb(
-                            size: 22,
-                            variant: .clear,
-                            tint: isHoveringDismiss ? LiquidGlassColors.hoverHighlight : nil,
-                            interactive: true
-                        )
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .onHover { hovering in
-                    withAnimation(.easeInOut(duration: 0.12)) {
-                        isHoveringDismiss = hovering
-                    }
-                }
-                .help(String(localized: "Remove quote"))
-                .accessibilityLabel(Text("Remove quote"))
+                GlassIconOrbButton(
+                    systemName: "xmark",
+                    size: 22,
+                    iconSize: 9,
+                    iconWeight: .semibold,
+                    idleOpacity: 0.62,
+                    hoverOpacity: 0.94,
+                    helpText: String(localized: "Remove quote"),
+                    action: onRemove
+                )
             }
         }
         .padding(.leading, 10)

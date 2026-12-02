@@ -590,11 +590,137 @@ nonisolated struct StreamingDeltaAccumulator: Sendable {
     }
 }
 
+// MARK: - GeminiWireFraming
+
+/// Shared wire-framing utilities reused across `GeminiPayloadParser`, `LegacyBoqStreamBuffer`,
+/// and `GeminiGraphQLClient`.
+nonisolated enum GeminiWireFraming {
+
+    /// Trims leading whitespace and strips Google's `)]}'` XSSI guard prefix, an optional `,`,
+    /// and at most one leading `\r?\n` line break.
+    static func stripXSSIPrefix(_ raw: String) -> String {
+        let scalars = raw.unicodeScalars
+        var start = scalars.startIndex
+        while start < scalars.endIndex, CharacterSet.whitespacesAndNewlines.contains(scalars[start]) {
+            start = scalars.index(after: start)
+        }
+
+        let marker = ")]}'"
+        let afterLeading = raw[start...]
+        guard afterLeading.hasPrefix(marker) else {
+            return String(afterLeading)
+        }
+
+        var cursor = scalars.index(start, offsetBy: marker.unicodeScalars.count)
+        if cursor < scalars.endIndex, scalars[cursor] == "," {
+            cursor = scalars.index(after: cursor)
+        }
+        if cursor < scalars.endIndex, scalars[cursor] == "\r" {
+            let next = scalars.index(after: cursor)
+            if next < scalars.endIndex, scalars[next] == "\n" {
+                cursor = scalars.index(after: next)
+            }
+        } else if cursor < scalars.endIndex, scalars[cursor] == "\n" {
+            cursor = scalars.index(after: cursor)
+        }
+        return String(raw[cursor...])
+    }
+
+    /// Strictly decodes standard or URL-safe base64 after stripping internal ASCII whitespace,
+    /// converting `-`/`_` to `+`/`/`, rejecting `remainder == 1`, adding `=` padding, and rejecting empty bytes.
+    static func decodeBase64Flexible(_ raw: String) -> Data? {
+        var normalized = String()
+        normalized.reserveCapacity(raw.utf8.count)
+        for scalar in raw.unicodeScalars {
+            switch scalar {
+            case " ", "\t", "\n", "\r":
+                continue
+            case "-":
+                normalized.unicodeScalars.append("+")
+            case "_":
+                normalized.unicodeScalars.append("/")
+            default:
+                normalized.unicodeScalars.append(scalar)
+            }
+        }
+        guard !normalized.isEmpty else {
+            return nil
+        }
+
+        let remainder = normalized.unicodeScalars.count % 4
+        if remainder == 1 {
+            return nil
+        }
+        if remainder > 0 {
+            normalized.append(String(repeating: "=", count: 4 - remainder))
+        }
+
+        guard let data = Data(base64Encoded: normalized), !data.isEmpty else {
+            return nil
+        }
+        return data
+    }
+
+    /// Parses timestamps encoded as `[seconds, nanos]`, `{"seconds", "nanos"}`,
+    /// numeric epoch seconds/milliseconds, or ISO-8601 strings.
+    static func parseFlexibleTimestamp(_ json: JSONValue?) -> Date? {
+        guard let json, !json.isNull else {
+            return nil
+        }
+
+        if let seconds = json[0]?.doubleValue {
+            let normalizedSeconds = seconds > 1_000_000_000_000 ? (seconds / 1000.0) : seconds
+            let nanos = json[1]?.doubleValue ?? 0
+            return Date(timeIntervalSince1970: normalizedSeconds + nanos / 1_000_000_000.0)
+        }
+
+        if let seconds = json["seconds"]?.doubleValue, seconds > 0 {
+            let normalizedSeconds = seconds > 1_000_000_000_000 ? (seconds / 1000.0) : seconds
+            let nanos = json["nanos"]?.doubleValue ?? 0
+            return Date(timeIntervalSince1970: normalizedSeconds + nanos / 1_000_000_000.0)
+        }
+
+        if let numeric = json.doubleValue, numeric > 0 {
+            let seconds = numeric > 1_000_000_000_000 ? (numeric / 1000.0) : numeric
+            return Date(timeIntervalSince1970: seconds)
+        }
+
+        if let iso = json.nonEmptyStringValue {
+            if let fractional = try? Date(iso, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true)) {
+                return fractional
+            }
+            if let standard = try? Date(iso, strategy: .iso8601) {
+                return standard
+            }
+        }
+
+        return nil
+    }
+
+    /// Normalizes a non-empty Gemini conversation identifier to canonical `"c_..."` format.
+    static func canonicalConversationId(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        let prefix = GeminiBridgeSelectors.WireFormat.conversationIdPrefix
+        if trimmed.hasPrefix(prefix) || trimmed.contains("_") {
+            return trimmed
+        }
+        return prefix + trimmed
+    }
+}
+
 // MARK: - Incremental Stream Buffers
+
+/// Common incremental streaming parser interface implemented by all three Gemini stream transports.
+nonisolated protocol IncrementalStreamBuffer {
+    mutating func append(_ chunk: String) -> [StreamParseOutput]
+    mutating func finish() -> [StreamParseOutput]
+}
 
 /// Stateful incremental parser for Transport A: WebChannel `/v1/processSession` length-prefixed
 /// base64 protobuf frames (`<len>\n[[<seq>,["<base64-protobuf>"]]]`).
-nonisolated struct WebChannelStreamBuffer: Sendable {
+nonisolated struct WebChannelStreamBuffer: IncrementalStreamBuffer, Sendable {
 
     private var buffer: String = ""
     private var consumedSnapshotUTF16Count: Int = 0
@@ -606,6 +732,11 @@ nonisolated struct WebChannelStreamBuffer: Sendable {
         }
         buffer.append(chunk)
         return drainCompleteFrames()
+    }
+
+    /// `IncrementalStreamBuffer` entrypoint wrapping decoded frames in `StreamParseOutput`.
+    mutating func append(_ chunk: String) -> [StreamParseOutput] {
+        appendDelta(chunk).map(StreamParseOutput.frame)
     }
 
     /// Ingests a cumulative `XHR.responseText` snapshot, slicing only the unread suffix.
@@ -624,6 +755,16 @@ nonisolated struct WebChannelStreamBuffer: Sendable {
 
     /// Flushes any trailing unframed line when the stream ends.
     mutating func finish() -> [ParsedStreamFrame] {
+        flushFrames()
+    }
+
+    /// `IncrementalStreamBuffer` flush entrypoint returning `StreamParseOutput` entries.
+    @_disfavoredOverload
+    mutating func finish() -> [StreamParseOutput] {
+        flushFrames().map(StreamParseOutput.frame)
+    }
+
+    private mutating func flushFrames() -> [ParsedStreamFrame] {
         var frames = drainCompleteFrames()
         let remaining = GeminiPayloadParser.stripLeadingLengthLine(buffer).trimmingCharacters(in: .whitespacesAndNewlines)
         buffer = ""
@@ -645,7 +786,7 @@ nonisolated struct WebChannelStreamBuffer: Sendable {
 
 /// Stateful incremental parser for Transport B: SSE `/v1/conversations:streamGenerate?alt=sse`
 /// (`data: <JSPB JSON array>`).
-nonisolated struct SSEStreamBuffer: Sendable {
+nonisolated struct SSEStreamBuffer: IncrementalStreamBuffer, Sendable {
 
     private var remainder: String = ""
 
@@ -711,7 +852,7 @@ nonisolated struct SSEStreamBuffer: Sendable {
 
 /// Stateful incremental parser for Transport C: Legacy Boq
 /// `/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate` (`)]}'\n` + length-prefixed `wrb.fr`).
-nonisolated struct LegacyBoqStreamBuffer: Sendable {
+nonisolated struct LegacyBoqStreamBuffer: IncrementalStreamBuffer, Sendable {
 
     private var buffer: String = ""
     private var strippedXSSI: Bool = false
@@ -722,13 +863,13 @@ nonisolated struct LegacyBoqStreamBuffer: Sendable {
             return []
         }
         buffer.append(chunk)
-        stripXSSIIfNeeded()
+        stripXSSIIfNeeded(isEOF: false)
         return drainCompleteFrames()
     }
 
     /// Flushes any trailing unframed line when the stream ends.
     mutating func finish() -> [StreamParseOutput] {
-        stripXSSIIfNeeded()
+        stripXSSIIfNeeded(isEOF: true)
         var outputs = drainCompleteFrames()
         let remaining = GeminiPayloadParser.stripLeadingLengthLine(buffer).trimmingCharacters(in: .whitespacesAndNewlines)
         buffer = ""
@@ -738,25 +879,32 @@ nonisolated struct LegacyBoqStreamBuffer: Sendable {
         return outputs
     }
 
-    private mutating func stripXSSIIfNeeded() {
+    private mutating func stripXSSIIfNeeded(isEOF: Bool) {
         guard !strippedXSSI else {
             return
         }
-        let prefix = GeminiBridgeSelectors.WireFormat.xssiPrefix
-        if buffer.hasPrefix(prefix) {
-            buffer.removeFirst(prefix.count)
-            strippedXSSI = true
+        let scalars = buffer.unicodeScalars
+        var start = scalars.startIndex
+        while start < scalars.endIndex, CharacterSet.whitespacesAndNewlines.contains(scalars[start]) {
+            start = scalars.index(after: start)
+        }
+        guard start < scalars.endIndex else {
             return
         }
-        if buffer.hasPrefix(")]}'\r\n") {
-            buffer.removeFirst(6)
-            strippedXSSI = true
-            return
+
+        let tail = String(buffer[start...])
+        let marker = ")]}'"
+        if !isEOF {
+            if tail.unicodeScalars.count < marker.unicodeScalars.count, marker.hasPrefix(tail) {
+                return
+            }
+            if tail == marker || tail == "\(marker)," || tail == "\(marker)\r" || tail == "\(marker),\r" {
+                return
+            }
         }
-        // Only mark XSSI absent once we have enough prefix characters to be sure.
-        if buffer.count >= 6 {
-            strippedXSSI = true
-        }
+
+        buffer = GeminiWireFraming.stripXSSIPrefix(buffer)
+        strippedXSSI = true
     }
 
     private mutating func drainCompleteFrames() -> [StreamParseOutput] {
@@ -766,6 +914,235 @@ nonisolated struct LegacyBoqStreamBuffer: Sendable {
             outputs.append(contentsOf: GeminiPayloadParser.decodeLegacyBoqChunk(chunk))
         }
         return outputs
+    }
+}
+
+// MARK: - WireNode
+
+/// Unified 1-based protobuf / JSPB field accessor bridging binary `ProtoWireMessage`
+/// and JSPB `JSONValue` payloads through a single decoding track.
+private nonisolated enum WireNode {
+    case proto(ProtoWireMessage)
+    case jspb(JSONValue)
+
+    var isContainer: Bool {
+        switch self {
+        case .proto: true
+        case .jspb(let json): json.arrayValue != nil || json.objectValue != nil
+        }
+    }
+
+    var isNonEmpty: Bool {
+        switch self {
+        case .proto(let msg): !msg.fields.isEmpty
+        case .jspb(.string(let value)): !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .jspb(.array(let items)): !items.isEmpty
+        case .jspb(.object(let dict)): !dict.isEmpty
+        case .jspb: false
+        }
+    }
+
+    var directString: String? {
+        if case .jspb(let json) = self { return json.stringValue }
+        return nil
+    }
+
+    func string(_ field: Int) -> String? {
+        switch self {
+        case .proto(let msg):
+            for entry in msg.fields where entry.number == field {
+                if case .lengthDelimited(let data) = entry.value,
+                   let value = Self.protoString(from: data) {
+                    return value
+                }
+            }
+            return nil
+        case .jspb(let json):
+            return json[field - 1]?.stringValue
+        }
+    }
+
+    func trimmedString(_ field: Int) -> String? {
+        GeminiPayloadParser.nonEmptyTrimmed(string(field))
+    }
+
+    func strings(_ field: Int) -> [String] {
+        switch self {
+        case .proto(let msg):
+            return msg.fields.compactMap { entry in
+                guard entry.number == field,
+                      case .lengthDelimited(let data) = entry.value else { return nil }
+                return Self.protoString(from: data)
+            }
+        case .jspb(let json):
+            guard let value = json[field - 1] else { return [] }
+            if let items = value.arrayValue { return items.compactMap(\.stringValue) }
+            return value.stringValue.map { [$0] } ?? []
+        }
+    }
+
+    func int(_ field: Int) -> Int? {
+        switch self {
+        case .proto(let msg): msg.firstInt(field)
+        case .jspb(let json): json[field - 1]?.intValue
+        }
+    }
+
+    func bool(_ field: Int) -> Bool? {
+        switch self {
+        case .proto(let msg): msg.firstBool(field)
+        case .jspb(let json): json[field - 1]?.boolValue
+        }
+    }
+
+    func submessage(_ field: Int) -> WireNode? {
+        switch self {
+        case .proto(let msg):
+            return msg.firstSubmessage(field).map(WireNode.proto)
+        case .jspb(let json):
+            guard let child = json[field - 1],
+                  !child.isNull,
+                  child.arrayValue != nil || child.objectValue != nil else { return nil }
+            return .jspb(child)
+        }
+    }
+
+    func repeatedSubmessages(_ field: Int) -> [WireNode] {
+        switch self {
+        case .proto(let msg):
+            return msg.allSubmessages(field).map(WireNode.proto)
+        case .jspb(let json):
+            return (json[field - 1]?.arrayValue ?? []).compactMap { $0.isNull ? nil : .jspb($0) }
+        }
+    }
+
+    func containerNodes(_ field: Int) -> [WireNode] {
+        switch self {
+        case .proto(let msg): msg.allSubmessages(field).map(WireNode.proto)
+        case .jspb: submessage(field).map { [$0] } ?? []
+        }
+    }
+
+    /// Reads text segments from a field encoded as either a `_.VYd` submessage (`field 1` repeated strings),
+    /// a JSPB string array, or a direct string.
+    func textField(_ field: Int) -> String {
+        switch self {
+        case .proto:
+            let nested = submessage(field)?.strings(1) ?? []
+            return nested.isEmpty ? strings(field).joined() : nested.joined()
+        case .jspb:
+            let direct = strings(field)
+            return direct.isEmpty ? (submessage(field)?.strings(1).joined() ?? "") : direct.joined()
+        }
+    }
+
+    func collectLeafStrings(maxDepth: Int = 6, limit: Int = 24) -> [String] {
+        guard maxDepth > 0, limit > 0 else { return [] }
+        var results: [String] = []
+        visitLeafStrings(maxDepth: maxDepth) { value in
+            results.append(value)
+            return results.count < limit
+        }
+        return results
+    }
+
+    func findFirstHTTPURL(maxDepth: Int = 6) -> String? {
+        guard maxDepth > 0 else { return nil }
+        var found: String?
+        visitLeafStrings(maxDepth: maxDepth) { value in
+            if GeminiPayloadParser.isHTTPURL(value) {
+                found = value
+                return false
+            }
+            return true
+        }
+        return found
+    }
+
+    func firstReadableTitle() -> String? {
+        collectLeafStrings(maxDepth: 6, limit: 8).first {
+            !GeminiPayloadParser.isHTTPURL($0)
+                && !GeminiPayloadParser.isLikelyOpaqueToken($0)
+                && $0.count <= 120
+        }
+    }
+
+    private func visitLeafStrings(maxDepth: Int, _ visit: (String) -> Bool) {
+        var keepGoing = true
+
+        func walkProto(_ message: ProtoWireMessage, depth: Int) {
+            guard keepGoing, depth < maxDepth else { return }
+            for field in message.fields where keepGoing {
+                guard case .lengthDelimited(let data) = field.value, !data.isEmpty else { continue }
+                if let nested = Self.decodeProtoSubmessageIfLikely(data) {
+                    walkProto(nested, depth: depth + 1)
+                } else if let str = String(data: data, encoding: .utf8) {
+                    let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        keepGoing = visit(trimmed)
+                    }
+                }
+            }
+        }
+
+        func walkJSON(_ current: JSONValue, depth: Int) {
+            guard keepGoing, depth < maxDepth else { return }
+            switch current {
+            case .string(let value):
+                let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    keepGoing = visit(trimmed)
+                }
+            case .array(let items):
+                for item in items where keepGoing {
+                    walkJSON(item, depth: depth + 1)
+                }
+            case .object(let dict):
+                for key in dict.keys.sorted() where keepGoing {
+                    if let val = dict[key] {
+                        walkJSON(val, depth: depth + 1)
+                    }
+                }
+            default:
+                break
+            }
+        }
+
+        switch self {
+        case .proto(let message): walkProto(message, depth: 0)
+        case .jspb(let json): walkJSON(json, depth: 0)
+        }
+    }
+
+    private static func protoString(from data: Data) -> String? {
+        guard decodeProtoSubmessageIfLikely(data) == nil else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    /// Distinguishes embedded protobuf submessages from raw UTF-8 strings: binary submessages
+    /// containing ASCII URLs often decode as valid UTF-8 with C0 control bytes (tags/lengths < 0x20).
+    static func decodeProtoSubmessageIfLikely(_ data: Data) -> ProtoWireMessage? {
+        guard !data.isEmpty else { return nil }
+        let hasControlByte = data.contains { $0 < 0x20 && $0 != 0x09 && $0 != 0x0A && $0 != 0x0D }
+        if hasControlByte || String(data: data, encoding: .utf8) == nil {
+            if let nested = ProtoWireMessage.decode(data), !nested.fields.isEmpty {
+                return nested
+            }
+            return nil
+        }
+        if data.first == 0x0A,
+           let nested = ProtoWireMessage.decode(data),
+           nested.fields.count == 1,
+           case .lengthDelimited(let inner) = nested.fields[0].value {
+            if let innerString = String(data: inner, encoding: .utf8),
+               GeminiPayloadParser.isHTTPURL(innerString) {
+                return nested
+            }
+            if decodeProtoSubmessageIfLikely(inner) != nil {
+                return nested
+            }
+        }
+        return nil
     }
 }
 
@@ -789,29 +1166,27 @@ nonisolated enum GeminiPayloadParser {
     /// Parses a complete WebChannel `/v1/processSession` buffer into cumulative `StreamingDelta` values.
     static func parseWebChannelDeltas(_ rawText: String) -> [StreamingDelta] {
         var streamBuffer = WebChannelStreamBuffer()
-        var frames = streamBuffer.appendDelta(rawText)
-        frames.append(contentsOf: streamBuffer.finish())
-        return frames.map(\.delta)
+        return parseStreamDeltas(rawText, using: &streamBuffer)
     }
 
     /// Parses a complete SSE `/v1/conversations:streamGenerate?alt=sse` buffer into `StreamingDelta` values.
     static func parseSSEDeltas(_ rawText: String) -> [StreamingDelta] {
         var streamBuffer = SSEStreamBuffer()
-        var outputs = streamBuffer.append(rawText)
-        outputs.append(contentsOf: streamBuffer.finish())
-        return outputs.compactMap { output in
-            if case .frame(let frame) = output {
-                return frame.delta
-            }
-            return nil
-        }
+        return parseStreamDeltas(rawText, using: &streamBuffer)
     }
 
     /// Parses a complete legacy Boq `StreamGenerate` buffer into `StreamingDelta` values.
     static func parseLegacyBoqDeltas(_ rawText: String) -> [StreamingDelta] {
         var streamBuffer = LegacyBoqStreamBuffer()
-        var outputs = streamBuffer.append(rawText)
-        outputs.append(contentsOf: streamBuffer.finish())
+        return parseStreamDeltas(rawText, using: &streamBuffer)
+    }
+
+    private static func parseStreamDeltas<B: IncrementalStreamBuffer>(
+        _ rawText: String,
+        using buffer: inout B
+    ) -> [StreamingDelta] {
+        var outputs = buffer.append(rawText)
+        outputs.append(contentsOf: buffer.finish())
         return outputs.compactMap { output in
             if case .frame(let frame) = output {
                 return frame.delta
@@ -820,12 +1195,12 @@ nonisolated enum GeminiPayloadParser {
         }
     }
 
-    // MARK: - StreamGenerateResponse (Protobuf)
+    // MARK: - StreamGenerateResponse (Protobuf & JSPB)
 
     /// Decodes a single base64-encoded WebChannel `ProcessSessionResponse` protobuf payload along
     /// `2 -> 7 -> 1 -> 4 -> 4` into `ParsedStreamFrame` entries.
     static func parseProcessSessionBase64(_ base64: String) -> [ParsedStreamFrame] {
-        guard let rawBytes = decodeBase64Flexible(base64) else {
+        guard let rawBytes = GeminiWireFraming.decodeBase64Flexible(base64) else {
             logParseError("WebChannel base64 decode failed (len=\(base64.count))")
             return []
         }
@@ -878,93 +1253,8 @@ nonisolated enum GeminiPayloadParser {
         proto message: ProtoWireMessage,
         forceFinal: Bool = false
     ) -> ParsedStreamFrame? {
-        typealias Field = GeminiBridgeSelectors.WireFormat.StreamResponseField
-
-        let idsMessage = message.firstSubmessage(Field.conversationIds.rawValue)
-        let conversationId = nonEmptyTrimmed(idsMessage?.firstString(1))
-        let responseId = nonEmptyTrimmed(idsMessage?.firstString(2))
-
-        let candidates = message.allSubmessages(Field.candidates.rawValue)
-        let primaryCandidate = candidates.first
-        let parsedCandidate = primaryCandidate.map { parseCandidate(proto: $0) }
-
-        let progressMessage = message.firstSubmessage(Field.progressStatus.rawValue)
-        let liveThinkingHeader = nonEmptyTrimmed(progressMessage?.firstSubmessage(6)?.firstString(1))
-        let liveThinkingActive = progressMessage?.firstBool(4)
-
-        let generatedTitle = nonEmptyTrimmed(message.firstSubmessage(Field.titleGeneration.rawValue)?.firstString(1))
-        let responseIsFinal = message.firstBool(Field.isFinal.rawValue) ?? false
-
-        let structuredMessages = message.allSubmessages(Field.structuredContent.rawValue)
-        let structuredResult = extractStructuredContent(proto: structuredMessages)
-
-        let modeId = nonEmptyTrimmed(message.firstString(Field.modeId.rawValue))
-        let modelAttributionName = nonEmptyTrimmed(message.firstString(Field.modelAttributionName.rawValue))
-        let tempStateRaw = message.firstInt(Field.temporaryChatState.rawValue)
-        let isTemporaryChat: Bool? = switch tempStateRaw {
-        case 1: false
-        case 2: true
-        default: nil
-        }
-
-        let markdown = firstNonEmpty(parsedCandidate?.markdown, structuredResult.fallbackMarkdown) ?? ""
-        let thinkingText = firstNonEmpty(parsedCandidate?.thinkingText, liveThinkingHeader)
-        let isFinal = forceFinal || responseIsFinal || (parsedCandidate?.isComplete == true)
-        let isThinkingComplete = resolveThinkingComplete(
-            thinkingText: thinkingText,
-            markdown: markdown,
-            liveThinkingActive: liveThinkingActive,
-            isFinal: isFinal
-        )
-
-        let images = mergeImages(existing: structuredResult.images, incoming: parsedCandidate?.images ?? [])
-        let citations = parsedCandidate?.citations ?? []
-        let artifacts = mergeArtifacts(existing: structuredResult.artifacts, incoming: parsedCandidate?.artifacts ?? [])
-        let followUps = structuredResult.followUps
-
-        // Require at least one recognizable `StreamGenerateResponse` signal before emitting a frame.
-        let hasSignal = conversationId != nil
-            || responseId != nil
-            || parsedCandidate != nil
-            || thinkingText != nil
-            || !markdown.isEmpty
-            || !images.isEmpty
-            || !citations.isEmpty
-            || !artifacts.isEmpty
-            || followUps != nil
-            || generatedTitle != nil
-            || isFinal
-            || modeId != nil
-            || isTemporaryChat != nil
-
-        guard hasSignal else {
-            return nil
-        }
-
-        let delta = StreamingDelta(
-            conversationId: conversationId,
-            responseId: responseId,
-            choiceId: parsedCandidate?.choiceId,
-            thinkingText: thinkingText,
-            isThinkingComplete: isThinkingComplete,
-            markdownSnapshot: markdown,
-            inlineImages: images,
-            citations: citations,
-            artifacts: artifacts,
-            followUps: followUps,
-            isFinal: isFinal
-        )
-
-        return ParsedStreamFrame(
-            delta: delta,
-            generatedTitle: generatedTitle,
-            modeId: modeId,
-            modelAttributionName: modelAttributionName,
-            isTemporaryChat: isTemporaryChat
-        )
+        parseStreamGenerateResponse(node: .proto(message), forceFinal: forceFinal)
     }
-
-    // MARK: - StreamGenerateResponse (JSPB JSON)
 
     /// Decodes a `StreamGenerateResponse` (`_.uv`) from a JSPB JSON array (SSE & legacy Boq).
     static func parseStreamGenerateResponse(
@@ -974,29 +1264,33 @@ nonisolated enum GeminiPayloadParser {
         guard json.arrayValue != nil else {
             return nil
         }
+        return parseStreamGenerateResponse(node: .jspb(json), forceFinal: forceFinal)
+    }
 
+    private static func parseStreamGenerateResponse(
+        node: WireNode,
+        forceFinal: Bool
+    ) -> ParsedStreamFrame? {
         typealias Field = GeminiBridgeSelectors.WireFormat.StreamResponseField
 
-        let idsNode = json[jspbIndex(Field.conversationIds)]
-        let conversationId = idsNode?[0]?.nonEmptyStringValue
-        let responseId = idsNode?[1]?.nonEmptyStringValue
+        let idsNode = node.submessage(Field.conversationIds.rawValue)
+        let conversationId = idsNode?.trimmedString(1)
+        let responseId = idsNode?.trimmedString(2)
 
-        let candidatesArray = json[jspbIndex(Field.candidates)]?.arrayValue ?? []
-        let primaryCandidate = candidatesArray.first.flatMap { parseCandidate(json: $0) }
+        let primaryCandidate = node.repeatedSubmessages(Field.candidates.rawValue).first.flatMap { parseCandidate(from: $0) }
 
-        let progressNode = json[jspbIndex(Field.progressStatus)]
-        let liveThinkingHeader = progressNode?[5]?[0]?.nonEmptyStringValue
-        let liveThinkingActive = progressNode?[3]?.boolValue
+        let progressNode = node.submessage(Field.progressStatus.rawValue)
+        let liveThinkingHeader = progressNode?.submessage(6)?.trimmedString(1)
+        let liveThinkingActive = progressNode?.bool(4)
 
-        let generatedTitle = json[jspbIndex(Field.titleGeneration)]?[0]?.nonEmptyStringValue
-        let responseIsFinal = json[jspbIndex(Field.isFinal)]?.boolValue ?? false
+        let generatedTitle = node.submessage(Field.titleGeneration.rawValue)?.trimmedString(1)
+        let responseIsFinal = node.bool(Field.isFinal.rawValue) ?? false
 
-        let structuredNode = json[jspbIndex(Field.structuredContent)]
-        let structuredResult = extractStructuredContent(json: structuredNode)
+        let structuredResult = extractStructuredContent(from: node.repeatedSubmessages(Field.structuredContent.rawValue))
 
-        let modeId = json[jspbIndex(Field.modeId)]?.nonEmptyStringValue
-        let modelAttributionName = json[jspbIndex(Field.modelAttributionName)]?.nonEmptyStringValue
-        let tempStateRaw = json[jspbIndex(Field.temporaryChatState)]?.intValue
+        let modeId = node.trimmedString(Field.modeId.rawValue)
+        let modelAttributionName = node.trimmedString(Field.modelAttributionName.rawValue)
+        let tempStateRaw = node.int(Field.temporaryChatState.rawValue)
         let isTemporaryChat: Bool? = switch tempStateRaw {
         case 1: false
         case 2: true
@@ -1018,6 +1312,7 @@ nonisolated enum GeminiPayloadParser {
         let artifacts = mergeArtifacts(existing: structuredResult.artifacts, incoming: primaryCandidate?.artifacts ?? [])
         let followUps = structuredResult.followUps
 
+        // Require at least one recognizable `StreamGenerateResponse` signal before emitting a frame.
         let hasSignal = conversationId != nil
             || responseId != nil
             || primaryCandidate != nil
@@ -1063,7 +1358,7 @@ nonisolated enum GeminiPayloadParser {
 
     /// Unwraps XSSI prefix `)]}'\n` and extracts all `wrb.fr` frames from a `batchexecute` response body.
     static func parseBatchExecuteEnvelope(_ rawText: String) -> [BatchExecuteEnvelopeFrame] {
-        var remaining = stripXSSIPrefix(rawText)
+        var remaining = GeminiWireFraming.stripXSSIPrefix(rawText)
         let chunks = extractLengthPrefixedChunks(from: &remaining)
         var frames: [BatchExecuteEnvelopeFrame] = []
 
@@ -1138,7 +1433,7 @@ nonisolated enum GeminiPayloadParser {
 
             let title = item[ItemIdx.title.rawValue]?.nonEmptyStringValue ?? "Untitled"
             let isPinned = item[ItemIdx.isPinned.rawValue]?.boolValue ?? false
-            let updatedAt = parseTimestamp(item[ItemIdx.updatedTimestamp.rawValue]) ?? Date(timeIntervalSince1970: 0)
+            let updatedAt = GeminiWireFraming.parseFlexibleTimestamp(item[ItemIdx.updatedTimestamp.rawValue]) ?? Date(timeIntervalSince1970: 0)
 
             summaries.append(ConversationSummary(
                 id: id,
@@ -1190,7 +1485,7 @@ nonisolated enum GeminiPayloadParser {
             let isFinal = modelResponseNode?[9]?.boolValue ?? true
             let structuredNode = modelResponseNode?[12]
 
-            let parsedCandidates = candidateNodes.compactMap { parseCandidate(json: $0) }
+            let parsedCandidates = candidateNodes.compactMap { parseCandidate(from: .jspb($0)) }
             let selectedCandidate: ParsedCandidate?
             if let selectedChoiceId {
                 selectedCandidate = parsedCandidates.first(where: { $0.choiceId == selectedChoiceId }) ?? parsedCandidates.first
@@ -1198,7 +1493,8 @@ nonisolated enum GeminiPayloadParser {
                 selectedCandidate = parsedCandidates.first
             }
 
-            let structuredResult = extractStructuredContent(json: structuredNode)
+            let structuredNodes = (structuredNode?.arrayValue ?? []).compactMap { $0.isNull ? nil : WireNode.jspb($0) }
+            let structuredResult = extractStructuredContent(from: structuredNodes)
             let markdown = firstNonEmpty(selectedCandidate?.markdown, structuredResult.fallbackMarkdown) ?? ""
             let images = mergeImages(existing: structuredResult.images, incoming: selectedCandidate?.images ?? [])
             let artifacts = mergeArtifacts(existing: structuredResult.artifacts, incoming: selectedCandidate?.artifacts ?? [])
@@ -1216,7 +1512,7 @@ nonisolated enum GeminiPayloadParser {
                 parts.append(.unsupportedArtifact(artifact))
             }
 
-            let explicitDate = parseTimestamp(rawTurn[TurnIdx.timestamp.rawValue])
+            let explicitDate = GeminiWireFraming.parseFlexibleTimestamp(rawTurn[TurnIdx.timestamp.rawValue])
             let createdAt = explicitDate ?? Date(timeIntervalSince1970: 0)
             let turnId = responseId ?? "\(conversationId ?? "turn")-\(index)"
 
@@ -1483,7 +1779,7 @@ nonisolated enum GeminiPayloadParser {
         }
 
         let urlAuthUser = boot?.pageURL.flatMap { extractAuthUserIndex(from: $0) }
-        let resolvedAuthUser = urlAuthUser ?? boot?.authUserIndex ?? 0
+        let resolvedAuthUser = boot?.authUserIndex ?? urlAuthUser ?? 0
         let resolvedDisplayName = firstNonEmpty(
             peopleProfile?.displayName,
             peopleProfile?.shortName,
@@ -1499,13 +1795,12 @@ nonisolated enum GeminiPayloadParser {
             authUserIndex: resolvedAuthUser
         )
 
-        var merged = existingAvailableAccounts.filter {
-            $0.scopeId != activeScope.scopeId && $0.authUserIndex != activeScope.authUserIndex
-        }
-        merged.append(activeScope)
-        merged.sort { $0.authUserIndex < $1.authUserIndex }
+        let merged = AccountScope.mergeList(existing: existingAvailableAccounts, incoming: [activeScope])
+        let enrichedActive = merged.first(where: {
+            $0.authUserIndex == activeScope.authUserIndex || $0.scopeId == activeScope.scopeId
+        }) ?? activeScope
 
-        return .signedIn(active: activeScope, available: merged)
+        return .signedIn(active: enrichedActive, available: merged)
     }
 
     // MARK: - Internal Framing Helpers
@@ -1691,79 +1986,62 @@ nonisolated enum GeminiPayloadParser {
         let followUps: FollowUpGroup?
     }
 
-    private static func parseCandidate(proto candidate: ProtoWireMessage) -> ParsedCandidate {
+    private static func parseCandidate(from candidate: WireNode) -> ParsedCandidate? {
+        if case .jspb(let json) = candidate, json.arrayValue == nil {
+            return nil
+        }
         typealias Field = GeminiBridgeSelectors.WireFormat.CandidateField
 
-        let choiceId = nonEmptyTrimmed(candidate.firstString(Field.choiceId.rawValue))
+        let choiceId = candidate.trimmedString(Field.choiceId.rawValue)
 
-        let contentMessage = candidate.firstSubmessage(Field.content.rawValue)
-        let primaryParts = contentMessage?.allStrings(1) ?? []
-        let primaryMarkdown = primaryParts.isEmpty
-            ? (candidate.firstString(Field.content.rawValue) ?? "")
-            : primaryParts.joined()
-
-        let alternateMarkdown = candidate.firstSubmessage(Field.alternateText.rawValue)?.firstString(1) ?? ""
+        let primaryMarkdown = candidate.textField(Field.content.rawValue)
+        let alternateMarkdown = candidate.submessage(Field.alternateText.rawValue)?.string(1) ?? ""
         let markdown = primaryMarkdown.isEmpty ? alternateMarkdown : primaryMarkdown
 
         var isComplete: Bool?
-        if let completionMsg = candidate.firstSubmessage(Field.completionState.rawValue),
-           let stateCode = completionMsg.firstInt(1) {
+        if let stateCode = candidate.submessage(Field.completionState.rawValue)?.int(1) {
             isComplete = (stateCode == 0 || stateCode == 2)
         }
 
-        let thinkingText = extractThoughts(proto: candidate.firstSubmessage(Field.thoughts.rawValue))
+        let thinkingText = extractThoughts(
+            from: candidate.submessage(Field.thoughts.rawValue),
+            directFallback: candidate.trimmedString(Field.thoughts.rawValue)
+        )
 
         var citations: [CitationLink] = []
-        if let inlineCitationsMsg = candidate.firstSubmessage(Field.inlineCitations.rawValue) {
-            citations.append(contentsOf: extractCitations(protoContainer: inlineCitationsMsg, repeatedField: 1))
+        if let inlineCitations = candidate.submessage(Field.inlineCitations.rawValue) {
+            citations.append(contentsOf: extractCitations(from: inlineCitations.repeatedSubmessages(1)))
         }
-        var artifacts: [ArtifactCardInfo] = []
-        if let attachmentsMsg = candidate.firstSubmessage(Field.attachments.rawValue) {
-            citations.append(contentsOf: extractCitations(protoContainer: attachmentsMsg, repeatedField: 13))
-            citations.append(contentsOf: extractCitations(protoContainer: attachmentsMsg, repeatedField: 41))
-            citations.append(contentsOf: extractCitations(protoContainer: attachmentsMsg, repeatedField: 45))
 
-            if let planCard = extractDeepResearchPlanArtifact(proto: attachmentsMsg, choiceId: choiceId) {
+        var artifacts: [ArtifactCardInfo] = []
+        if let attachments = candidate.submessage(Field.attachments.rawValue) {
+            for sourceField in [13, 41, 45] {
+                citations.append(contentsOf: extractCitations(from: attachments.repeatedSubmessages(sourceField)))
+            }
+            if let planCard = extractDeepResearchPlanArtifact(from: attachments, choiceId: choiceId) {
                 artifacts.append(planCard)
             }
+            artifacts.append(contentsOf: extractDynamicViewArtifacts(from: attachments, choiceId: choiceId))
+        }
 
-            let dynamicViews = attachmentsMsg.allSubmessages(77)
-            if !dynamicViews.isEmpty {
-                for (dynIdx, dynamicView) in dynamicViews.enumerated() {
-                    let dynId = nonEmptyTrimmed(dynamicView.firstString(1)) ?? "dynamic-view-\(choiceId ?? "0")-\(dynIdx)"
-                    let heightPx = positiveImageDimension(dynamicView.firstInt(3))
-                    let htmlData = usableMiniAppHTML(dynamicView.firstString(4))
-                    let isInlineViz = dynId.hasPrefix("im_") || htmlData != nil
-                    artifacts.append(ArtifactCardInfo(
-                        id: dynId,
-                        kind: isInlineViz ? .canvas : .extensionWidget,
-                        title: isInlineViz ? String(localized: "Interactive Visualization") : (nonEmptyTrimmed(dynamicView.firstString(2)) ?? "Interactive View"),
-                        subtitle: htmlData != nil ? "HTML" : "Interactive Gemini content",
-                        content: htmlData,
-                        language: htmlData != nil ? "html" : nil,
-                        htmlPreviewContent: htmlData,
-                        preferredHeightPx: heightPx,
-                        isInlineVisualization: isInlineViz ? true : nil
-                    ))
+        if let globalSources = candidate.submessage(Field.globalSources.rawValue) {
+            switch globalSources {
+            case .proto:
+                citations.append(contentsOf: extractCitations(from: globalSources.repeatedSubmessages(1)))
+            case .jspb:
+                let unwrapped = extractCitations(from: candidate.repeatedSubmessages(Field.globalSources.rawValue))
+                if !unwrapped.isEmpty {
+                    citations.append(contentsOf: unwrapped)
+                } else if let direct = citation(from: globalSources, index: citations.count) {
+                    citations.append(direct)
                 }
-            } else if let dynamicView = attachmentsMsg.firstSubmessage(77) ?? attachmentsMsg.firstString(77).map({ _ in ProtoWireMessage(fields: []) }) {
-                let dynamicTitle = nonEmptyTrimmed(dynamicView.firstString(1)) ?? "Interactive View"
-                artifacts.append(ArtifactCardInfo(
-                    id: "dynamic-view-\(choiceId ?? "0")",
-                    kind: .extensionWidget,
-                    title: dynamicTitle,
-                    subtitle: "Interactive Gemini content"
-                ))
             }
         }
-        if let globalSourcesMsg = candidate.firstSubmessage(Field.globalSources.rawValue) {
-            citations.append(contentsOf: extractCitations(protoContainer: globalSourcesMsg, repeatedField: 1))
-        }
 
-        let primaryArtifacts = candidate.allSubmessages(Field.artifacts.rawValue)
-        let secondaryArtifacts = candidate.allSubmessages(Field.secondaryArtifacts.rawValue)
-        for (idx, artifactMsg) in (primaryArtifacts + secondaryArtifacts).enumerated() {
-            if let artifact = extractArtifact(proto: artifactMsg, index: idx) {
+        let rawArtifacts = candidate.repeatedSubmessages(Field.artifacts.rawValue)
+            + candidate.repeatedSubmessages(Field.secondaryArtifacts.rawValue)
+        for (idx, artifactNode) in rawArtifacts.enumerated() {
+            if let artifact = extractArtifact(from: artifactNode, index: idx) {
                 artifacts.append(artifact)
             }
         }
@@ -1779,181 +2057,102 @@ nonisolated enum GeminiPayloadParser {
         )
     }
 
-    private static func parseCandidate(json candidate: JSONValue) -> ParsedCandidate? {
-        guard candidate.arrayValue != nil else {
-            return nil
+    private static func dynamicViewEntries(from attachments: WireNode) -> [WireNode] {
+        switch attachments {
+        case .proto(let attachmentsMsg):
+            let submessages = attachmentsMsg.allSubmessages(77)
+            if !submessages.isEmpty {
+                return submessages.map(WireNode.proto)
+            }
+            if let single = attachmentsMsg.firstSubmessage(77) {
+                return [.proto(single)]
+            }
+            if let rawText = attachments.trimmedString(77) {
+                return [.jspb(.string(rawText))]
+            }
+            return []
+        case .jspb(let attachmentsNode):
+            guard let dynamicView = attachmentsNode[76], !dynamicView.isNull else {
+                return []
+            }
+            if let items = dynamicView.arrayValue, !items.isEmpty, items.first?.arrayValue != nil {
+                return items.map(WireNode.jspb)
+            }
+            return [.jspb(dynamicView)]
         }
-        typealias Field = GeminiBridgeSelectors.WireFormat.CandidateField
+    }
 
-        let choiceId = candidate[jspbIndex(Field.choiceId)]?.nonEmptyStringValue
-
-        let contentNode = candidate[jspbIndex(Field.content)]
-        let primaryMarkdown: String
-        if let parts = contentNode?.arrayValue {
-            primaryMarkdown = parts.compactMap(\.stringValue).joined()
-        } else if let direct = contentNode?.stringValue {
-            primaryMarkdown = direct
-        } else {
-            primaryMarkdown = ""
-        }
-        let alternateMarkdown = candidate[jspbIndex(Field.alternateText)]?[0]?.stringValue ?? ""
-        let markdown = primaryMarkdown.isEmpty ? alternateMarkdown : primaryMarkdown
-
-        var isComplete: Bool?
-        if let stateCode = candidate[jspbIndex(Field.completionState)]?[0]?.intValue {
-            isComplete = (stateCode == 0 || stateCode == 2)
-        }
-
-        let thinkingText = extractThoughts(json: candidate[jspbIndex(Field.thoughts)])
-
-        var citations: [CitationLink] = []
-        if let inlineCitations = candidate[jspbIndex(Field.inlineCitations)]?[0] {
-            citations.append(contentsOf: extractCitations(json: inlineCitations))
-        }
-
+    private static func extractDynamicViewArtifacts(
+        from attachments: WireNode,
+        choiceId: String?
+    ) -> [ArtifactCardInfo] {
         var artifacts: [ArtifactCardInfo] = []
-        if let attachmentsNode = candidate[jspbIndex(Field.attachments)] {
-            if let sources13 = attachmentsNode[12] {
-                citations.append(contentsOf: extractCitations(json: sources13))
+        for (dynIdx, entry) in dynamicViewEntries(from: attachments).enumerated() {
+            guard entry.isNonEmpty else { continue }
+            let rawId = entry.trimmedString(1)
+            let heightPx = positiveImageDimension(entry.int(3) ?? parsePixelHeight(entry.string(2)))
+            let htmlData = usableMiniAppHTML(entry.string(4))
+            let isInlineViz = (rawId?.hasPrefix("im_") == true) || htmlData != nil
+            let resolvedId = rawId ?? "dynamic-view-\(choiceId ?? "0")-\(dynIdx)"
+            let title = isInlineViz
+                ? (entry.trimmedString(10) ?? String(localized: "Interactive Visualization"))
+                : (firstNonURLString([entry.string(2), entry.firstReadableTitle()]) ?? "Interactive View")
+            artifacts.append(ArtifactCardInfo(
+                id: resolvedId,
+                kind: isInlineViz ? .canvas : .extensionWidget,
+                title: title,
+                subtitle: htmlData != nil ? "HTML" : "Interactive Gemini content",
+                content: htmlData,
+                language: htmlData != nil ? "html" : nil,
+                htmlPreviewContent: htmlData,
+                preferredHeightPx: heightPx,
+                isInlineVisualization: isInlineViz ? true : nil
+            ))
+        }
+        return artifacts
+    }
+
+    private static func extractThoughts(
+        from thoughtsNode: WireNode?,
+        directFallback: String? = nil
+    ) -> String? {
+        if let thoughtsNode {
+            if let direct = nonEmptyTrimmed(thoughtsNode.directString) {
+                return direct
             }
-            if let sources41 = attachmentsNode[40] {
-                citations.append(contentsOf: extractCitations(json: sources41))
-            }
-            if let sources45 = attachmentsNode[44] {
-                citations.append(contentsOf: extractCitations(json: sources45))
-            }
-            if let planCard = extractDeepResearchPlanArtifact(json: attachmentsNode, choiceId: choiceId) {
-                artifacts.append(planCard)
-            }
-            if let dynamicView = attachmentsNode[76], !dynamicView.isNull {
-                let entries: [JSONValue]
-                if let items = dynamicView.arrayValue, !items.isEmpty, items.first?.arrayValue != nil {
-                    entries = items
-                } else {
-                    entries = [dynamicView]
+            let summary = thoughtsNode.trimmedString(1)
+            let stepNodes = thoughtsNode.repeatedSubmessages(2)
+
+            var stepBlocks: [String] = []
+            for step in stepNodes {
+                let body = firstNonEmpty(
+                    step.submessage(1)?.strings(1).joined(),
+                    step.strings(1).joined()
+                )
+                let header = step.trimmedString(6)
+                if let header, let body {
+                    stepBlocks.append("**\(header)**\n\(body)")
+                } else if let body {
+                    stepBlocks.append(body)
+                } else if let header {
+                    stepBlocks.append(header)
                 }
-                for (dynIdx, entry) in entries.enumerated() {
-                    let hasContent: Bool = switch entry {
-                    case .string(let value): !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    case .array(let items): !items.isEmpty
-                    case .object(let dict): !dict.isEmpty
-                    default: false
-                    }
-                    guard hasContent else { continue }
-                    let rawId = entry[0]?.nonEmptyStringValue
-                    let heightPx = positiveImageDimension(entry[2]?.intValue ?? parsePixelHeight(entry[1]?.stringValue))
-                    let htmlData = usableMiniAppHTML(entry[3]?.stringValue)
-                    let isInlineViz = (rawId?.hasPrefix("im_") == true) || htmlData != nil
-                    let resolvedId = rawId ?? "dynamic-view-\(choiceId ?? "0")-\(dynIdx)"
-                    let title = isInlineViz
-                        ? (entry[9]?.nonEmptyStringValue ?? String(localized: "Interactive Visualization"))
-                        : (firstReadableTitle(in: entry) ?? "Interactive View")
-                    artifacts.append(ArtifactCardInfo(
-                        id: resolvedId,
-                        kind: isInlineViz ? .canvas : .extensionWidget,
-                        title: title,
-                        subtitle: htmlData != nil ? "HTML" : "Interactive Gemini content",
-                        content: htmlData,
-                        language: htmlData != nil ? "html" : nil,
-                        htmlPreviewContent: htmlData,
-                        preferredHeightPx: heightPx,
-                        isInlineVisualization: isInlineViz ? true : nil
-                    ))
-                }
+            }
+
+            if !stepBlocks.isEmpty {
+                return stepBlocks.joined(separator: "\n\n")
+            }
+            if let summary {
+                return summary
             }
         }
-
-        if let globalSources = candidate[jspbIndex(Field.globalSources)] {
-            citations.append(contentsOf: extractCitations(json: globalSources))
-        }
-
-        let rawPrimaryArtifacts = candidate[jspbIndex(Field.artifacts)]?.arrayValue ?? []
-        let rawSecondaryArtifacts = candidate[jspbIndex(Field.secondaryArtifacts)]?.arrayValue ?? []
-        for (idx, rawArtifact) in (rawPrimaryArtifacts + rawSecondaryArtifacts).enumerated() {
-            if let artifact = extractArtifact(json: rawArtifact, index: idx) {
-                artifacts.append(artifact)
-            }
-        }
-
-        return ParsedCandidate(
-            choiceId: choiceId,
-            markdown: markdown,
-            thinkingText: thinkingText,
-            isComplete: isComplete,
-            citations: deduplicateCitations(citations),
-            images: [],
-            artifacts: deduplicateArtifacts(artifacts)
-        )
+        return nonEmptyTrimmed(directFallback)
     }
 
-    private static func extractThoughts(proto thoughtsMsg: ProtoWireMessage?) -> String? {
-        guard let thoughtsMsg else {
-            return nil
+    private static func extractStructuredContent(from nodes: [WireNode]) -> StructuredContentResult {
+        guard !nodes.isEmpty else {
+            return StructuredContentResult(fallbackMarkdown: nil, images: [], artifacts: [], followUps: nil)
         }
-        let summary = nonEmptyTrimmed(thoughtsMsg.firstString(1))
-        let stepMessages = thoughtsMsg.allSubmessages(2)
-
-        var stepBlocks: [String] = []
-        for step in stepMessages {
-            let body = firstNonEmpty(
-                step.firstSubmessage(1)?.allStrings(1).joined(),
-                step.firstString(1)
-            )
-            let header = nonEmptyTrimmed(step.firstString(6))
-            if let header, let body {
-                stepBlocks.append("**\(header)**\n\(body)")
-            } else if let body {
-                stepBlocks.append(body)
-            } else if let header {
-                stepBlocks.append(header)
-            }
-        }
-
-        if !stepBlocks.isEmpty {
-            return stepBlocks.joined(separator: "\n\n")
-        }
-        return summary
-    }
-
-    private static func extractThoughts(json thoughtsNode: JSONValue?) -> String? {
-        guard let thoughtsNode, !thoughtsNode.isNull else {
-            return nil
-        }
-        if let direct = thoughtsNode.nonEmptyStringValue {
-            return direct
-        }
-        let summary = thoughtsNode[0]?.nonEmptyStringValue
-        let rawSteps = thoughtsNode[1]?.arrayValue ?? []
-
-        var stepBlocks: [String] = []
-        for step in rawSteps {
-            let body: String?
-            if let nested = step[0]?[0]?.nonEmptyStringValue {
-                body = nested
-            } else if let arrayParts = step[0]?.arrayValue {
-                let joined = arrayParts.compactMap(\.stringValue).joined().trimmingCharacters(in: .whitespacesAndNewlines)
-                body = joined.isEmpty ? nil : joined
-            } else {
-                body = step[0]?.nonEmptyStringValue
-            }
-            let header = step[5]?.nonEmptyStringValue
-
-            if let header, let body {
-                stepBlocks.append("**\(header)**\n\(body)")
-            } else if let body {
-                stepBlocks.append(body)
-            } else if let header {
-                stepBlocks.append(header)
-            }
-        }
-
-        if !stepBlocks.isEmpty {
-            return stepBlocks.joined(separator: "\n\n")
-        }
-        return summary
-    }
-
-    private static func extractStructuredContent(proto messages: [ProtoWireMessage]) -> StructuredContentResult {
         typealias NodeField = GeminiBridgeSelectors.WireFormat.StructuredNodeField
 
         var markdownSegments: [String] = []
@@ -1962,48 +2161,77 @@ nonisolated enum GeminiPayloadParser {
         var followUpMessage: String?
         var followUpSuggestions: [FollowUpSuggestion] = []
 
-        func inspectNode(_ node: ProtoWireMessage, depth: Int) {
-            guard depth < 6 else { return }
+        func appendGenUIHTML(_ rawHTML: String?) {
+            guard let html = usableMiniAppHTML(rawHTML) else {
+                return
+            }
+            artifacts.append(ArtifactCardInfo(
+                id: "gen-ui-html-\(artifacts.count)",
+                kind: .canvas,
+                title: String(localized: "Interactive Visualization"),
+                subtitle: "HTML",
+                content: html,
+                language: "html",
+                htmlPreviewContent: html,
+                isInlineVisualization: true
+            ))
+        }
 
-            let mdText = nonEmptyTrimmed(node.firstSubmessage(NodeField.markdownText.rawValue)?.firstString(1))
-                ?? nonEmptyTrimmed(node.firstString(NodeField.markdownText.rawValue))
-            if let mdText {
+        func inspectNode(_ node: WireNode, depth: Int) {
+            guard depth < 6 else {
+                return
+            }
+            if case .jspb(let json) = node, json.arrayValue == nil {
+                return
+            }
+
+            if let mdText = node.submessage(NodeField.markdownText.rawValue)?.trimmedString(1)
+                ?? node.trimmedString(NodeField.markdownText.rawValue) {
                 markdownSegments.append(mdText)
             }
 
-            // Field 3 (`RH` -> repeated `field 2` `_.DH`): retrieved / spontaneous inline web images (`<Image src="image_agent_tag_..."/>`)
-            for retrievedContainer in node.allSubmessages(NodeField.retrievedImages.rawValue) {
-                for dhMsg in retrievedContainer.allSubmessages(2) {
-                    if let attachment = extractRetrievedImage(proto: dhMsg, index: images.count) {
+            // Field 3 (`RH` -> repeated `field 2` `_.DH`): retrieved / spontaneous inline web images
+            for retrievedContainer in node.containerNodes(NodeField.retrievedImages.rawValue) {
+                let primaryItems = retrievedContainer.repeatedSubmessages(2)
+                let dhItems = primaryItems.isEmpty ? retrievedContainer.repeatedSubmessages(1) : primaryItems
+                for dhNode in dhItems {
+                    if let attachment = extractRetrievedImage(from: dhNode, index: images.count) {
                         images.append(attachment)
                     }
                 }
             }
 
             // Field 10 (`XEd` -> repeated `field 1` `_.TH`): generated images
-            for generatedContainer in node.allSubmessages(NodeField.generatedImages.rawValue) {
-                for imageMsg in generatedContainer.allSubmessages(1) {
-                    if let attachment = extractImage(proto: imageMsg, index: images.count, prefix: "gemini-generated") {
+            for generatedContainer in node.containerNodes(NodeField.generatedImages.rawValue) {
+                for item in imageListItems(in: generatedContainer) {
+                    if let attachment = extractImage(from: item, index: images.count, prefix: "gemini-generated") {
                         images.append(attachment)
                     }
                 }
             }
 
             // Field 21 (`_.pUd` -> repeated `field 1` `_.JVd`): web / media images
-            for webContainer in node.allSubmessages(NodeField.webImages.rawValue) {
-                for imageMsg in webContainer.allSubmessages(1) {
-                    if let attachment = extractImage(proto: imageMsg, index: images.count, prefix: "gemini-image") {
+            for webContainer in node.containerNodes(NodeField.webImages.rawValue) {
+                for item in imageListItems(in: webContainer) {
+                    if let attachment = extractImage(from: item, index: images.count, prefix: "gemini-image") {
                         images.append(attachment)
                     }
                 }
             }
 
+            // Field 38 (`B2d` -> `A2d` -> `_.su`): single inline media/file attachment
+            for mediaContainer in node.containerNodes(NodeField.inlineMediaFile.rawValue) {
+                let target = mediaContainer.submessage(1) ?? mediaContainer
+                if let attachment = extractImage(from: target, index: images.count, prefix: "gemini-image") {
+                    images.append(attachment)
+                }
+            }
+
             // Field 55 (`_.fVd` -> repeated `field 3` `_.LWd`): captioned masonry grid tiles
-            for masonryMsg in node.allSubmessages(NodeField.masonryGrid.rawValue) {
-                for tileMsg in masonryMsg.allSubmessages(3) {
-                    let tileCaption = nonEmptyTrimmed(tileMsg.firstSubmessage(2)?.firstString(1))
-                        ?? nonEmptyTrimmed(tileMsg.firstString(2))
-                    if let itemNode = tileMsg.firstSubmessage(1) {
+            for masonryNode in node.containerNodes(NodeField.masonryGrid.rawValue) {
+                for tileNode in masonryNode.repeatedSubmessages(3) {
+                    let tileCaption = tileNode.submessage(2)?.trimmedString(1) ?? tileNode.trimmedString(2)
+                    if let itemNode = tileNode.submessage(1) {
                         let countBefore = images.count
                         inspectNode(itemNode, depth: depth + 1)
                         if let tileCaption, images.count > countBefore, images[countBefore].caption == nil {
@@ -2014,70 +2242,61 @@ nonisolated enum GeminiPayloadParser {
             }
 
             // Field 49 (`_.oUd`): direct MiniApp / inline visualization
-            for miniAppMsg in node.allSubmessages(NodeField.miniApp.rawValue) {
-                if let card = extractMiniAppArtifact(proto: miniAppMsg, headerTitle: nil, index: artifacts.count) {
+            for miniAppNode in node.containerNodes(NodeField.miniApp.rawValue) {
+                if let card = extractMiniAppArtifact(from: miniAppNode, headerTitle: nil, index: artifacts.count) {
                     artifacts.append(card)
                 }
             }
 
             // Field 92 (`_.n3d` -> `field 1` headerTitle, `field 2` `_.oUd`): StatefulContent wrapping MiniApp
-            for statefulMsg in node.allSubmessages(NodeField.statefulContent.rawValue) {
-                let headerTitle = nonEmptyTrimmed(statefulMsg.firstString(1))
-                if let miniAppMsg = statefulMsg.firstSubmessage(2),
-                   let card = extractMiniAppArtifact(proto: miniAppMsg, headerTitle: headerTitle, index: artifacts.count) {
+            for statefulNode in node.containerNodes(NodeField.statefulContent.rawValue) {
+                let headerTitle = statefulNode.trimmedString(1)
+                if let miniAppNode = statefulNode.submessage(2),
+                   let card = extractMiniAppArtifact(from: miniAppNode, headerTitle: headerTitle, index: artifacts.count) {
                     artifacts.append(card)
                 }
             }
 
             // Field 81 (`P2d`) & Field 87 (`p2d`): direct Generative UI HTML blocks
-            for protoHTMLField in [NodeField.nichePrototypeHTML.rawValue, NodeField.genUIHTML.rawValue] {
-                for htmlMsg in node.allSubmessages(protoHTMLField) {
-                    if let html = usableMiniAppHTML(htmlMsg.firstString(1)) {
-                        artifacts.append(ArtifactCardInfo(
-                            id: "gen-ui-html-\(artifacts.count)",
-                            kind: .canvas,
-                            title: String(localized: "Interactive Visualization"),
-                            subtitle: "HTML",
-                            content: html,
-                            language: "html",
-                            htmlPreviewContent: html,
-                            isInlineVisualization: true
-                        ))
+            for htmlField in [NodeField.nichePrototypeHTML.rawValue, NodeField.genUIHTML.rawValue] {
+                let htmlContainers = node.containerNodes(htmlField)
+                if !htmlContainers.isEmpty {
+                    for htmlNode in htmlContainers {
+                        appendGenUIHTML(htmlNode.string(1) ?? htmlNode.directString)
                     }
+                } else {
+                    appendGenUIHTML(node.string(htmlField))
                 }
             }
 
             // Field 69 (`QUd`): follow-up elicitations (`<ElicitationsGroup>`)
-            for elicMsg in node.allSubmessages(NodeField.elicitations.rawValue) {
-                let header = nonEmptyTrimmed(elicMsg.firstSubmessage(3)?.firstString(1))
-                    ?? nonEmptyTrimmed(elicMsg.firstString(3))
+            for elicNode in node.containerNodes(NodeField.elicitations.rawValue) {
+                let header = elicNode.submessage(3)?.trimmedString(1) ?? elicNode.trimmedString(3)
                 if let header, followUpMessage == nil {
                     followUpMessage = header
                 }
-                for itemMsg in elicMsg.allSubmessages(1) {
-                    let label = nonEmptyTrimmed(itemMsg.firstSubmessage(1)?.firstString(1))
-                        ?? nonEmptyTrimmed(itemMsg.firstString(1))
-                    let query = nonEmptyTrimmed(itemMsg.firstString(2))
-                        ?? nonEmptyTrimmed(itemMsg.firstSubmessage(2)?.firstString(1))
+                for itemNode in elicNode.repeatedSubmessages(1) {
+                    let label = itemNode.submessage(1)?.trimmedString(1) ?? itemNode.trimmedString(1)
+                    let query = itemNode.trimmedString(2) ?? itemNode.submessage(2)?.trimmedString(1)
                     if let label, let query {
                         followUpSuggestions.append(FollowUpSuggestion(label: label, query: query))
                     }
                 }
             }
 
-            // Traverse common layout container child lists (`16` flex/group, `60` flex, `68` accordion, `73` quote, `58` callout)
+            // Traverse common layout container child lists (`15`, `16`, `60`)
             for containerField in [15, 16, 60] {
-                for container in node.allSubmessages(containerField) {
-                    for child in container.allSubmessages(1) {
+                for container in node.containerNodes(containerField) {
+                    for child in container.repeatedSubmessages(1) {
                         inspectNode(child, depth: depth + 1)
                     }
                 }
             }
         }
 
-        for content in messages {
-            inspectNode(content, depth: 0)
-            for child in content.allSubmessages(1) {
+        for entry in nodes {
+            inspectNode(entry, depth: 0)
+            for child in entry.repeatedSubmessages(1) {
                 inspectNode(child, depth: 1)
             }
         }
@@ -2092,238 +2311,58 @@ nonisolated enum GeminiPayloadParser {
         )
     }
 
-    private static func extractStructuredContent(json structuredNode: JSONValue?) -> StructuredContentResult {
-        guard let structuredNode, !structuredNode.isNull else {
-            return StructuredContentResult(fallbackMarkdown: nil, images: [], artifacts: [], followUps: nil)
+    private static func imageListItems(in container: WireNode) -> [WireNode] {
+        switch container {
+        case .proto(let msg):
+            return msg.allSubmessages(1).map(WireNode.proto)
+        case .jspb(let json):
+            if let field1 = json[0]?.arrayValue,
+               !field1.isEmpty,
+               field1.allSatisfy({ $0.isNull || $0.arrayValue != nil || $0.objectValue != nil }) {
+                return field1.compactMap { $0.isNull ? nil : .jspb($0) }
+            }
+            if let items = json.arrayValue {
+                return items.compactMap { $0.isNull ? nil : .jspb($0) }
+            }
+            return []
         }
-        typealias NodeField = GeminiBridgeSelectors.WireFormat.StructuredNodeField
-
-        var markdownSegments: [String] = []
-        var images: [ImageAttachment] = []
-        var artifacts: [ArtifactCardInfo] = []
-        var followUpMessage: String?
-        var followUpSuggestions: [FollowUpSuggestion] = []
-
-        func inspectNode(_ node: JSONValue, depth: Int) {
-            guard depth < 6, node.arrayValue != nil else {
-                return
-            }
-
-            let mdNode = node[jspbIndex(NodeField.markdownText)]
-            if let md = mdNode?[0]?.nonEmptyStringValue ?? mdNode?.nonEmptyStringValue {
-                markdownSegments.append(md)
-            }
-
-            // Field 3 (`JSPB [2]`): `RH` -> `[1]` repeated `_.DH` retrieved / spontaneous inline web images
-            if let retrievedContainer = node[jspbIndex(NodeField.retrievedImages)], !retrievedContainer.isNull {
-                let dhItems = retrievedContainer[1]?.arrayValue ?? retrievedContainer[0]?.arrayValue ?? []
-                for dhItem in dhItems {
-                    if let attachment = extractRetrievedImage(json: dhItem, index: images.count) {
-                        images.append(attachment)
-                    }
-                }
-            }
-
-            // Field 10 (`JSPB [9]`): generated images
-            if let generatedContainer = node[jspbIndex(NodeField.generatedImages)] {
-                let items = generatedContainer[0]?.arrayValue ?? generatedContainer.arrayValue ?? []
-                for item in items {
-                    if let attachment = extractImage(json: item, index: images.count, prefix: "gemini-generated") {
-                        images.append(attachment)
-                    }
-                }
-            }
-
-            // Field 21 (`JSPB [20]`): web / media images
-            if let webContainer = node[jspbIndex(NodeField.webImages)] {
-                let items = webContainer[0]?.arrayValue ?? webContainer.arrayValue ?? []
-                for item in items {
-                    if let attachment = extractImage(json: item, index: images.count, prefix: "gemini-image") {
-                        images.append(attachment)
-                    }
-                }
-            }
-
-            // Field 55 (`JSPB [54]`): captioned masonry grid tiles (`[2]` repeated `_.LWd`)
-            if let masonryNode = node[jspbIndex(NodeField.masonryGrid)], !masonryNode.isNull {
-                let tiles = masonryNode[2]?.arrayValue ?? []
-                for tile in tiles {
-                    let tileCaption = tile[1]?[0]?.nonEmptyStringValue ?? tile[1]?.nonEmptyStringValue
-                    if let itemNode = tile[0] {
-                        let countBefore = images.count
-                        inspectNode(itemNode, depth: depth + 1)
-                        if let tileCaption, images.count > countBefore, images[countBefore].caption == nil {
-                            images[countBefore].caption = tileCaption
-                        }
-                    }
-                }
-            }
-
-            // Field 49 (`JSPB [48]`): direct MiniApp (`_.oUd`)
-            if let miniAppNode = node[jspbIndex(NodeField.miniApp)], !miniAppNode.isNull {
-                if let card = extractMiniAppArtifact(json: miniAppNode, headerTitle: nil, index: artifacts.count) {
-                    artifacts.append(card)
-                }
-            }
-
-            // Field 92 (`JSPB [91]`): StatefulContent (`[0]` headerTitle, `[1]` `_.oUd`)
-            if let statefulNode = node[jspbIndex(NodeField.statefulContent)], !statefulNode.isNull {
-                let headerTitle = statefulNode[0]?.nonEmptyStringValue
-                if let miniAppNode = statefulNode[1],
-                   let card = extractMiniAppArtifact(json: miniAppNode, headerTitle: headerTitle, index: artifacts.count) {
-                    artifacts.append(card)
-                }
-            }
-
-            // Field 81 (`JSPB [80]`) & Field 87 (`JSPB [86]`): direct Generative UI HTML blocks
-            for htmlField in [NodeField.nichePrototypeHTML, NodeField.genUIHTML] {
-                if let htmlNode = node[jspbIndex(htmlField)],
-                   let html = usableMiniAppHTML(htmlNode[0]?.stringValue ?? htmlNode.stringValue) {
-                    artifacts.append(ArtifactCardInfo(
-                        id: "gen-ui-html-\(artifacts.count)",
-                        kind: .canvas,
-                        title: String(localized: "Interactive Visualization"),
-                        subtitle: "HTML",
-                        content: html,
-                        language: "html",
-                        htmlPreviewContent: html,
-                        isInlineVisualization: true
-                    ))
-                }
-            }
-
-            // Field 69 (`JSPB [68]`): follow-up elicitations (`QUd`)
-            if let elicNode = node[jspbIndex(NodeField.elicitations)], !elicNode.isNull {
-                let header = elicNode[2]?[0]?.nonEmptyStringValue ?? elicNode[2]?.nonEmptyStringValue
-                if let header, followUpMessage == nil {
-                    followUpMessage = header
-                }
-                let rawItems = elicNode[0]?.arrayValue ?? []
-                for item in rawItems {
-                    let label = item[0]?[0]?.nonEmptyStringValue ?? item[0]?.nonEmptyStringValue
-                    let query = item[1]?.nonEmptyStringValue ?? item[1]?[0]?.nonEmptyStringValue
-                    if let label, let query {
-                        followUpSuggestions.append(FollowUpSuggestion(label: label, query: query))
-                    }
-                }
-            }
-
-            // Traverse common layout container child lists (`15`, `16`, `60` -> JSPB `14`, `15`, `59`)
-            for containerIdx in [14, 15, 59] {
-                if let children = node[containerIdx]?[0]?.arrayValue {
-                    for child in children {
-                        inspectNode(child, depth: depth + 1)
-                    }
-                }
-            }
-        }
-
-        if let outerEntries = structuredNode.arrayValue {
-            for entry in outerEntries {
-                inspectNode(entry, depth: 0)
-                if let nestedNodes = entry[0]?.arrayValue {
-                    for child in nestedNodes {
-                        inspectNode(child, depth: 1)
-                    }
-                }
-            }
-        }
-
-        let fallback = markdownSegments.isEmpty ? nil : markdownSegments.joined(separator: "\n\n")
-        let followUps = buildDeduplicatedFollowUpGroup(message: followUpMessage, suggestions: followUpSuggestions)
-        return StructuredContentResult(
-            fallbackMarkdown: fallback,
-            images: deduplicateImages(images),
-            artifacts: deduplicateArtifacts(artifacts),
-            followUps: followUps
-        )
     }
 
-    private static func extractRetrievedImage(proto dhMsg: ProtoWireMessage, index: Int) -> ImageAttachment? {
-        let fullImageMsg = dhMsg.firstSubmessage(1)
-        let thumbMsg = dhMsg.firstSubmessage(4)
-        let attributionMsg = dhMsg.firstSubmessage(2)
-        let tagMetaMsg = dhMsg.firstSubmessage(8)
-
-        let fullURLStr = firstHTTPURLString([
-            fullImageMsg?.firstSubmessage(1)?.firstString(1),
-            fullImageMsg?.firstString(1),
-            thumbMsg?.firstSubmessage(1)?.firstString(1),
-            thumbMsg?.firstString(1)
-        ])
-        guard let fullURLStr, let url = URL(string: fullURLStr) else {
-            return nil
-        }
-
-        let width = positiveImageDimension(
-            fullImageMsg?.firstInt(2) ?? fullImageMsg?.firstInt(3) ?? thumbMsg?.firstInt(2)
-        )
-        let height = positiveImageDimension(
-            fullImageMsg?.firstInt(3) ?? fullImageMsg?.firstInt(4) ?? thumbMsg?.firstInt(3)
-        )
-        let altText = firstNonURLString([
-            fullImageMsg?.firstString(10),
-            dhMsg.firstString(3),
-            attributionMsg?.firstString(2),
-            attributionMsg?.firstString(3)
-        ])
-        let sourceTitle = nonEmptyTrimmed(attributionMsg?.firstString(2))
-        let sourceURL = firstHTTPURLString([
-            attributionMsg?.firstSubmessage(1)?.firstString(1),
-            attributionMsg?.firstString(1)
-        ]).flatMap { URL(string: $0) }
-        let tagId = nonEmptyTrimmed(tagMetaMsg?.firstString(1))
-        let filename = suggestedImageFilename(for: url, fallbackPrefix: "gemini-retrieved", index: index)
-
-        return ImageAttachment(
-            id: "gemini-retrieved-\(index)-\(url.absoluteString)",
-            url: url,
-            altText: altText,
-            width: width,
-            height: height,
-            suggestedFilename: filename,
-            caption: nil,
-            tagId: tagId,
-            sourceURL: sourceURL,
-            sourceTitle: sourceTitle
-        )
-    }
-
-    private static func extractRetrievedImage(json dhNode: JSONValue, index: Int) -> ImageAttachment? {
-        let fullNode = dhNode[0]
-        let attributionNode = dhNode[1]
-        let thumbNode = dhNode[3]
-        let tagMetaNode = dhNode[7]
+    private static func extractRetrievedImage(from dhNode: WireNode, index: Int) -> ImageAttachment? {
+        let fullNode = dhNode.submessage(1)
+        let attributionNode = dhNode.submessage(2)
+        let thumbNode = dhNode.submessage(4)
+        let tagMetaNode = dhNode.submessage(8)
 
         let urlString = firstHTTPURLString([
-            fullNode?[0]?[0]?.stringValue,
-            fullNode?[0]?.stringValue,
-            thumbNode?[0]?[0]?.stringValue,
-            thumbNode?[0]?.stringValue,
-            findFirstHTTPURL(in: dhNode, depth: 0)
+            fullNode?.submessage(1)?.string(1),
+            fullNode?.string(1),
+            thumbNode?.submessage(1)?.string(1),
+            thumbNode?.string(1),
+            dhNode.findFirstHTTPURL(maxDepth: 6)
         ])
         guard let urlString, let url = URL(string: urlString) else {
             return nil
         }
 
         let width = positiveImageDimension(
-            fullNode?[1]?.intValue ?? fullNode?[2]?.intValue ?? thumbNode?[1]?.intValue
+            fullNode?.int(2) ?? fullNode?.int(3) ?? thumbNode?.int(2)
         )
         let height = positiveImageDimension(
-            fullNode?[2]?.intValue ?? fullNode?[3]?.intValue ?? thumbNode?[2]?.intValue
+            fullNode?.int(3) ?? fullNode?.int(4) ?? thumbNode?.int(3)
         )
         let altText = firstNonURLString([
-            fullNode?[9]?.stringValue,
-            dhNode[2]?.stringValue,
-            attributionNode?[1]?.stringValue,
-            attributionNode?[2]?.stringValue
+            fullNode?.string(10),
+            dhNode.string(3),
+            attributionNode?.string(2),
+            attributionNode?.string(3)
         ])
-        let sourceTitle = attributionNode?[1]?.nonEmptyStringValue
+        let sourceTitle = attributionNode?.trimmedString(2)
         let sourceURL = firstHTTPURLString([
-            attributionNode?[0]?[0]?.stringValue,
-            attributionNode?[0]?.stringValue
+            attributionNode?.submessage(1)?.string(1),
+            attributionNode?.string(1)
         ]).flatMap { URL(string: $0) }
-        let tagId = tagMetaNode?[0]?.nonEmptyStringValue
+        let tagId = tagMetaNode?.trimmedString(1)
         let filename = suggestedImageFilename(for: url, fallbackPrefix: "gemini-retrieved", index: index)
 
         return ImageAttachment(
@@ -2341,58 +2380,24 @@ nonisolated enum GeminiPayloadParser {
     }
 
     private static func extractMiniAppArtifact(
-        proto miniAppMsg: ProtoWireMessage,
+        from miniAppNode: WireNode,
         headerTitle: String?,
         index: Int
     ) -> ArtifactCardInfo? {
-        let rawId = nonEmptyTrimmed(miniAppMsg.firstString(1))
-            ?? nonEmptyTrimmed(miniAppMsg.firstSubmessage(11)?.firstString(1))
-        let heightPx = parsePixelHeight(miniAppMsg.firstString(2))
-        let htmlData = usableMiniAppHTML(miniAppMsg.firstString(4))
-        let subType = miniAppMsg.firstInt(9)
+        let rawId = miniAppNode.trimmedString(1)
+            ?? miniAppNode.submessage(11)?.trimmedString(1)
+        let heightPx = parsePixelHeight(miniAppNode.string(2))
+            ?? positiveImageDimension(miniAppNode.int(2))
+        let htmlData = usableMiniAppHTML(miniAppNode.string(4))
+        let subType = miniAppNode.int(9)
         guard rawId != nil || htmlData != nil else {
             return nil
         }
         let id = rawId ?? "mini-app-\(index)"
         let title = firstNonEmpty(
             headerTitle,
-            miniAppMsg.firstString(10),
-            miniAppMsg.firstSubmessage(11)?.firstString(3),
-            String(localized: "Interactive Visualization")
-        ) ?? String(localized: "Interactive Visualization")
-        let isInlineViz = subType == 1 || id.hasPrefix("im_") || htmlData != nil
-
-        return ArtifactCardInfo(
-            id: id,
-            kind: .canvas,
-            title: title,
-            subtitle: htmlData != nil ? "HTML" : String(localized: "Interactive Visualization"),
-            content: htmlData,
-            language: htmlData != nil ? "html" : nil,
-            htmlPreviewContent: htmlData,
-            preferredHeightPx: heightPx,
-            isInlineVisualization: isInlineViz ? true : nil
-        )
-    }
-
-    private static func extractMiniAppArtifact(
-        json miniAppNode: JSONValue,
-        headerTitle: String?,
-        index: Int
-    ) -> ArtifactCardInfo? {
-        let rawId = miniAppNode[0]?.nonEmptyStringValue
-            ?? miniAppNode[10]?[0]?.nonEmptyStringValue
-        let heightPx = parsePixelHeight(miniAppNode[1]?.stringValue) ?? positiveImageDimension(miniAppNode[1]?.intValue)
-        let htmlData = usableMiniAppHTML(miniAppNode[3]?.stringValue)
-        let subType = miniAppNode[8]?.intValue
-        guard rawId != nil || htmlData != nil else {
-            return nil
-        }
-        let id = rawId ?? "mini-app-\(index)"
-        let title = firstNonEmpty(
-            headerTitle,
-            miniAppNode[9]?.nonEmptyStringValue,
-            miniAppNode[10]?[2]?.nonEmptyStringValue,
+            miniAppNode.string(10),
+            miniAppNode.submessage(11)?.string(3),
             String(localized: "Interactive Visualization")
         ) ?? String(localized: "Interactive Visualization")
         let isInlineViz = subType == 1 || id.hasPrefix("im_") || htmlData != nil
@@ -2447,29 +2452,30 @@ nonisolated enum GeminiPayloadParser {
     }
 
     private static func extractImage(
-        proto imageMsg: ProtoWireMessage,
+        from imageNode: WireNode,
         index: Int,
         prefix: String
     ) -> ImageAttachment? {
-        let innerMedia = imageMsg.firstSubmessage(1)
+        let innerMedia = imageNode.submessage(1)
         let urlString = firstHTTPURLString([
-            innerMedia?.firstString(1),
-            imageMsg.firstString(1),
-            innerMedia?.firstString(2),
-            imageMsg.firstString(2)
+            innerMedia?.string(1),
+            imageNode.string(1),
+            innerMedia?.string(2),
+            imageNode.string(2),
+            imageNode.findFirstHTTPURL(maxDepth: 6)
         ])
         guard let urlString, let url = URL(string: urlString) else {
             return nil
         }
 
         let altText = firstNonURLString([
-            imageMsg.firstString(2),
-            imageMsg.firstString(4),
-            innerMedia?.firstString(4),
-            imageMsg.firstString(3)
+            imageNode.string(2),
+            imageNode.string(4),
+            innerMedia?.string(4),
+            imageNode.string(3)
         ])
-        let width = positiveImageDimension(innerMedia?.firstInt(2) ?? imageMsg.firstInt(5))
-        let height = positiveImageDimension(innerMedia?.firstInt(3) ?? imageMsg.firstInt(6))
+        let width = positiveImageDimension(innerMedia?.int(2) ?? imageNode.int(5))
+        let height = positiveImageDimension(innerMedia?.int(3) ?? imageNode.int(6))
         let filename = suggestedImageFilename(for: url, fallbackPrefix: prefix, index: index)
 
         return ImageAttachment(
@@ -2482,114 +2488,85 @@ nonisolated enum GeminiPayloadParser {
         )
     }
 
-    private static func extractImage(
-        json imageNode: JSONValue,
-        index: Int,
-        prefix: String
-    ) -> ImageAttachment? {
-        let urlString = firstHTTPURLString([
-            imageNode[0]?[0]?.stringValue,
-            imageNode[0]?.stringValue,
-            imageNode[0]?[1]?.stringValue,
-            imageNode[1]?.stringValue,
-            findFirstHTTPURL(in: imageNode, depth: 0)
-        ])
-        guard let urlString, let url = URL(string: urlString) else {
-            return nil
-        }
-
-        let altText = firstNonURLString([
-            imageNode[1]?.stringValue,
-            imageNode[3]?.stringValue,
-            imageNode[0]?[3]?.stringValue,
-            imageNode[2]?.stringValue
-        ])
-        let width = positiveImageDimension(imageNode[0]?[1]?.intValue ?? imageNode[4]?.intValue)
-        let height = positiveImageDimension(imageNode[0]?[2]?.intValue ?? imageNode[5]?.intValue)
-        let filename = suggestedImageFilename(for: url, fallbackPrefix: prefix, index: index)
-
-        return ImageAttachment(
-            id: "\(prefix)-\(index)-\(url.absoluteString)",
-            url: url,
-            altText: altText,
-            width: width,
-            height: height,
-            suggestedFilename: filename
-        )
-    }
-
-    private static func extractCitations(protoContainer: ProtoWireMessage, repeatedField: Int) -> [CitationLink] {
+    private static func extractCitations(from nodes: [WireNode]) -> [CitationLink] {
         var links: [CitationLink] = []
-        let submessages = protoContainer.allSubmessages(repeatedField)
-        for (idx, item) in submessages.enumerated() {
-            if let link = citationFromProto(item, index: idx) {
-                links.append(link)
-            } else {
-                // Handle one extra wrapper layer (e.g. repeated list inside a single field message).
-                for nested in item.allSubmessages(1) {
-                    if let nestedLink = citationFromProto(nested, index: links.count) {
-                        links.append(nestedLink)
-                    }
-                }
-            }
-        }
+        appendCitations(from: nodes, into: &links, depth: 0)
         return links
     }
 
-    private static func citationFromProto(_ item: ProtoWireMessage, index: Int) -> CitationLink? {
-        var allStrings: [String] = []
-        for field in item.fields {
-            if case .lengthDelimited(let data) = field.value {
-                if let str = String(data: data, encoding: .utf8), !str.isEmpty {
-                    allStrings.append(str)
-                } else if let nested = ProtoWireMessage.decode(data) {
-                    for subField in nested.fields {
-                        if case .lengthDelimited(let subData) = subField.value,
-                           let subStr = String(data: subData, encoding: .utf8),
-                           !subStr.isEmpty {
-                            allStrings.append(subStr)
+    private static func appendCitations(
+        from nodes: [WireNode],
+        into links: inout [CitationLink],
+        depth: Int
+    ) {
+        guard depth < 3 else { return }
+
+        func appendReindexed(_ incoming: [CitationLink]) {
+            for link in incoming {
+                links.append(CitationLink(
+                    id: "citation-\(links.count)-\(link.url.absoluteString)",
+                    title: link.title,
+                    url: link.url,
+                    domain: link.domain
+                ))
+            }
+        }
+
+        for item in nodes {
+            switch item {
+            case .proto:
+                let nested = item.repeatedSubmessages(1)
+                if !nested.isEmpty {
+                    var nestedLinks: [CitationLink] = []
+                    appendCitations(from: nested, into: &nestedLinks, depth: depth + 1)
+                    if nestedLinks.count >= 2 {
+                        appendReindexed(nestedLinks)
+                        continue
+                    }
+                    if let direct = citation(from: item, index: links.count) {
+                        links.append(direct)
+                        continue
+                    }
+                    if !nestedLinks.isEmpty {
+                        appendReindexed(nestedLinks)
+                        continue
+                    }
+                }
+                if let direct = citation(from: item, index: links.count) {
+                    links.append(direct)
+                }
+            case .jspb(let json):
+                if let children = json.arrayValue,
+                   !children.isEmpty,
+                   children.allSatisfy({ $0.isNull || $0.arrayValue != nil || $0.objectValue != nil }) {
+                    let childNodes = children.compactMap { $0.isNull ? nil : WireNode.jspb($0) }
+                    if childNodes.count == 1 {
+                        let beforeCount = links.count
+                        appendCitations(from: childNodes, into: &links, depth: depth + 1)
+                        if links.count > beforeCount { continue }
+                    } else if childNodes.count >= 2 {
+                        var unwrapped: [CitationLink] = []
+                        appendCitations(from: childNodes, into: &unwrapped, depth: depth + 1)
+                        if unwrapped.count >= 2 {
+                            appendReindexed(unwrapped)
+                            continue
                         }
                     }
                 }
-            }
-        }
-        guard let urlStr = firstHTTPURLString(allStrings.map(Optional.some)),
-              let url = URL(string: urlStr) else {
-            return nil
-        }
-        let title = firstNonURLString(allStrings.map(Optional.some)) ?? url.host ?? urlStr
-        return CitationLink(
-            id: "citation-\(index)-\(url.absoluteString)",
-            title: title,
-            url: url,
-            domain: url.host
-        )
-    }
-
-    private static func extractCitations(json node: JSONValue) -> [CitationLink] {
-        guard let items = node.arrayValue else {
-            return []
-        }
-        var links: [CitationLink] = []
-        for (idx, item) in items.enumerated() {
-            if let link = citationFromJSON(item, index: idx) {
-                links.append(link)
-            } else if let nestedItems = item.arrayValue {
-                for nested in nestedItems {
-                    if let nestedLink = citationFromJSON(nested, index: links.count) {
-                        links.append(nestedLink)
-                    }
+                if let direct = citation(from: item, index: links.count) {
+                    links.append(direct)
+                } else if let children = json.arrayValue {
+                    appendCitations(from: children.compactMap { $0.isNull ? nil : .jspb($0) }, into: &links, depth: depth + 1)
                 }
             }
         }
-        return links
     }
 
-    private static func citationFromJSON(_ item: JSONValue, index: Int) -> CitationLink? {
-        guard item.arrayValue != nil || item.objectValue != nil else {
+    private static func citation(from item: WireNode, index: Int) -> CitationLink? {
+        guard item.isContainer else {
             return nil
         }
-        let strings = collectLeafStrings(in: item, depth: 0, limit: 12)
+        let strings = item.collectLeafStrings(maxDepth: 6, limit: 12)
         guard let urlStr = firstHTTPURLString(strings.map(Optional.some)),
               let url = URL(string: urlStr) else {
             return nil
@@ -2609,101 +2586,27 @@ nonisolated enum GeminiPayloadParser {
         guard !artifactMsg.fields.isEmpty else {
             return nil
         }
-        var strings: [String] = []
-        for field in artifactMsg.fields {
-            if case .lengthDelimited(let data) = field.value {
-                if let str = nonEmptyTrimmed(String(data: data, encoding: .utf8)) {
-                    strings.append(str)
-                } else if let nested = ProtoWireMessage.decode(data) {
-                    for nestedField in nested.fields {
-                        if case .lengthDelimited(let nestedData) = nestedField.value,
-                           let nestedStr = nonEmptyTrimmed(String(data: nestedData, encoding: .utf8)) {
-                            strings.append(nestedStr)
-                        }
-                    }
-                }
-            }
-        }
-
-        let id = firstNonEmpty(artifactMsg.firstString(1), "artifact-\(index)") ?? "artifact-\(index)"
+        let strings = WireNode.proto(artifactMsg).collectLeafStrings(maxDepth: 6, limit: 24)
+        let rawId = artifactMsg.firstString(1)
+        let rawTitle = artifactMsg.firstString(3)
+        let fallbackTitle = artifactMsg.firstString(2)
         let topLevelText = nonEmptyTrimmed(artifactMsg.firstString(5))
-        let docSub = artifactMsg.firstSubmessage(14)
-        let codeSub = artifactMsg.firstSubmessage(15)
-        let researchSub = artifactMsg.firstSubmessage(16)
-        let editorSub = artifactMsg.firstSubmessage(18)
+        let docSub = artifactMsg.firstSubmessage(14).map(WireNode.proto)
+        let codeSub = artifactMsg.firstSubmessage(15).map(WireNode.proto)
+        let researchSub = artifactMsg.firstSubmessage(16).map(WireNode.proto)
+        let editorSub = artifactMsg.firstSubmessage(18).map(WireNode.proto)
 
-        var resolvedContent = topLevelText
-        var resolvedLanguage: String?
-        var resolvedHTMLPreview: String?
-        var explicitKind: ArtifactKind?
-
-        if let researchSub {
-            explicitKind = .deepResearch
-            if let reportDoc = researchSub.firstSubmessage(1) {
-                resolvedContent = firstNonEmpty(reportDoc.firstString(1), reportDoc.firstString(2), resolvedContent)
-            }
-            if let visualReport = researchSub.firstSubmessage(2) {
-                resolvedHTMLPreview = firstNonEmpty(visualReport.firstString(1), visualReport.firstString(2))
-            }
-        } else if let codeSub {
-            explicitKind = .canvas
-            resolvedContent = firstNonEmpty(codeSub.firstString(1), resolvedContent)
-            resolvedLanguage = nonEmptyTrimmed(codeSub.firstString(2))
-        } else if let editorSub {
-            explicitKind = .canvas
-            resolvedContent = firstNonEmpty(editorSub.firstString(1), resolvedContent)
-            resolvedLanguage = nonEmptyTrimmed(editorSub.firstString(3))
-        } else if let docSub {
-            explicitKind = .canvas
-            resolvedContent = firstNonEmpty(docSub.firstString(1), resolvedContent)
-            resolvedLanguage = nonEmptyTrimmed(docSub.firstString(5)) ?? "markdown"
-        }
-
-        let kind = explicitKind ?? inferArtifactKind(from: strings, defaultKind: .canvas)
-        let title = firstNonEmpty(
-            artifactMsg.firstString(3),
-            artifactMsg.firstString(2),
-            strings.first(where: { $0 != id && $0 != resolvedContent && !isHTTPURL($0) && !isLikelyOpaqueToken($0) && $0.count <= 120 }),
-            defaultArtifactTitle(for: kind)
-        ) ?? defaultArtifactTitle(for: kind)
-
-        let subtitle: String?
-        if let lang = resolvedLanguage, !lang.isEmpty, lang.lowercased() != "markdown" {
-            subtitle = lang.uppercased()
-        } else if kind == .deepResearch && resolvedContent != nil {
-            subtitle = String(localized: "Research Report")
-        } else if resolvedContent != nil {
-            subtitle = String(localized: "Document")
-        } else {
-            subtitle = firstNonEmpty(
-                strings.first(where: { $0 != id && $0 != title && $0 != resolvedContent && !isHTTPURL($0) && $0.count <= 80 })
-            )
-        }
-
-        let isInlineViz = id.hasPrefix("im_")
-        if let rawContent = resolvedContent,
-           let unwrapped = ArtifactCardInfo.unwrapSingleCodeFence(rawContent),
-           (isInlineViz || unwrapped.language == "html" || unwrapped.language == "svg") {
-            resolvedContent = unwrapped.code
-            if resolvedLanguage == nil {
-                resolvedLanguage = unwrapped.language
-            }
-        }
-        if isInlineViz && resolvedHTMLPreview == nil,
-           let content = resolvedContent,
-           (resolvedLanguage?.lowercased() == "html" || content.lowercased().contains("<html") || content.lowercased().contains("<!doctype")) {
-            resolvedHTMLPreview = content
-        }
-
-        return ArtifactCardInfo(
-            id: id,
-            kind: kind,
-            title: title,
-            subtitle: subtitle,
-            content: resolvedContent,
-            language: resolvedLanguage,
-            htmlPreviewContent: resolvedHTMLPreview,
-            isInlineVisualization: isInlineViz ? true : nil
+        return materializeArtifact(
+            index: index,
+            rawId: rawId,
+            rawTitle: rawTitle,
+            fallbackTitle: fallbackTitle,
+            topLevelText: topLevelText,
+            docNode: docSub,
+            codeNode: codeSub,
+            researchNode: researchSub,
+            editorNode: editorSub,
+            leafStrings: strings
         )
     }
 
@@ -2711,55 +2614,85 @@ nonisolated enum GeminiPayloadParser {
         guard !artifactNode.isNull else {
             return nil
         }
-        let strings = collectLeafStrings(in: artifactNode, depth: 0, limit: 24)
+        let node = WireNode.jspb(artifactNode)
+        let strings = node.collectLeafStrings(maxDepth: 6, limit: 24)
         guard !strings.isEmpty || (artifactNode.arrayValue?.isEmpty == false) else {
             return nil
         }
 
-        let id = firstNonEmpty(artifactNode[0]?.nonEmptyStringValue, "artifact-\(index)") ?? "artifact-\(index)"
-        let topLevelText = artifactNode[4]?.nonEmptyStringValue
-        let docNode = artifactNode[13]
-        let codeNode = artifactNode[14]
-        let researchNode = artifactNode[15]
-        let editorNode = artifactNode[17]
+        return materializeArtifact(
+            index: index,
+            rawId: node.string(1),
+            rawTitle: node.string(3),
+            fallbackTitle: node.string(2),
+            topLevelText: node.trimmedString(5),
+            docNode: node.submessage(14),
+            codeNode: node.submessage(15),
+            researchNode: node.submessage(16),
+            editorNode: node.submessage(18),
+            leafStrings: strings
+        )
+    }
 
+    private static func extractArtifact(from node: WireNode, index: Int) -> ArtifactCardInfo? {
+        switch node {
+        case .proto(let msg):
+            return extractArtifact(proto: msg, index: index)
+        case .jspb(let json):
+            return extractArtifact(json: json, index: index)
+        }
+    }
+
+    private static func materializeArtifact(
+        index: Int,
+        rawId: String?,
+        rawTitle: String?,
+        fallbackTitle: String?,
+        topLevelText: String?,
+        docNode: WireNode?,
+        codeNode: WireNode?,
+        researchNode: WireNode?,
+        editorNode: WireNode?,
+        leafStrings: [String]
+    ) -> ArtifactCardInfo {
+        let id = firstNonEmpty(rawId, "artifact-\(index)") ?? "artifact-\(index)"
         var resolvedContent = topLevelText
         var resolvedLanguage: String?
         var resolvedHTMLPreview: String?
         var explicitKind: ArtifactKind?
 
-        if let researchNode, !researchNode.isNull {
+        if let researchNode {
             explicitKind = .deepResearch
             resolvedContent = firstNonEmpty(
-                researchNode[0]?[0]?.nonEmptyStringValue,
-                researchNode[0]?[1]?.nonEmptyStringValue,
-                researchNode[0]?.nonEmptyStringValue,
+                researchNode.submessage(1)?.string(1),
+                researchNode.submessage(1)?.string(2),
+                researchNode.string(1),
                 resolvedContent
             )
             resolvedHTMLPreview = firstNonEmpty(
-                researchNode[1]?[0]?.nonEmptyStringValue,
-                researchNode[1]?[1]?.nonEmptyStringValue,
-                researchNode[1]?.nonEmptyStringValue
+                researchNode.submessage(2)?.string(1),
+                researchNode.submessage(2)?.string(2),
+                researchNode.string(2)
             )
-        } else if let codeNode, !codeNode.isNull {
+        } else if let codeNode {
             explicitKind = .canvas
-            resolvedContent = firstNonEmpty(codeNode[0]?.nonEmptyStringValue, resolvedContent)
-            resolvedLanguage = codeNode[1]?.nonEmptyStringValue
-        } else if let editorNode, !editorNode.isNull {
+            resolvedContent = firstNonEmpty(codeNode.string(1), resolvedContent)
+            resolvedLanguage = codeNode.trimmedString(2)
+        } else if let editorNode {
             explicitKind = .canvas
-            resolvedContent = firstNonEmpty(editorNode[0]?.nonEmptyStringValue, resolvedContent)
-            resolvedLanguage = editorNode[2]?.nonEmptyStringValue
-        } else if let docNode, !docNode.isNull {
+            resolvedContent = firstNonEmpty(editorNode.string(1), resolvedContent)
+            resolvedLanguage = editorNode.trimmedString(3)
+        } else if let docNode {
             explicitKind = .canvas
-            resolvedContent = firstNonEmpty(docNode[0]?.nonEmptyStringValue, resolvedContent)
-            resolvedLanguage = docNode[4]?.nonEmptyStringValue ?? "markdown"
+            resolvedContent = firstNonEmpty(docNode.string(1), resolvedContent)
+            resolvedLanguage = docNode.trimmedString(5) ?? "markdown"
         }
 
-        let kind = explicitKind ?? inferArtifactKind(from: strings, defaultKind: .canvas)
+        let kind = explicitKind ?? inferArtifactKind(from: leafStrings, defaultKind: .canvas)
         let title = firstNonEmpty(
-            artifactNode[2]?.nonEmptyStringValue,
-            artifactNode[1]?.nonEmptyStringValue,
-            strings.first(where: { $0 != id && $0 != resolvedContent && !isHTTPURL($0) && !isLikelyOpaqueToken($0) && $0.count <= 120 }),
+            rawTitle,
+            fallbackTitle,
+            leafStrings.first(where: { $0 != id && $0 != resolvedContent && !isHTTPURL($0) && !isLikelyOpaqueToken($0) && $0.count <= 120 }),
             defaultArtifactTitle(for: kind)
         ) ?? defaultArtifactTitle(for: kind)
 
@@ -2772,7 +2705,7 @@ nonisolated enum GeminiPayloadParser {
             subtitle = String(localized: "Document")
         } else {
             subtitle = firstNonEmpty(
-                strings.first(where: { $0 != id && $0 != title && $0 != resolvedContent && !isHTTPURL($0) && $0.count <= 80 })
+                leafStrings.first(where: { $0 != id && $0 != title && $0 != resolvedContent && !isHTTPURL($0) && $0.count <= 80 })
             )
         }
 
@@ -2836,48 +2769,49 @@ nonisolated enum GeminiPayloadParser {
         guard let planMsg = attachmentsMsg.firstSubmessage(19) else {
             return nil
         }
-        let title = firstNonEmpty(planMsg.firstString(1), planMsg.firstString(2), "Research Plan") ?? "Research Plan"
-        let stepMessages = planMsg.allSubmessages(2) + planMsg.allSubmessages(3)
-        var steps: [DeepResearchPlanStep] = []
-        for (idx, stepMsg) in stepMessages.enumerated() {
-            if let stepTitle = firstNonEmpty(stepMsg.firstString(1), stepMsg.firstString(2)) {
-                let detail = stepMsg.firstString(3)
-                steps.append(DeepResearchPlanStep(id: "step-\(idx)", title: stepTitle, detail: detail))
-            }
-        }
-        guard !steps.isEmpty else {
-            return nil
-        }
-        let estimate = planMsg.firstString(4) ?? planMsg.firstString(5)
-        return ArtifactCardInfo(
-            id: "deep-research-plan-\(choiceId ?? "0")",
-            kind: .deepResearch,
-            title: title,
-            subtitle: estimate,
-            plan: DeepResearchPlan(steps: steps, estimatedTimeText: estimate, isConfirmed: false)
-        )
+        return buildDeepResearchPlanArtifact(planNode: .proto(planMsg), choiceId: choiceId)
     }
 
     private static func extractDeepResearchPlanArtifact(
-        json attachmentsNode: JSONValue,
+        from attachments: WireNode,
         choiceId: String?
     ) -> ArtifactCardInfo? {
-        guard let planNode = attachmentsNode[18], !planNode.isNull else {
-            return nil
+        switch attachments {
+        case .proto(let attachmentsMsg):
+            return extractDeepResearchPlanArtifact(proto: attachmentsMsg, choiceId: choiceId)
+        case .jspb:
+            guard let planNode = attachments.submessage(19) else {
+                return nil
+            }
+            return buildDeepResearchPlanArtifact(planNode: planNode, choiceId: choiceId)
         }
-        let title = firstNonEmpty(planNode[0]?.nonEmptyStringValue, planNode[1]?.nonEmptyStringValue, "Research Plan") ?? "Research Plan"
-        let rawSteps = planNode[1]?.arrayValue ?? planNode[2]?.arrayValue ?? []
+    }
+
+    private static func buildDeepResearchPlanArtifact(
+        planNode: WireNode,
+        choiceId: String?
+    ) -> ArtifactCardInfo? {
+        let title = firstNonEmpty(planNode.string(1), planNode.string(2), "Research Plan") ?? "Research Plan"
+        let stepNodes: [WireNode]
+        switch planNode {
+        case .proto:
+            stepNodes = planNode.repeatedSubmessages(2) + planNode.repeatedSubmessages(3)
+        case .jspb:
+            let primary = planNode.repeatedSubmessages(2)
+            stepNodes = primary.isEmpty ? planNode.repeatedSubmessages(3) : primary
+        }
+
         var steps: [DeepResearchPlanStep] = []
-        for (idx, item) in rawSteps.enumerated() {
-            if let stepTitle = firstNonEmpty(item[0]?.nonEmptyStringValue, item[1]?.nonEmptyStringValue, item.nonEmptyStringValue) {
-                let detail = item[2]?.nonEmptyStringValue
+        for (idx, stepNode) in stepNodes.enumerated() {
+            if let stepTitle = firstNonEmpty(stepNode.string(1), stepNode.string(2), stepNode.directString) {
+                let detail = stepNode.trimmedString(3)
                 steps.append(DeepResearchPlanStep(id: "step-\(idx)", title: stepTitle, detail: detail))
             }
         }
         guard !steps.isEmpty else {
             return nil
         }
-        let estimate = planNode[3]?.nonEmptyStringValue ?? planNode[4]?.nonEmptyStringValue
+        let estimate = firstNonEmpty(planNode.string(4), planNode.string(5))
         return ArtifactCardInfo(
             id: "deep-research-plan-\(choiceId ?? "0")",
             kind: .deepResearch,
@@ -2963,7 +2897,7 @@ nonisolated enum GeminiPayloadParser {
         }
         var attachments: [StagedAttachmentSummary] = []
         for fileNode in rawFiles {
-            let strings = collectLeafStrings(in: fileNode, depth: 0, limit: 8)
+            let strings = WireNode.jspb(fileNode).collectLeafStrings(maxDepth: 6, limit: 8)
             guard let filename = strings.first(where: { !isHTTPURL($0) && !$0.isEmpty }) else {
                 continue
             }
@@ -3027,36 +2961,6 @@ nonisolated enum GeminiPayloadParser {
         return results
     }
 
-    private static func stripXSSIPrefix(_ raw: String) -> String {
-        let prefix = GeminiBridgeSelectors.WireFormat.xssiPrefix
-        if raw.hasPrefix(prefix) {
-            return String(raw.dropFirst(prefix.count))
-        }
-        if raw.hasPrefix(")]}'\r\n") {
-            return String(raw.dropFirst(6))
-        }
-        if raw.hasPrefix(")]}'") {
-            if let nl = raw.firstIndex(of: "\n") {
-                return String(raw[raw.index(after: nl)...])
-            }
-        }
-        return raw
-    }
-
-    private static func parseTimestamp(_ node: JSONValue?) -> Date? {
-        guard let node else {
-            return nil
-        }
-        if let seconds = node[0]?.doubleValue {
-            let nanos = node[1]?.doubleValue ?? 0
-            return Date(timeIntervalSince1970: seconds + nanos / 1_000_000_000.0)
-        }
-        if let directSeconds = node.doubleValue, directSeconds > 0 {
-            return Date(timeIntervalSince1970: directSeconds)
-        }
-        return nil
-    }
-
     private static func extractAuthUserIndex(from url: URL) -> Int? {
         if let route = GeminiURLRoute.parse(url), let authUser = route.authUser {
             return authUser
@@ -3109,18 +3013,6 @@ nonisolated enum GeminiPayloadParser {
         return (nil, nil)
     }
 
-    private static func decodeBase64Flexible(_ raw: String) -> Data? {
-        var sanitized = raw
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "-", with: "+")
-            .replacingOccurrences(of: "_", with: "/")
-        let remainder = sanitized.count % 4
-        if remainder != 0 {
-            sanitized.append(String(repeating: "=", count: 4 - remainder))
-        }
-        return Data(base64Encoded: sanitized, options: [.ignoreUnknownCharacters])
-    }
-
     private static func trimLeadingNewlinesAndSpaces(_ text: inout String) {
         while let first = text.first, first == "\n" || first == "\r" || first == " " || first == "\t" {
             text.removeFirst()
@@ -3134,19 +3026,7 @@ nonisolated enum GeminiPayloadParser {
         return JSONValue.parse(text) != nil
     }
 
-    private static func jspbIndex(_ field: GeminiBridgeSelectors.WireFormat.StreamResponseField) -> Int {
-        field.rawValue - 1
-    }
-
-    private static func jspbIndex(_ field: GeminiBridgeSelectors.WireFormat.CandidateField) -> Int {
-        field.rawValue - 1
-    }
-
-    private static func jspbIndex(_ field: GeminiBridgeSelectors.WireFormat.StructuredNodeField) -> Int {
-        field.rawValue - 1
-    }
-
-    private static func nonEmptyTrimmed(_ value: String?) -> String? {
+    fileprivate static func nonEmptyTrimmed(_ value: String?) -> String? {
         guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
             return nil
         }
@@ -3162,7 +3042,7 @@ nonisolated enum GeminiPayloadParser {
         return nil
     }
 
-    private static func isHTTPURL(_ value: String) -> Bool {
+    fileprivate static func isHTTPURL(_ value: String) -> Bool {
         let lower = value.lowercased()
         return lower.hasPrefix("https://") || lower.hasPrefix("http://")
     }
@@ -3185,70 +3065,7 @@ nonisolated enum GeminiPayloadParser {
         return nil
     }
 
-    private static func findFirstHTTPURL(in node: JSONValue, depth: Int) -> String? {
-        guard depth < 6 else {
-            return nil
-        }
-        switch node {
-        case .string(let value):
-            return isHTTPURL(value) ? value : nil
-        case .array(let items):
-            for item in items {
-                if let found = findFirstHTTPURL(in: item, depth: depth + 1) {
-                    return found
-                }
-            }
-        case .object(let dict):
-            for value in dict.values {
-                if let found = findFirstHTTPURL(in: value, depth: depth + 1) {
-                    return found
-                }
-            }
-        default:
-            break
-        }
-        return nil
-    }
-
-    private static func collectLeafStrings(in node: JSONValue, depth: Int, limit: Int) -> [String] {
-        guard depth < 6, limit > 0 else {
-            return []
-        }
-        var results: [String] = []
-        func walk(_ current: JSONValue, currentDepth: Int) {
-            guard currentDepth < 6, results.count < limit else {
-                return
-            }
-            switch current {
-            case .string(let value):
-                let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty {
-                    results.append(trimmed)
-                }
-            case .array(let items):
-                for item in items where results.count < limit {
-                    walk(item, currentDepth: currentDepth + 1)
-                }
-            case .object(let dict):
-                for key in dict.keys.sorted() where results.count < limit {
-                    if let val = dict[key] {
-                        walk(val, currentDepth: currentDepth + 1)
-                    }
-                }
-            default:
-                break
-            }
-        }
-        walk(node, currentDepth: depth)
-        return results
-    }
-
-    private static func firstReadableTitle(in node: JSONValue) -> String? {
-        let strings = collectLeafStrings(in: node, depth: 0, limit: 8)
-        return strings.first(where: { !isHTTPURL($0) && !isLikelyOpaqueToken($0) && $0.count <= 120 })
-    }
-
-    private static func isLikelyOpaqueToken(_ value: String) -> Bool {
+    fileprivate static func isLikelyOpaqueToken(_ value: String) -> Bool {
         guard value.count >= 24, !value.contains(" ") else {
             return false
         }
