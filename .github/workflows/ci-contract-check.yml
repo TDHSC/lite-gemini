@@ -108,8 +108,10 @@ jobs:
             exit "$AUDIT_EXIT"
           fi
 
-  offline-swift-protocol-tests:
-    name: Offline Swift 6 Protocol & Algorithm Contract Tests
+  # The two macOS jobs below run in parallel, so the test suites (well
+  # under a minute) no longer queue behind the multi-minute app build.
+  swift-tests:
+    name: Swift 6 Offline Contract & WebKit Behavior Tests
     runs-on: xcode-27
     if: github.event_name != 'schedule'
 
@@ -124,6 +126,20 @@ jobs:
 
       - name: Compile and Run Swift 6 Test Suites (offline contract + WebKit behavior, -warnings-as-errors)
         run: ./scripts/run_swift_tests.sh
+
+  app-build:
+    name: Build App & Verify Live-Smoke CLI Entrypoint
+    runs-on: xcode-27
+    if: github.event_name != 'schedule'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Select Xcode
+        run: |
+          sudo xcode-select -s /Applications/Xcode_27.0.app || sudo xcode-select -s /Applications/Xcode.app
+          xcodebuild -version
 
       - name: Build Full App Target & Verify Live-Smoke CLI Entrypoint
         run: |
