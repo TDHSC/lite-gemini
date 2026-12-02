@@ -122,72 +122,8 @@ jobs:
           sudo xcode-select -s /Applications/Xcode_27.0.app || sudo xcode-select -s /Applications/Xcode.app
           xcodebuild -version
 
-      - name: Compile and Run Offline Contract Tests (Swift 6, -warnings-as-errors)
-        run: |
-          BIN_PATH="${RUNNER_TEMP}/run_offline_contract_tests"
-          trap 'rm -f "$BIN_PATH"' EXIT
-          xcrun --sdk macosx swiftc \
-            -parse-as-library \
-            -swift-version 6 \
-            -default-isolation MainActor \
-            -target arm64-apple-macosx14.0 \
-            -warnings-as-errors \
-            LiteGemini/Domain/AccountModels.swift \
-            LiteGemini/Domain/GeminiURLRoute.swift \
-            LiteGemini/Domain/ChatModels.swift \
-            LiteGemini/Domain/ComposerModels.swift \
-            LiteGemini/Domain/V22Models.swift \
-            LiteGemini/Domain/ChatTransport.swift \
-            LiteGemini/Bridge/GeminiBridgeSelectors.swift \
-            LiteGemini/Bridge/GeminiPayloadParser.swift \
-            LiteGemini/Bridge/GeminiGraphQLClient.swift \
-            LiteGemini/Store/BtwPromptBuilder.swift \
-            LiteGemini/Store/TurnSpeechController.swift \
-            LiteGemini/UI/DesignSystem/LiquidGlass.swift \
-            LiteGemini/UI/Composer/FolderAttachmentScanner.swift \
-            LiteGemini/UI/Composer/ComposerTextView.swift \
-            scripts/run_offline_contract_tests.swift \
-            -o "$BIN_PATH"
-          "$BIN_PATH"
-
-      - name: Compile and Run WebKit Behavioral Regression Tests (Swift 6, -warnings-as-errors)
-        run: |
-          BIN_PATH="${RUNNER_TEMP}/run_webkit_behavior_tests"
-          trap 'rm -f "$BIN_PATH"' EXIT
-          xcrun --sdk macosx swiftc \
-            -parse-as-library \
-            -swift-version 6 \
-            -default-isolation MainActor \
-            -target arm64-apple-macosx14.0 \
-            -warnings-as-errors \
-            LiteGemini/Domain/AccountModels.swift \
-            LiteGemini/Domain/GeminiURLRoute.swift \
-            LiteGemini/Domain/ChatModels.swift \
-            LiteGemini/Domain/ComposerModels.swift \
-            LiteGemini/Domain/V22Models.swift \
-            LiteGemini/Domain/ChatTransport.swift \
-            LiteGemini/Storage/SWRConversationCache.swift \
-            LiteGemini/UI/Composer/FolderAttachmentScanner.swift \
-            LiteGemini/Bridge/GeminiBridgeSelectors.swift \
-            LiteGemini/Bridge/GeminiPayloadParser.swift \
-            LiteGemini/Bridge/GeminiGraphQLClient.swift \
-            LiteGemini/Bridge/GeminiBridgeScript.swift \
-            LiteGemini/Bridge/GeminiRenderSuppressor.swift \
-            LiteGemini/Bridge/GeminiActionDriver.swift \
-            LiteGemini/Bridge/GeminiSessionEngine.swift \
-            LiteGemini/WebKitHost/GeminiBaseWebView.swift \
-            LiteGemini/WebKitHost/ClassicWebScripts.swift \
-            LiteGemini/WebKitHost/NewWindowRouter.swift \
-            LiteGemini/WebKitHost/PopupWindowController.swift \
-            LiteGemini/WebKitHost/PopupCoordinator.swift \
-            LiteGemini/WebKitHost/DownloadManager.swift \
-            LiteGemini/WebKitHost/TemporaryChatController.swift \
-            LiteGemini/Store/BtwPromptBuilder.swift \
-            LiteGemini/Store/ComposerDraftState.swift \
-            LiteGemini/Store/ChatSessionStore.swift \
-            scripts/run_webkit_behavior_tests.swift \
-            -o "$BIN_PATH"
-          "$BIN_PATH"
+      - name: Compile and Run Swift 6 Test Suites (offline contract + WebKit behavior, -warnings-as-errors)
+        run: ./scripts/run_swift_tests.sh
 
       - name: Build Full App Target & Verify Live-Smoke CLI Entrypoint
         run: |
