@@ -18,6 +18,13 @@
 #   --use-installed          Run /Applications/Lite Gemini.app directly if it supports --live-smoke
 #   CONFIG=Release|Debug     Xcode build configuration (default: Release)
 #   VERBOSE=1                Stream full xcodebuild output live
+#   CLEAN=1                  Delete the cached build first and rebuild from scratch
+#
+# The build in /tmp/lg-live-smoke-derived is kept between runs, so later runs
+# only recompile what changed. Measured on an M1 Pro after editing one file:
+# Debug about 7s, Release about 46s (whole-module optimization); a clean
+# Release build is about 66s. Use CONFIG=Debug while iterating and Release
+# for final acceptance.
 # ============================================================
 
 set -euo pipefail
@@ -56,13 +63,16 @@ if [ "$SHOW_HELP" -eq 1 ] && [ "$USE_INSTALLED" -eq 0 ]; then
 Usage: ./scripts/run_live_smoke.sh [--use-installed] [live-smoke options]
 
 Modes:
-  (default)                Build Lite Gemini into /tmp/lg-live-smoke-derived, ad-hoc sign with
-                           LiteGemini.entitlements, run --live-smoke, and clean up on exit.
+  (default)                Incrementally build Lite Gemini in /tmp/lg-live-smoke-derived (kept
+                           between runs), ad-hoc sign with LiteGemini.entitlements, run
+                           --live-smoke, then unregister the build from LaunchServices.
   --use-installed          Run "/Applications/Lite Gemini.app" directly if it supports --live-smoke.
 
 Environment:
-  CONFIG=Release|Debug     Build configuration for default mode (default: Release)
+  CONFIG=Release|Debug     Build configuration for default mode (default: Release;
+                           Debug rebuilds much faster while iterating)
   VERBOSE=1                Stream xcodebuild output live
+  CLEAN=1                  Delete the cached build first and rebuild from scratch
 
 Live-smoke options (forwarded):
   --auth-user <N>          Override Google multi-login authuser index
@@ -97,12 +107,26 @@ if [ ! -f "$ENTITLEMENTS" ]; then
     exit 1
 fi
 
-cleanup() {
-    rm -rf "$DERIVED_DATA_DIR"
-}
-trap cleanup EXIT
+APP_PATH="$DERIVED_DATA_DIR/Build/Products/$CONFIG/Lite Gemini.app"
+APP_BIN="$APP_PATH/Contents/MacOS/Lite Gemini"
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 
-rm -rf "$DERIVED_DATA_DIR"
+# The build is kept for incremental rebuilds, but xcodebuild registers it with
+# LaunchServices under the same bundle ID as the installed app. Unregister it on
+# exit so LaunchServices never picks this copy to open or reopen the app.
+# (Deleting the folder alone leaves a stale LaunchServices entry.)
+unregister_build() {
+    if [ -d "$APP_PATH" ]; then
+        "$LSREGISTER" -u "$APP_PATH" >/dev/null 2>&1 || true
+        "$LSREGISTER" -u "$APP_PATH/Contents/Frameworks/Sparkle.framework/Versions/B/Updater.app" >/dev/null 2>&1 || true
+    fi
+}
+trap unregister_build EXIT
+
+if [ "${CLEAN:-0}" = "1" ]; then
+    unregister_build
+    rm -rf "$DERIVED_DATA_DIR"
+fi
 mkdir -p "$DERIVED_DATA_DIR"
 
 if [ -z "${DEVELOPER_DIR:-}" ] && [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
@@ -119,6 +143,7 @@ if [ "$VERBOSE" = "1" ]; then
         -derivedDataPath "$DERIVED_DATA_DIR" \
         ONLY_ACTIVE_ARCH=YES \
         CODE_SIGNING_ALLOWED=NO \
+        COMPILER_INDEX_STORE_ENABLE=NO \
         build
 else
     if ! xcodebuild \
@@ -128,6 +153,7 @@ else
         -derivedDataPath "$DERIVED_DATA_DIR" \
         ONLY_ACTIVE_ARCH=YES \
         CODE_SIGNING_ALLOWED=NO \
+        COMPILER_INDEX_STORE_ENABLE=NO \
         build >"$BUILD_LOG" 2>&1; then
         echo "[LIVE SMOKE] Error: xcodebuild failed. Full log:" >&2
         cat "$BUILD_LOG" >&2
@@ -135,8 +161,6 @@ else
     fi
 fi
 
-APP_PATH="$DERIVED_DATA_DIR/Build/Products/$CONFIG/Lite Gemini.app"
-APP_BIN="$APP_PATH/Contents/MacOS/Lite Gemini"
 if [ ! -x "$APP_BIN" ]; then
     echo "[LIVE SMOKE] Error: Built app binary not found at $APP_BIN" >&2
     exit 1
