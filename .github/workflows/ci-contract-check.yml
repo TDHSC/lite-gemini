@@ -1,12 +1,24 @@
 name: Gemini Contract & Protocol CI
 
+# Docs, README screenshots and the license never reach the build or the
+# contract audit, so changes that touch only those skip this workflow.
 on:
   pull_request:
     branches:
       - main
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "resources/**"
+      - "LICENSE"
   push:
     branches:
       - main
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "resources/**"
+      - "LICENSE"
   schedule:
     - cron: "15 */6 * * *"
   workflow_dispatch:
