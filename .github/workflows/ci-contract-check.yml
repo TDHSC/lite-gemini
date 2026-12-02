@@ -141,6 +141,17 @@ jobs:
           sudo xcode-select -s /Applications/Xcode_27.0.app || sudo xcode-select -s /Applications/Xcode.app
           xcodebuild -version
 
+      # Cache the cloned Swift packages, keyed on Package.resolved. With the
+      # checkouts restored, xcodebuild resolves without any network fetch
+      # (27s on the runner before this cache; 12s cold vs 1s warm locally).
+      - name: Restore Swift Package Checkouts
+        uses: actions/cache@v6
+        with:
+          path: ~/Library/Caches/lg-SourcePackages
+          key: spm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('LiteGemini.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
+          restore-keys: |
+            spm-${{ runner.os }}-${{ runner.arch }}-
+
       # Debug, not Release: this job checks that the app compiles and the
       # CLI entry point exists. Release adds whole-module optimization
       # (about 3x slower) and is still built on every release tag by
@@ -157,6 +168,8 @@ jobs:
             -scheme "Lite Gemini" \
             -configuration Debug \
             -derivedDataPath "$DERIVED_DIR" \
+            -clonedSourcePackagesDirPath "$HOME/Library/Caches/lg-SourcePackages" \
+            -onlyUsePackageVersionsFromResolvedFile \
             ONLY_ACTIVE_ARCH=YES \
             CODE_SIGNING_ALLOWED=NO \
             COMPILER_INDEX_STORE_ENABLE=NO \
