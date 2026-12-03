@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="resources/logo.png" alt="Lite Gemini Logo" width="120" height="120">
+  <img src="assets/logo.png" alt="Lite Gemini Logo" width="120" height="120">
 
   <h1>Lite Gemini</h1>
 
@@ -22,7 +22,7 @@
 ## 📸 Screenshots
 
 <div align="center">
-  <img src="resources/Main.png" width="600" alt="Main Interface">
+  <img src="assets/Main.png" width="600" alt="Main Interface">
 </div>
 
 ## 💡 Why Lite Gemini?

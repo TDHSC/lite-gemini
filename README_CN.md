@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="resources/logo.png" alt="Lite Gemini Logo" width="120" height="120">
+  <img src="assets/logo.png" alt="Lite Gemini Logo" width="120" height="120">
   <h1>Lite Gemini</h1>
 
   <h3>更轻快、更纯净、更懂 macOS 的 Gemini 非官方桌面客户端</h3>
@@ -21,7 +21,7 @@
 ## 📸 界面预览
 
 <div align="center">
-  <img src="resources/Main.png" width="600" alt="主界面">
+  <img src="assets/Main.png" width="600" alt="主界面">
 </div>
 
 ## 💡 为什么选择 Lite Gemini？
