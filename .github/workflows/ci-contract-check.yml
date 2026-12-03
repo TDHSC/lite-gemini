@@ -123,7 +123,7 @@ jobs:
   # The two macOS jobs below run in parallel, so the test suites (well
   # under a minute) no longer queue behind the multi-minute app build.
   swift-tests:
-    name: Swift 6 Offline Contract & WebKit Behavior Tests
+    name: Swift 6 Offline Contract, WebKit Behavior & Logic Tests
     runs-on: xcode-27
     if: github.event_name != 'schedule'
 
@@ -136,7 +136,19 @@ jobs:
           sudo xcode-select -s /Applications/Xcode_27.0.app || sudo xcode-select -s /Applications/Xcode.app
           xcodebuild -version
 
-      - name: Compile and Run Swift 6 Test Suites (offline contract + WebKit behavior, -warnings-as-errors)
+      # The logic suite builds a generated SwiftPM package that depends on
+      # swift-markdown + swift-cmark. Caching its checkouts and build products,
+      # keyed on the app's pins, skips the clone and the ~15s dependency build.
+      # Our own sources are recompiled whenever they change.
+      - name: Restore Logic Suite SwiftPM Cache
+        uses: actions/cache@v6
+        with:
+          path: ~/Library/Caches/lg-swift-tests
+          key: logic-spm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('LiteGemini.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
+          restore-keys: |
+            logic-spm-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Compile and Run Swift 6 Test Suites (offline contract + WebKit behavior + logic, -warnings-as-errors)
         run: ./scripts/run_swift_tests.sh
 
   app-build:
