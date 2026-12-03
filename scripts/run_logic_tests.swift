@@ -1,0 +1,839 @@
+import AppKit
+import Foundation
+
+// Logic tests for app modules that need no network and no live WebKit page:
+// URL routing, the streaming Markdown parser and its render cache, the
+// Markdown/HTML conversation exporter, and the ChatSessionStore streaming
+// state machine driven through a scripted mock ChatTransport.
+//
+// Built by scripts/run_swift_tests.sh as a generated SwiftPM package, because
+// IncrementalMarkdownParser imports swift-markdown and the plain swiftc suites
+// cannot link package dependencies.
+
+// Compile-time shim for `LiquidGlassColors.canvasBackground` (no AppKit windows or NSApp ever created).
+enum AppDelegate {
+    static let geminiSurfaceNSColor = NSColor.windowBackgroundColor
+}
+
+// MARK: - Minimal Test Harness
+
+private struct TestFailure: Error, CustomStringConvertible {
+    let message: String
+    var description: String { message }
+}
+
+private var passedTests = 0
+private var failedTests = 0
+
+private nonisolated func expect(
+    _ condition: @autoclosure () -> Bool,
+    _ message: String,
+    file: StaticString = #fileID,
+    line: UInt = #line
+) throws {
+    if !condition() {
+        throw TestFailure(message: "\(file):\(line) — \(message)")
+    }
+}
+
+private nonisolated func expectEqual<T: Equatable>(
+    _ actual: T,
+    _ expected: T,
+    _ message: String = "",
+    file: StaticString = #fileID,
+    line: UInt = #line
+) throws {
+    if actual != expected {
+        let suffix = message.isEmpty ? "" : " (\(message))"
+        throw TestFailure(message: "\(file):\(line) — expected \(expected), got \(actual)\(suffix)")
+    }
+}
+
+private nonisolated func unwrap<T>(
+    _ value: T?,
+    _ message: String,
+    file: StaticString = #fileID,
+    line: UInt = #line
+) throws -> T {
+    guard let value else {
+        throw TestFailure(message: "\(file):\(line) — \(message)")
+    }
+    return value
+}
+
+/// Polls `condition` until it holds, yielding the main actor between checks so store tasks can run.
+private func waitUntil(
+    _ description: String,
+    timeout: Duration = .seconds(2),
+    file: StaticString = #fileID,
+    line: UInt = #line,
+    _ condition: () -> Bool
+) async throws {
+    let clock = ContinuousClock()
+    let deadline = clock.now + timeout
+    while !condition() {
+        if clock.now >= deadline {
+            throw TestFailure(message: "\(file):\(line) — timed out waiting for: \(description)")
+        }
+        try await Task.sleep(for: .milliseconds(2))
+    }
+}
+
+private func runTest(_ name: String, _ body: @MainActor () async throws -> Void) async {
+    do {
+        try await body()
+        passedTests += 1
+        print("  [PASS] \(name)")
+    } catch {
+        failedTests += 1
+        fputs("  [FAIL] \(name): \(error)\n", stderr)
+    }
+}
+
+// MARK: - Markdown Fixture Helpers
+
+private nonisolated func paragraphRuns(_ block: MarkdownBlock?) throws -> [MarkdownInlineRun] {
+    guard let block, case .paragraph(let runs) = block.kind else {
+        throw TestFailure(message: "expected a paragraph block, got \(String(describing: block?.kind))")
+    }
+    return runs
+}
+
+private nonisolated func listItems(_ block: MarkdownBlock?) throws -> (ordered: Bool, startIndex: Int, items: [MarkdownListItem]) {
+    guard let block, case .list(let ordered, let startIndex, let items) = block.kind else {
+        throw TestFailure(message: "expected a list block, got \(String(describing: block?.kind))")
+    }
+    return (ordered, startIndex, items)
+}
+
+private nonisolated func codeBlock(_ block: MarkdownBlock?) throws -> (language: String?, code: String, isClosed: Bool) {
+    guard let block, case .codeBlock(let language, let code, let isClosed) = block.kind else {
+        throw TestFailure(message: "expected a code block, got \(String(describing: block?.kind))")
+    }
+    return (language, code, isClosed)
+}
+
+private nonisolated func mathBlock(_ block: MarkdownBlock?) throws -> (latex: String, isClosed: Bool) {
+    guard let block, case .mathBlock(let latex, let isClosed) = block.kind else {
+        throw TestFailure(message: "expected a math block, got \(String(describing: block?.kind))")
+    }
+    return (latex, isClosed)
+}
+
+// MARK: - Mock ChatTransport
+
+/// Scripted transport: every stream-returning call opens a fresh stream whose continuation the
+/// test drives, and every call is recorded so tests can assert which transport path a store took.
+@MainActor
+private final class MockChatTransport: ChatTransport {
+    var onEvent: (@MainActor (ChatTransportEvent) -> Void)?
+
+    private(set) var calls: [String] = []
+    private(set) var openedStreamCount = 0
+    private(set) var lastPromptText: String?
+    private var continuation: AsyncThrowingStream<StreamingDelta, Error>.Continuation?
+
+    var stopCount: Int { calls.filter { $0 == "stop" }.count }
+
+    private func openStream(_ call: String) -> AsyncThrowingStream<StreamingDelta, Error> {
+        calls.append(call)
+        openedStreamCount += 1
+        let (stream, continuation) = AsyncThrowingStream<StreamingDelta, Error>.makeStream()
+        self.continuation = continuation
+        return stream
+    }
+
+    func yield(_ delta: StreamingDelta) {
+        continuation?.yield(delta)
+    }
+
+    func finish(throwing error: (any Error)? = nil) {
+        continuation?.finish(throwing: error)
+        continuation = nil
+    }
+
+    func loadHome(authUser: Int?, temporaryChat: Bool) async throws -> HomeLoadResult {
+        throw ChatTransportError.notSignedIn
+    }
+
+    func loadConversation(id: String, authUser: Int?) async throws -> ConversationSnapshot {
+        throw ChatTransportError.conversationNotFound(id: id)
+    }
+
+    func refreshRecentConversations() async throws -> [ConversationSummary] {
+        []
+    }
+
+    func sendPrompt(
+        text: String,
+        attachments: [StagedAttachment],
+        modelId: String?,
+        isTemporaryChat: Bool
+    ) -> AsyncThrowingStream<StreamingDelta, Error> {
+        lastPromptText = text
+        return openStream("send")
+    }
+
+    func stopStreaming() async {
+        calls.append("stop")
+    }
+
+    func editLastTurn(newText: String) -> AsyncThrowingStream<StreamingDelta, Error> {
+        lastPromptText = newText
+        return openStream("edit")
+    }
+
+    func regenerateLastTurn() -> AsyncThrowingStream<StreamingDelta, Error> {
+        openStream("regenerate")
+    }
+
+    func selectModel(id: String) async throws {
+        calls.append("selectModel")
+    }
+
+    func setTemporaryChat(_ enabled: Bool) async throws {}
+
+    func switchAccount(authUserIndex: Int) async throws -> HomeLoadResult {
+        throw ChatTransportError.notSignedIn
+    }
+
+    func cancelPendingEdit() async {
+        calls.append("cancelPendingEdit")
+    }
+}
+
+private func makeStore(
+    temporary: Bool = false,
+    streamStartTimeout: Duration = .seconds(5)
+) -> (ChatSessionStore, MockChatTransport) {
+    let transport = MockChatTransport()
+    let store = ChatSessionStore(
+        transport: transport,
+        initialTemporaryChat: temporary,
+        accountScopeId: "acct-test",
+        streamStartTimeout: streamStartTimeout,
+        streamCoalesceInterval: .zero
+    )
+    return (store, transport)
+}
+
+/// Sends `prompt` and streams `reply` to completion, leaving one finished turn in the store.
+private func sendCompletedTurn(
+    _ store: ChatSessionStore,
+    _ transport: MockChatTransport,
+    prompt: String,
+    reply: String,
+    responseId: String,
+    conversationId: String = "c_test"
+) async throws {
+    let streamsBefore = transport.openedStreamCount
+    store.draft.text = prompt
+    let sendTask = Task { await store.send() }
+    try await waitUntil("send stream opened") { transport.openedStreamCount == streamsBefore + 1 }
+    transport.yield(StreamingDelta(
+        conversationId: conversationId,
+        responseId: responseId,
+        markdownSnapshot: reply,
+        isFinal: true
+    ))
+    transport.finish()
+    await sendTask.value
+}
+
+// MARK: - Test Suites
+
+@main
+struct LogicTestRunner {
+    static func main() async {
+        print("Running Lite Gemini Logic Tests (routing, Markdown, export, session store)...")
+
+        // MARK: GeminiURLRoute
+
+        await runTest("GeminiURLRoute parses app, conversation, gem and multi-account routes") {
+            func route(_ string: String) throws -> GeminiURLRoute? {
+                GeminiURLRoute.parse(try unwrap(URL(string: string), "bad URL literal \(string)"))
+            }
+            try expectEqual(try route("https://gemini.google.com/"), .newChat(authUser: nil))
+            try expectEqual(try route("https://gemini.google.com/app"), .newChat(authUser: nil))
+            try expectEqual(try route("https://gemini.google.com/app/abc123"), .conversation(id: "abc123", authUser: nil))
+            try expectEqual(try route("https://gemini.google.com/u/2/app/abc123"), .conversation(id: "abc123", authUser: 2))
+            try expectEqual(try route("https://GEMINI.google.com/app?authuser=1"), .newChat(authUser: 1))
+            try expectEqual(
+                try route("https://gemini.google.com/u/2/app/abc?authuser=3"),
+                .conversation(id: "abc", authUser: 3),
+                "?authuser= must win over the /u/<N>/ path prefix"
+            )
+            try expectEqual(try route("https://gemini.google.com/app?authuser=-1"), .newChat(authUser: nil), "negative authuser is ignored")
+            try expectEqual(try route("https://gemini.google.com/gem/g1"), .gem(gemId: "g1", conversationId: nil, authUser: nil))
+            try expectEqual(try route("https://gemini.google.com/u/1/gem/g1/c9"), .gem(gemId: "g1", conversationId: "c9", authUser: 1))
+            try expectEqual(try route("https://gemini.google.com/gem"), nil, "gem route without an id")
+            try expectEqual(try route("https://gemini.google.com/settings"), nil, "unknown path")
+            try expectEqual(try route("https://example.com/app/abc"), nil, "foreign host")
+            try expectEqual(try route("ftp://gemini.google.com/app"), nil, "unsupported scheme")
+        }
+
+        await runTest("GeminiURLRoute canonical URLs round-trip through parse and withAuthUser") {
+            let samples: [GeminiURLRoute] = [
+                .newChat(authUser: nil),
+                .newChat(authUser: 0),
+                .conversation(id: "c_42", authUser: nil),
+                .conversation(id: "c_42", authUser: 3),
+                .gem(gemId: "g1", conversationId: nil, authUser: 1),
+                .gem(gemId: "g1", conversationId: "c7", authUser: nil),
+            ]
+            for sample in samples {
+                try expectEqual(GeminiURLRoute.parse(sample.canonicalURL), sample, "round trip of \(sample.canonicalURL)")
+            }
+            try expectEqual(
+                GeminiURLRoute.conversation(id: "c_42", authUser: 3).canonicalURL.absoluteString,
+                "https://gemini.google.com/u/3/app/c_42"
+            )
+            try expectEqual(
+                GeminiURLRoute.gem(gemId: "g1", conversationId: "c7", authUser: nil).withAuthUser(2),
+                .gem(gemId: "g1", conversationId: "c7", authUser: 2)
+            )
+            try expectEqual(GeminiURLRoute.gem(gemId: "g1", conversationId: nil, authUser: nil).conversationId, nil)
+        }
+
+        // MARK: IncrementalMarkdownParser
+
+        await runTest("Markdown blocks get positional ids and inline styles, code spans and links") {
+            try expectEqual(IncrementalMarkdownParser.parse(""), [])
+
+            let blocks = IncrementalMarkdownParser.parse(
+                "# Title\n\nPlain **bold** _it_ ~~gone~~ `code` [link](https://example.com/x)\n\n---"
+            )
+            try expectEqual(blocks.map(\.id), ["b-0-h1", "b-1-p", "b-2-hr"])
+            let runs = try paragraphRuns(blocks[safe: 1])
+            let link = URL(string: "https://example.com/x")
+            try expectEqual(runs, [
+                MarkdownInlineRun(text: "Plain "),
+                MarkdownInlineRun(text: "bold", style: .bold),
+                MarkdownInlineRun(text: " "),
+                MarkdownInlineRun(text: "it", style: .italic),
+                MarkdownInlineRun(text: " "),
+                MarkdownInlineRun(text: "gone", style: .strikethrough),
+                MarkdownInlineRun(text: " "),
+                MarkdownInlineRun(text: "code", kind: .inlineCode),
+                MarkdownInlineRun(text: " "),
+                MarkdownInlineRun(text: "link", linkURL: link),
+            ])
+        }
+
+        await runTest("Markdown lists keep start index, task state and nested item ids") {
+            let ordered = try listItems(IncrementalMarkdownParser.parse("3. three\n4. four").first)
+            try expectEqual(ordered.ordered, true)
+            try expectEqual(ordered.startIndex, 3)
+            try expectEqual(ordered.items.map(\.id), ["b-0-ol-i0", "b-0-ol-i1"])
+
+            let tasks = try listItems(IncrementalMarkdownParser.parse("- [x] done\n- [ ] todo\n- plain").first)
+            try expectEqual(tasks.ordered, false)
+            try expectEqual(tasks.items.map(\.taskState), [.checked, .unchecked, nil])
+            try expectEqual(try paragraphRuns(tasks.items[safe: 0]?.blocks.first), [MarkdownInlineRun(text: "done")])
+        }
+
+        await runTest("Markdown tables carry bold headers, column alignment and inline cell runs") {
+            let blocks = IncrementalMarkdownParser.parse("| A | B | C |\n|:--|:-:|--:|\n| 1 | `x` | 3 |")
+            guard case .table(let headers, let alignments, let rows) = try unwrap(blocks.first, "no block").kind else {
+                throw TestFailure(message: "expected a table, got \(blocks)")
+            }
+            try expectEqual(headers, [
+                [MarkdownInlineRun(text: "A", style: .bold)],
+                [MarkdownInlineRun(text: "B", style: .bold)],
+                [MarkdownInlineRun(text: "C", style: .bold)],
+            ])
+            try expectEqual(alignments, [.left, .center, .right])
+            try expectEqual(rows, [[
+                [MarkdownInlineRun(text: "1")],
+                [MarkdownInlineRun(text: "x", kind: .inlineCode)],
+                [MarkdownInlineRun(text: "3")],
+            ]])
+        }
+
+        await runTest("Streaming code fences report isClosed and keep earlier block ids stable") {
+            let streaming = IncrementalMarkdownParser.parse("Intro\n\n```swift\nlet x = 1\n")
+            try expectEqual(streaming.map(\.id), ["b-0-p", "b-1-code"])
+            let open = try codeBlock(streaming.last)
+            try expectEqual(open.language, "swift")
+            try expectEqual(open.code, "let x = 1")
+            try expectEqual(open.isClosed, false, "an unterminated fence is still streaming")
+
+            let finished = IncrementalMarkdownParser.parse("Intro\n\n```swift\nlet x = 1\n```\n\nOutro")
+            try expectEqual(finished.map(\.id), ["b-0-p", "b-1-code", "b-2-p"])
+            try expectEqual(try codeBlock(finished[safe: 1]).isClosed, true)
+            try expectEqual(finished[safe: 0], streaming[safe: 0], "prefix block must not change as the stream grows")
+
+            let nested = try listItems(IncrementalMarkdownParser.parse("- step\n\n  ```bash\n  ls\n").first)
+            let nestedCode = try codeBlock(nested.items.last?.blocks.last)
+            try expectEqual(nestedCode.isClosed, false, "unterminated fence inside a list item is marked open")
+            try expectEqual(nestedCode.code, "ls")
+        }
+
+        await runTest("Inline math survives emphasis characters; currency, escapes and code spans stay text") {
+            let math = try paragraphRuns(IncrementalMarkdownParser.parse("Sum $a_1 + b_1$ and $x*y*z$ done").first)
+            try expectEqual(math, [
+                MarkdownInlineRun(text: "Sum "),
+                MarkdownInlineRun(text: "a_1 + b_1", kind: .inlineMath),
+                MarkdownInlineRun(text: " and "),
+                MarkdownInlineRun(text: "x*y*z", kind: .inlineMath),
+                MarkdownInlineRun(text: " done"),
+            ])
+
+            let currency = try paragraphRuns(IncrementalMarkdownParser.parse("It costs $5 to $10 today").first)
+            try expectEqual(currency, [MarkdownInlineRun(text: "It costs $5 to $10 today")])
+
+            let escaped = try paragraphRuns(IncrementalMarkdownParser.parse(#"Price \$x\$ here"#).first)
+            try expect(!escaped.contains { $0.kind == .inlineMath }, "escaped dollars must not open math: \(escaped)")
+
+            let codeSpan = try paragraphRuns(IncrementalMarkdownParser.parse("Use `$HOME` path").first)
+            try expectEqual(codeSpan, [
+                MarkdownInlineRun(text: "Use "),
+                MarkdownInlineRun(text: "$HOME", kind: .inlineCode),
+                MarkdownInlineRun(text: " path"),
+            ])
+        }
+
+        await runTest("Display math blocks close, stream open, and nest inside blockquotes") {
+            let closed = IncrementalMarkdownParser.parse("Before\n\n$$\n\\frac{a}{b}\n$$\n\nAfter")
+            try expectEqual(closed.map(\.id), ["b-0-p", "b-1-math", "b-2-p"])
+            let closedMath = try mathBlock(closed[safe: 1])
+            try expectEqual(closedMath.latex, "\\frac{a}{b}")
+            try expectEqual(closedMath.isClosed, true)
+
+            let streaming = try mathBlock(IncrementalMarkdownParser.parse("$$\nE = mc^2").last)
+            try expectEqual(streaming.latex, "E = mc^2")
+            try expectEqual(streaming.isClosed, false)
+
+            let quoted = IncrementalMarkdownParser.parse("> $$\n> x^2\n> $$")
+            guard case .blockquote(let inner) = try unwrap(quoted.first, "no block").kind else {
+                throw TestFailure(message: "expected a blockquote, got \(quoted)")
+            }
+            try expectEqual(try mathBlock(inner.first).latex, "x^2")
+        }
+
+        await runTest("LaTeX \\( \\) and \\[ \\] delimiters normalize to math outside code") {
+            let inline = try paragraphRuns(IncrementalMarkdownParser.parse(#"Area \(\pi r^2\) units"#).first)
+            try expectEqual(inline, [
+                MarkdownInlineRun(text: "Area "),
+                MarkdownInlineRun(text: #"\pi r^2"#, kind: .inlineMath),
+                MarkdownInlineRun(text: " units"),
+            ])
+
+            let display = try mathBlock(IncrementalMarkdownParser.parse(#"\[ \int_0^1 x\,dx \]"#).first)
+            try expectEqual(display.latex, #"\int_0^1 x\,dx"#)
+            try expectEqual(display.isClosed, true)
+
+            let fenced = "```latex\n\\(keep\\)\n```"
+            try expectEqual(IncrementalMarkdownParser.normalizeLaTeXDelimiters(fenced), fenced, "code fences are untouched")
+            try expectEqual(
+                IncrementalMarkdownParser.normalizeLaTeXDelimiters(#"see `\(x\)` and \(y\)"#),
+                #"see `\(x\)` and $y$"#,
+                "inline code spans are untouched"
+            )
+        }
+
+        await runTest("CRLF input, <br> tags and contentHash are deterministic") {
+            try expectEqual(
+                IncrementalMarkdownParser.parse("# A\r\n\r\nB\r\n"),
+                IncrementalMarkdownParser.parse("# A\n\nB\n")
+            )
+            let br = try paragraphRuns(IncrementalMarkdownParser.parse("one<br>two").first)
+            try expectEqual(br, [MarkdownInlineRun(text: "one\ntwo")])
+
+            // FNV-1a 64-bit reference vectors.
+            try expectEqual(IncrementalMarkdownParser.contentHash(for: ""), 0xcbf2_9ce4_8422_2325)
+            try expectEqual(IncrementalMarkdownParser.contentHash(for: "a"), 0xaf63_dc4c_8601_ec8c)
+        }
+
+        await runTest("containsPythonCode only matches fenced python, py and python3 blocks") {
+            try expect(IncrementalMarkdownParser.containsPythonCode(in: "```python\nprint(1)\n```"), "python fence")
+            try expect(IncrementalMarkdownParser.containsPythonCode(in: "~~~py title=x\nprint(1)\n~~~"), "py fence with info")
+            try expect(IncrementalMarkdownParser.containsPythonCode(in: "- item\n\n  ```Python3\n  x\n  ```"), "nested python3")
+            try expect(!IncrementalMarkdownParser.containsPythonCode(in: "```pythonic\nx\n```"), "pythonic is not python")
+            try expect(!IncrementalMarkdownParser.containsPythonCode(in: "I like python and `py` code"), "prose and inline code")
+        }
+
+        // MARK: MarkdownRenderCache
+
+        await runTest("MarkdownRenderCache hits on identical content, re-parses streaming growth and evicts LRU") {
+            let cache = MarkdownRenderCache(maxEntries: 2)
+            let first = cache.blocks(for: "Hello", turnId: "t1")
+            _ = cache.blocks(for: "Hello", turnId: "t1")
+            try expectEqual(cache.cacheHits, 1)
+            try expectEqual(cache.cacheMisses, 1)
+
+            let grown = cache.blocks(for: "Hello world", turnId: "t1")
+            try expect(grown != first, "grown snapshot must be re-parsed")
+            try expectEqual(cache.cacheMisses, 2)
+            try expectEqual(cache.entryCount, 1, "a streaming turn overwrites its own slot")
+
+            _ = cache.blocks(for: "Second", turnId: "t2")
+            _ = cache.blocks(for: "Hello world", turnId: "t1") // touch t1 so t2 is least recent
+            _ = cache.blocks(for: "Third", turnId: "t3")
+            try expectEqual(cache.entryCount, 2)
+            try expect(cache.cachedKey(forTurnId: "t2") == nil, "least recently used slot is evicted")
+            try expect(cache.cachedKey(forTurnId: "t1") != nil, "recently touched slot survives")
+
+            _ = cache.blocks(for: "Part B", turnId: "t1", partIndex: 1)
+            cache.invalidate(turnId: "t1")
+            try expect(cache.cachedKey(forTurnId: "t1") == nil, "invalidate drops part 0")
+            try expect(cache.cachedKey(forTurnId: "t1", partIndex: 1) == nil, "invalidate drops every part")
+            try expectEqual(cache.blocks(for: "", turnId: "t9"), [])
+        }
+
+        // MARK: ConversationDocumentExporter
+
+        await runTest("Exporter Markdown resolves titles, attachments, images, artifacts and sources") {
+            let attachment = StagedAttachmentSummary(filename: "data.csv", mimeType: "text/csv", byteCount: 10, isImage: false)
+            let image = ImageAttachment(
+                id: "img1",
+                url: try unwrap(URL(string: "https://img.example/cat.png"), "url"),
+                suggestedFilename: "cat.png"
+            )
+            let code = ArtifactCardInfo(
+                id: "a1",
+                kind: .canvas,
+                title: "Script",
+                content: "print('```')",
+                language: "python"
+            )
+            let citations = [
+                CitationLink(id: "s1", title: "Docs", url: try unwrap(URL(string: "https://docs.example/a"), "url")),
+                CitationLink(id: "s2", title: " ", url: try unwrap(URL(string: "https://news.example/b"), "url")),
+            ]
+            let turn = ChatTurn(
+                id: "t1",
+                userPrompt: "  Explain this\nsecond line  ",
+                userAttachments: [attachment],
+                assistantParts: [.markdown("Here you go."), .inlineImage(image), .unsupportedArtifact(code)],
+                citations: citations
+            )
+            let second = ChatTurn(id: "t2", userPrompt: "Thanks", assistantParts: [.markdown("Welcome")])
+
+            let markdown = ConversationDocumentExporter.formatConversationMarkdown(
+                title: "   ",
+                conversationId: " c_abc ",
+                turns: [turn, second]
+            )
+            let expected = """
+            # Explain this
+
+            > Conversation ID: `c_abc`
+
+            **User**
+
+            _Attachments: data.csv_
+
+            Explain this
+            second line
+
+            **Gemini**
+
+            Here you go.
+
+            ![cat.png](https://img.example/cat.png)
+
+            ### Script
+
+            ````python
+            print('```')
+            ````
+
+            **Sources**
+
+            - [Docs](https://docs.example/a)
+            - [news.example](https://news.example/b)
+
+            ---
+
+            **User**
+
+            Thanks
+
+            **Gemini**
+
+            Welcome
+
+            """
+            try expectEqual(markdown, expected)
+
+            let longPrompt = String(repeating: "x", count: 100)
+            let single = ConversationDocumentExporter.formatTurnMarkdown(
+                title: "",
+                turn: ChatTurn(id: "t3", userPrompt: longPrompt)
+            )
+            try expect(single.hasPrefix("# " + String(repeating: "x", count: 72) + "…\n"), "long fallback titles truncate to 72 chars: \(single)")
+            try expectEqual(
+                ConversationDocumentExporter.formatConversationMarkdown(title: "", conversationId: nil, turns: []),
+                "# Gemini Conversation\n"
+            )
+        }
+
+        await runTest("Exporter filenames strip path characters, collapse whitespace and keep one extension") {
+            try expectEqual(ConversationDocumentExporter.sanitizedFilename(from: "a/b:c*d", fileExtension: "md"), "a-b-c-d.md")
+            try expectEqual(ConversationDocumentExporter.sanitizedFilename(from: "  many   spaces\there ", fileExtension: "md"), "many spaces-here.md")
+            try expectEqual(ConversationDocumentExporter.sanitizedFilename(from: "   ", fileExtension: "PDF"), "Gemini Chat.pdf")
+            try expectEqual(ConversationDocumentExporter.sanitizedFilename(from: "Notes.MD", fileExtension: "md"), "Notes.MD")
+            let long = ConversationDocumentExporter.sanitizedFilename(from: String(repeating: "y", count: 120), fileExtension: "md")
+            try expectEqual(long, String(repeating: "y", count: 80) + ".md")
+        }
+
+        await runTest("Exporter printable HTML escapes user text and drops non-web link schemes") {
+            let turn = ChatTurn(
+                id: "t1",
+                userPrompt: "<script>alert(1)</script>",
+                assistantParts: [.markdown(
+                    "[safe](https://ok.example) [bad](javascript:alert(1))\n\n"
+                    + "3. three\n\n- [x] done\n\n| L | R |\n|:--|--:|\n| a | b |\n\n```html\n<b>x</b>\n```"
+                )],
+                citations: [CitationLink(id: "s1", title: "Evil", url: try unwrap(URL(string: "javascript:alert(2)"), "url"))]
+            )
+            let html = ConversationDocumentExporter.renderPrintableHTML(title: "A & B", conversationId: "c<1>", turns: [turn])
+
+            try expect(html.contains("<title>A &amp; B</title>"), "title is escaped")
+            try expect(html.contains("ID: <code>c&lt;1&gt;</code>"), "conversation id is escaped")
+            try expect(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"), "prompt is escaped")
+            try expect(!html.contains("<script>alert"), "raw prompt markup must not survive")
+            try expect(html.contains("<a href=\"https://ok.example\">safe</a>"), "https links are kept")
+            try expect(!html.contains("javascript:"), "javascript: links are dropped from markdown and citations")
+            try expect(html.contains("<li>Evil</li>"), "unsafe citation renders as plain text")
+            try expect(html.contains("<ol start=\"3\">"), "ordered list start index is preserved")
+            try expect(html.contains("&#9745; "), "checked task item renders a checkbox")
+            try expect(html.contains("<th style=\"text-align:left;\">") && html.contains("<td style=\"text-align:right;\">"), "table alignment")
+            try expect(html.contains("<pre><code>&lt;b&gt;x&lt;/b&gt;</code></pre>"), "code block content is escaped")
+
+            let empty = ConversationDocumentExporter.renderPrintableHTML(title: "", conversationId: nil, turns: [])
+            try expect(empty.contains("No messages in this conversation."), "empty conversation note")
+        }
+
+        // MARK: ChatSessionStore
+
+        await runTest("Store send: optimistic turn, streamed reply, canonical ids, title and completion hook") {
+            let (store, transport) = makeStore()
+            var completed: [ConversationSnapshot] = []
+            var firstSendCount = 0
+            store.onConversationCompleted = { completed.append($0) }
+            store.onFirstSendAttempted = { firstSendCount += 1 }
+
+            store.draft.text = "Hello there\nmore"
+            let sendTask = Task { await store.send() }
+            try await waitUntil("send stream opened") { transport.openedStreamCount == 1 }
+
+            try expectEqual(store.draft.text, "", "draft clears optimistically")
+            try expectEqual(store.turns.count, 1)
+            try expect(store.turns[0].id.hasPrefix("optimistic-"), "optimistic turn id")
+            guard case .awaitingFirstDelta = store.streamingState else {
+                throw TestFailure(message: "expected awaitingFirstDelta, got \(store.streamingState)")
+            }
+            try expectEqual(firstSendCount, 1)
+
+            transport.yield(StreamingDelta(conversationId: "c_1", responseId: "r_1", markdownSnapshot: "Hi"))
+            try await waitUntil("first delta flushed") { store.turns.first?.assistantMarkdown == "Hi" }
+            try expectEqual(store.streamingState.activeTurnId, "r_1")
+
+            transport.yield(StreamingDelta(conversationId: "c_1", responseId: "r_1", markdownSnapshot: "Hi there", isFinal: true))
+            transport.finish()
+            await sendTask.value
+
+            try expectEqual(store.streamingState, .idle)
+            try expectEqual(store.turns.map(\.id), ["r_1"])
+            try expectEqual(store.turns[0].assistantMarkdown, "Hi there")
+            try expectEqual(store.turns[0].isThinkingComplete, true)
+            try expectEqual(store.conversationId, "c_1")
+            try expectEqual(store.title, "Hello there")
+            try expectEqual(store.lastErrorMessage, nil)
+            try expectEqual(transport.lastPromptText, "Hello there\nmore")
+            try expectEqual(completed.map(\.conversationId), ["c_1"])
+            try expectEqual(completed.first?.accountScopeId, "acct-test")
+        }
+
+        await runTest("Store temporary chat never adopts a conversation id or reports completion") {
+            let (store, transport) = makeStore(temporary: true)
+            var completedCount = 0
+            store.onConversationCompleted = { _ in completedCount += 1 }
+            try await sendCompletedTurn(store, transport, prompt: "Secret", reply: "Ok", responseId: "r_t")
+            try expectEqual(store.conversationId, nil)
+            try expectEqual(completedCount, 0)
+            try expectEqual(store.turns.map(\.id), ["r_t"])
+        }
+
+        await runTest("Store failure before the first delta removes the turn and restores the draft") {
+            let (store, transport) = makeStore()
+            store.draft.text = "Hello"
+            let sendTask = Task { await store.send() }
+            try await waitUntil("send stream opened") { transport.openedStreamCount == 1 }
+            transport.finish(throwing: ChatTransportError.networkError(message: "offline"))
+            await sendTask.value
+
+            try expectEqual(store.turns.count, 0)
+            try expectEqual(store.draft.text, "Hello")
+            try expectEqual(store.lastErrorMessage, "offline")
+            try expectEqual(store.streamingState, .idle)
+        }
+
+        await runTest("Store empty completion rolls back and reports an empty response") {
+            let (store, transport) = makeStore()
+            store.draft.text = "Hello"
+            let sendTask = Task { await store.send() }
+            try await waitUntil("send stream opened") { transport.openedStreamCount == 1 }
+            transport.finish()
+            await sendTask.value
+
+            try expectEqual(store.turns.count, 0)
+            try expectEqual(store.draft.text, "Hello")
+            try expectEqual(store.lastErrorMessage, "Gemini returned an empty response.")
+        }
+
+        await runTest("Store stream-start timeout rolls back, raises a fallback banner and stops the transport") {
+            let (store, transport) = makeStore(streamStartTimeout: .milliseconds(50))
+            store.draft.text = "Hello"
+            await store.send()
+
+            try expectEqual(store.turns.count, 0)
+            try expectEqual(store.draft.text, "Hello")
+            try expectEqual(store.challengeBanner?.kind, .bridgeFallback)
+            try expectEqual(store.lastErrorMessage, ChatTransportError.streamStartTimeout.errorDescription)
+            try await waitUntil("transport stopped after timeout") { transport.stopCount == 1 }
+            try expectEqual(store.streamingState, .idle)
+        }
+
+        await runTest("Store stop before the first delta rolls back; stop after it keeps the partial reply") {
+            let (store, transport) = makeStore()
+            store.draft.text = "First"
+            let earlyTask = Task { await store.send() }
+            try await waitUntil("send stream opened") { transport.openedStreamCount == 1 }
+            await store.stop()
+            await earlyTask.value
+            try expectEqual(store.turns.count, 0)
+            try expectEqual(store.draft.text, "First")
+            try expectEqual(transport.stopCount, 1)
+
+            let lateTask = Task { await store.send() }
+            try await waitUntil("second send stream opened") { transport.openedStreamCount == 2 }
+            transport.yield(StreamingDelta(responseId: "r_p", thinkingText: "hmm", markdownSnapshot: "Partial"))
+            try await waitUntil("partial delta flushed") { store.turns.first?.assistantMarkdown == "Partial" }
+            await store.stop()
+            await lateTask.value
+
+            try expectEqual(store.turns.count, 1)
+            try expectEqual(store.turns[0].assistantMarkdown, "Partial")
+            try expectEqual(store.turns[0].isThinkingComplete, true, "stopped turn no longer shows thinking")
+            try expectEqual(store.draft.text, "")
+            try expectEqual(store.lastErrorMessage, nil)
+            try expectEqual(transport.stopCount, 2)
+            try expectEqual(store.streamingState, .idle)
+        }
+
+        await runTest("Store failure after a partial reply keeps it and surfaces the error") {
+            let (store, transport) = makeStore()
+            store.draft.text = "Hello"
+            let sendTask = Task { await store.send() }
+            try await waitUntil("send stream opened") { transport.openedStreamCount == 1 }
+            transport.yield(StreamingDelta(responseId: "r_1", markdownSnapshot: "Half"))
+            try await waitUntil("partial delta flushed") { store.turns.first?.assistantMarkdown == "Half" }
+            transport.finish(throwing: ChatTransportError.networkError(message: "dropped"))
+            await sendTask.value
+
+            try expectEqual(store.turns.count, 1)
+            try expectEqual(store.turns[0].assistantMarkdown, "Half")
+            try expectEqual(store.draft.text, "")
+            try expectEqual(store.lastErrorMessage, "dropped")
+        }
+
+        await runTest("Store challenge error sets the challenge banner") {
+            let (store, transport) = makeStore()
+            let banner = ChallengeBannerState(kind: .reauthRequired, message: "Sign in again")
+            store.draft.text = "Hello"
+            let sendTask = Task { await store.send() }
+            try await waitUntil("send stream opened") { transport.openedStreamCount == 1 }
+            transport.finish(throwing: ChatTransportError.challengeRequired(banner))
+            await sendTask.value
+
+            try expectEqual(store.challengeBanner, banner)
+            try expectEqual(store.lastErrorMessage, "Sign in again")
+            try expectEqual(store.draft.text, "Hello")
+        }
+
+        await runTest("Store ignores a second send while a stream is active") {
+            let (store, transport) = makeStore()
+            store.draft.text = "One"
+            let sendTask = Task { await store.send() }
+            try await waitUntil("send stream opened") { transport.openedStreamCount == 1 }
+
+            store.draft.text = "Two"
+            await store.send()
+            try expectEqual(transport.openedStreamCount, 1)
+            try expectEqual(store.draft.text, "Two", "the queued draft is left for the user")
+            try expectEqual(store.turns.count, 1)
+
+            transport.yield(StreamingDelta(responseId: "r_1", markdownSnapshot: "Done", isFinal: true))
+            transport.finish()
+            await sendTask.value
+        }
+
+        await runTest("Store regenerate failure restores the original turn and model selection") {
+            let (store, transport) = makeStore()
+            try await sendCompletedTurn(store, transport, prompt: "Q", reply: "Original answer", responseId: "r_1")
+            let original = try unwrap(store.turns.first, "completed turn")
+            store.selectedModelId = "model-a"
+
+            let regenTask = Task { await store.regenerateLatestTurn(variant: .tryAgain, modelId: "model-b") }
+            try await waitUntil("regenerate stream opened") { transport.openedStreamCount == 2 }
+            try expectEqual(transport.calls.last, "regenerate")
+            try expectEqual(store.selectedModelId, "model-b")
+            try expectEqual(store.turns[0].assistantParts, [], "reply clears while regenerating")
+
+            transport.finish(throwing: ChatTransportError.networkError(message: "nope"))
+            await regenTask.value
+
+            try expectEqual(store.turns, [original])
+            try expectEqual(store.selectedModelId, "model-a")
+            try expectEqual(store.lastErrorMessage, "nope")
+        }
+
+        await runTest("Store unchanged edit becomes a regenerate; a failed real edit restores turn and draft") {
+            let (store, transport) = makeStore()
+            try await sendCompletedTurn(store, transport, prompt: "Original", reply: "Answer", responseId: "r_1")
+            let original = try unwrap(store.turns.first, "completed turn")
+
+            store.beginEditingLastTurn()
+            try expectEqual(store.draft.text, "Original")
+            try expectEqual(store.draft.editingTurnId, "r_1")
+            let unchangedTask = Task { await store.send() }
+            try await waitUntil("regenerate stream opened") { transport.openedStreamCount == 2 }
+            try expectEqual(Array(transport.calls.suffix(2)), ["cancelPendingEdit", "regenerate"])
+            try expect(!transport.calls.contains("edit"), "unchanged prompt must not submit an edit")
+            transport.yield(StreamingDelta(responseId: "r_2", markdownSnapshot: "Answer 2", isFinal: true))
+            transport.finish()
+            await unchangedTask.value
+            try expectEqual(store.turns.map(\.id), ["r_2"])
+
+            let beforeEdit = try unwrap(store.turns.first, "regenerated turn")
+            store.beginEditingLastTurn()
+            store.draft.text = "Changed"
+            let editTask = Task { await store.send() }
+            try await waitUntil("edit stream opened") { transport.openedStreamCount == 3 }
+            try expectEqual(transport.calls.last, "edit")
+            try expectEqual(transport.lastPromptText, "Changed")
+            try expectEqual(store.turns[0].userPrompt, "Changed")
+            transport.finish(throwing: ChatTransportError.networkError(message: "edit failed"))
+            await editTask.value
+
+            try expectEqual(store.turns, [beforeEdit])
+            try expectEqual(store.draft.text, "Changed")
+            try expectEqual(store.draft.editingTurnId, "r_2", "edit mode is restored so the user can retry")
+            try expect(original.id != beforeEdit.id, "sanity: regenerate replaced the turn id")
+        }
+
+        print("Logic Tests Summary: \(passedTests) passed, \(failedTests) failed.")
+        if failedTests > 0 {
+            exit(1)
+        }
+    }
+}
+
+private extension Array {
+    subscript(safe index: Int) -> Element? {
+        indices.contains(index) ? self[index] : nil
+    }
+}
