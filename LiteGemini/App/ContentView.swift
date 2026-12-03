@@ -355,7 +355,10 @@ private struct CoordinatorAuxBridgeHost: View {
     var body: some View {
         ZStack {
             if let btwEngine = coordinator.activeBtwEngine {
+                // `Clear` followed by a new question swaps engines within one update; a new identity
+                // makes SwiftUI mount the new web view instead of keeping the released one.
                 HiddenSessionWebViewHost(webView: btwEngine.webView)
+                    .id(ObjectIdentifier(btwEngine))
             }
         }
         .onChange(of: coordinator.mainComposerFocusTrigger) { _, _ in

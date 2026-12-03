@@ -103,15 +103,14 @@ final class BtwSessionStore {
 
     // MARK: - Transport & Lifecycle Dependencies
 
-    @ObservationIgnored private let makeEphemeralTransport: () -> any ChatTransport
-    @ObservationIgnored private let onTearDownTransport: ((any ChatTransport) -> Void)?
+    /// Lazily created temporary-chat transport, released `idleTeardownInterval` after the panel closes.
+    @ObservationIgnored private let transportSlot: IdleReleasingTransportSlot
     @ObservationIgnored private let authUserIndexProvider: (() -> Int?)?
     @ObservationIgnored private let modelIdProvider: (() -> String?)?
     @ObservationIgnored private let idleTeardownInterval: Duration
     @ObservationIgnored private let streamStartTimeout: Duration
     @ObservationIgnored private let streamCoalesceInterval: Duration
 
-    @ObservationIgnored private var ephemeralTransport: (any ChatTransport)?
     @ObservationIgnored private var isTransportBootstrapped: Bool = false
     @ObservationIgnored private var hasPackedContextOnCurrentTransport: Bool = false
     @ObservationIgnored private var activeGeneration: UInt64 = 0
@@ -121,7 +120,6 @@ final class BtwSessionStore {
     @ObservationIgnored private var activeSummarizeTask: Task<String, Error>?
     @ObservationIgnored private var activeTimeoutTask: Task<Void, Never>?
     @ObservationIgnored private var activeCoalesceTask: Task<Void, Never>?
-    @ObservationIgnored private var idleTeardownTask: Task<Void, Never>?
     @ObservationIgnored private(set) var coalescedFlushCount: Int = 0
 
     // MARK: - Initialization
@@ -135,26 +133,29 @@ final class BtwSessionStore {
         streamStartTimeout: Duration = BtwSessionStore.defaultStreamStartTimeout,
         streamCoalesceInterval: Duration = BtwSessionStore.defaultStreamCoalesceInterval
     ) {
-        self.makeEphemeralTransport = makeEphemeralTransport
-        self.onTearDownTransport = onTearDownTransport
+        self.transportSlot = IdleReleasingTransportSlot(
+            makeTransport: makeEphemeralTransport,
+            onRelease: onTearDownTransport
+        )
         self.authUserIndexProvider = authUserIndexProvider
         self.modelIdProvider = modelIdProvider
         self.idleTeardownInterval = idleTeardownInterval
         self.streamStartTimeout = streamStartTimeout
         self.streamCoalesceInterval = streamCoalesceInterval
+
+        // A fresh page has neither the temporary-chat bootstrap nor the packed main-chat context.
+        transportSlot.willRelease = { [weak self] in
+            self?.isTransportBootstrapped = false
+            self?.hasPackedContextOnCurrentTransport = false
+        }
     }
 
+    // The slot's own deinit releases a still-live transport.
     isolated deinit {
         activeStreamTask?.cancel()
         activeSummarizeTask?.cancel()
         activeTimeoutTask?.cancel()
         activeCoalesceTask?.cancel()
-        idleTeardownTask?.cancel()
-        if let transport = ephemeralTransport {
-            transport.onEvent = nil
-            ephemeralTransport = nil
-            onTearDownTransport?(transport)
-        }
     }
 
     // MARK: - Public Actions
@@ -166,8 +167,7 @@ final class BtwSessionStore {
         initialQuestion: String? = nil,
         mainTurns: [ChatTurn]
     ) {
-        idleTeardownTask?.cancel()
-        idleTeardownTask = nil
+        transportSlot.cancelScheduledRelease()
 
         isPresented = true
         focusTrigger &+= 1
@@ -214,8 +214,7 @@ final class BtwSessionStore {
             return
         }
 
-        idleTeardownTask?.cancel()
-        idleTeardownTask = nil
+        transportSlot.cancelScheduledRelease()
         cancelActiveStreamTasks()
 
         let quotesForTurn = stagedQuotes
@@ -290,7 +289,7 @@ final class BtwSessionStore {
             }
         }
 
-        if let transport = ephemeralTransport {
+        if let transport = transportSlot.transport {
             Task { @MainActor in
                 await transport.stopStreaming()
             }
@@ -304,8 +303,7 @@ final class BtwSessionStore {
             return nil
         }
 
-        idleTeardownTask?.cancel()
-        idleTeardownTask = nil
+        transportSlot.cancelScheduledRelease()
         isSummarizing = true
         lastErrorMessage = nil
         challengeBanner = nil
@@ -421,8 +419,7 @@ final class BtwSessionStore {
         let wasActive = isGenerating || isSummarizing
         activeGeneration &+= 1
         cancelActiveStreamTasks()
-        idleTeardownTask?.cancel()
-        idleTeardownTask = nil
+        transportSlot.cancelScheduledRelease()
         activeTurnContext = nil
         activeSummaryContext = nil
 
@@ -467,31 +464,24 @@ final class BtwSessionStore {
             cancelActiveStreamTasks()
         }
 
-        idleTeardownTask?.cancel()
-        idleTeardownTask = nil
+        transportSlot.cancelScheduledRelease()
 
         if entries.isEmpty {
             tearDownEphemeralTransport(stopStreamingFirst: wasActive)
             return
         }
 
-        if wasActive, let transport = ephemeralTransport {
+        if wasActive, let transport = transportSlot.transport {
             Task { @MainActor in
                 await transport.stopStreaming()
             }
         }
 
-        let interval = idleTeardownInterval
-        idleTeardownTask = Task { @MainActor [weak self] in
-            do {
-                try await Task.sleep(for: interval)
-            } catch {
-                return
+        transportSlot.scheduleRelease(after: idleTeardownInterval) { [weak self] in
+            guard let self else {
+                return false
             }
-            guard let self, !self.isPresented, !self.isGenerating, !self.isSummarizing else {
-                return
-            }
-            self.tearDownEphemeralTransport()
+            return !self.isPresented && !self.isGenerating && !self.isSummarizing
         }
     }
 
@@ -677,7 +667,7 @@ final class BtwSessionStore {
                 }
             }
 
-            if let transport = ephemeralTransport {
+            if let transport = transportSlot.transport {
                 Task { @MainActor in
                     await transport.stopStreaming()
                 }
@@ -689,20 +679,15 @@ final class BtwSessionStore {
     }
 
     private func ensureEphemeralTransportReady(generation: UInt64) async throws -> any ChatTransport {
-        if let existing = ephemeralTransport, isTransportBootstrapped {
+        if let existing = transportSlot.transport, isTransportBootstrapped {
             return existing
         }
 
-        let transport: any ChatTransport
-        if let existing = ephemeralTransport {
-            transport = existing
-        } else {
-            let created = makeEphemeralTransport()
-            created.onEvent = { [weak self] event in
+        let (transport, isNew) = transportSlot.acquire()
+        if isNew {
+            transport.onEvent = { [weak self] event in
                 self?.handleTransportEvent(event)
             }
-            ephemeralTransport = created
-            transport = created
         }
 
         do {
@@ -728,7 +713,7 @@ final class BtwSessionStore {
             return transport
         } catch {
             Self.logger.error("Failed to bootstrap Btw ephemeral transport: \(error.localizedDescription, privacy: .public)")
-            if ephemeralTransport === transport {
+            if transportSlot.transport === transport {
                 tearDownEphemeralTransport()
             }
             throw error
@@ -905,20 +890,7 @@ final class BtwSessionStore {
     private func tearDownEphemeralTransport(stopStreamingFirst: Bool = false) {
         isTransportBootstrapped = false
         hasPackedContextOnCurrentTransport = false
-        guard let transport = ephemeralTransport else {
-            return
-        }
-        transport.onEvent = nil
-        ephemeralTransport = nil
-        let teardown = onTearDownTransport
-        if stopStreamingFirst {
-            Task { @MainActor in
-                await transport.stopStreaming()
-                teardown?(transport)
-            }
-        } else {
-            teardown?(transport)
-        }
+        transportSlot.release(stopStreamingFirst: stopStreamingFirst)
     }
 
     private func updateEntry(id: UUID, mutate: (inout Entry) -> Void) {

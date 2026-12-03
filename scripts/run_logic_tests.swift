@@ -131,6 +131,8 @@ private final class MockChatTransport: ChatTransport {
     private(set) var calls: [String] = []
     private(set) var openedStreamCount = 0
     private(set) var lastPromptText: String?
+    /// Returned by `loadHome`; `nil` makes it throw `notSignedIn`.
+    var homeResult: HomeLoadResult?
     private var continuation: AsyncThrowingStream<StreamingDelta, Error>.Continuation?
 
     var stopCount: Int { calls.filter { $0 == "stop" }.count }
@@ -153,7 +155,11 @@ private final class MockChatTransport: ChatTransport {
     }
 
     func loadHome(authUser: Int?, temporaryChat: Bool) async throws -> HomeLoadResult {
-        throw ChatTransportError.notSignedIn
+        calls.append("loadHome")
+        guard let homeResult else {
+            throw ChatTransportError.notSignedIn
+        }
+        return homeResult
     }
 
     func loadConversation(id: String, authUser: Int?) async throws -> ConversationSnapshot {
@@ -216,6 +222,39 @@ private func makeStore(
     )
     return (store, transport)
 }
+
+/// Records every transport a lazily allocating surface creates and every one it releases.
+@MainActor
+private final class TransportLedger {
+    private(set) var created: [MockChatTransport] = []
+    private(set) var released: [MockChatTransport] = []
+    /// Call log of each released transport at the moment it was released.
+    private(set) var callsAtRelease: [[String]] = []
+    var homeResult: HomeLoadResult?
+
+    func make() -> any ChatTransport {
+        let transport = MockChatTransport()
+        transport.homeResult = homeResult
+        created.append(transport)
+        return transport
+    }
+
+    func release(_ transport: any ChatTransport) {
+        guard let mock = transport as? MockChatTransport else {
+            return
+        }
+        released.append(mock)
+        callsAtRelease.append(mock.calls)
+    }
+}
+
+private let signedInHome = HomeLoadResult(
+    authState: .signedIn(
+        active: AccountScope(email: "test@example.com", displayName: "Test"),
+        available: []
+    ),
+    isTemporaryChat: true
+)
 
 /// Sends `prompt` and streams `reply` to completion, leaving one finished turn in the store.
 private func sendCompletedTurn(
@@ -823,6 +862,93 @@ struct LogicTestRunner {
             try expectEqual(store.draft.text, "Changed")
             try expectEqual(store.draft.editingTurnId, "r_2", "edit mode is restored so the user can retry")
             try expect(original.id != beforeEdit.id, "sanity: regenerate replaced the turn id")
+        }
+
+        // MARK: Idle transport release (Btw, Quick Mode)
+
+        await runTest("Transport slot creates lazily, releases after the idle delay and recreates on demand") {
+            let ledger = TransportLedger()
+            let slot = IdleReleasingTransportSlot(makeTransport: ledger.make, onRelease: ledger.release)
+            var willReleaseCount = 0
+            slot.willRelease = { willReleaseCount += 1 }
+
+            try expect(slot.transport == nil, "nothing is created before first use")
+            slot.scheduleRelease(after: .milliseconds(10))
+            try expect(!slot.hasScheduledRelease, "scheduling with no transport is a no-op")
+
+            let first = slot.acquire()
+            try expect(first.isNew, "first acquire creates")
+            try expect(!slot.acquire().isNew, "second acquire reuses")
+            first.transport.onEvent = { _ in }
+
+            slot.scheduleRelease(after: .milliseconds(20))
+            try await waitUntil("idle release") { ledger.released.count == 1 }
+            try expect(slot.transport == nil, "slot is empty after release")
+            try expect(first.transport.onEvent == nil, "released transport no longer reports events")
+            try expectEqual(willReleaseCount, 1)
+
+            let second = slot.acquire()
+            try expect(second.isNew, "acquire after a release builds a fresh transport")
+            try expectEqual(ledger.created.count, 2)
+        }
+
+        await runTest("Transport slot keeps the transport when reacquired, busy, or told never to release") {
+            let ledger = TransportLedger()
+            let slot = IdleReleasingTransportSlot(makeTransport: ledger.make, onRelease: ledger.release)
+            _ = slot.acquire()
+
+            slot.scheduleRelease(after: .milliseconds(20))
+            _ = slot.acquire()
+            try expect(!slot.hasScheduledRelease, "acquire cancels a pending release")
+
+            var busy = true
+            slot.scheduleRelease(after: .milliseconds(10)) { !busy }
+            try await waitUntil("busy check ran") { !slot.hasScheduledRelease }
+            try expectEqual(ledger.released.count, 0, "a busy surface keeps its transport")
+
+            slot.scheduleRelease(after: nil)
+            try expect(!slot.hasScheduledRelease, "a nil delay never schedules")
+
+            busy = false
+            slot.release(stopStreamingFirst: true)
+            try await waitUntil("stop-then-release") { ledger.released.count == 1 }
+            try expectEqual(ledger.callsAtRelease[0], ["stop"], "the stream is stopped before the host unmounts the page")
+        }
+
+        await runTest("Btw releases its page after closing idle and rebuilds context on a fresh one") {
+            let ledger = TransportLedger()
+            ledger.homeResult = signedInHome
+            let btw = BtwSessionStore(
+                makeEphemeralTransport: ledger.make,
+                onTearDownTransport: ledger.release,
+                idleTeardownInterval: .milliseconds(30),
+                streamCoalesceInterval: .zero
+            )
+
+            @MainActor func askAndFinish(_ question: String, transportIndex: Int) async throws {
+                btw.inputText = question
+                btw.sendCurrentInput(mainTurns: [])
+                try await waitUntil("btw stream opened") {
+                    ledger.created.count > transportIndex && ledger.created[transportIndex].openedStreamCount > 0
+                }
+                let transport = ledger.created[transportIndex]
+                transport.yield(StreamingDelta(responseId: "r_\(question)", markdownSnapshot: "Answer", isFinal: true))
+                transport.finish()
+                try await waitUntil("btw turn finished") { !btw.isGenerating }
+            }
+
+            btw.open(mainTurns: [])
+            try await askAndFinish("first", transportIndex: 0)
+            btw.close()
+            try await Task.sleep(for: .milliseconds(5))
+            try expectEqual(ledger.released.count, 0, "closing with history waits for the idle delay")
+            try await waitUntil("btw idle release") { ledger.released.count == 1 }
+
+            btw.open(mainTurns: [])
+            try await askAndFinish("second", transportIndex: 1)
+            try expectEqual(ledger.created.count, 2)
+            try expect(ledger.created[1].calls.contains("loadHome"), "the fresh page is bootstrapped again")
+            try expectEqual(btw.entries.count, 2, "history survives the page release")
         }
 
         print("Logic Tests Summary: \(passedTests) passed, \(failedTests) failed.")
