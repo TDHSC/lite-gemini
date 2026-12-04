@@ -5,6 +5,19 @@ import WebKit
 
 // MARK: - HiddenSessionWebViewHost
 
+/// Keeps Quick Mode's current hidden engine (if any) mounted in the Quick panel. A new engine gets a
+/// new view identity, because `HiddenSessionWebViewHost` never swaps the web view it was built with.
+private struct QuickHiddenEngineHost: View {
+    @ObservedObject var coordinator: AppCoordinator
+
+    var body: some View {
+        if let engine = coordinator.activeQuickEngine {
+            HiddenSessionWebViewHost(webView: engine.webView)
+                .id(ObjectIdentifier(engine))
+        }
+    }
+}
+
 /// Mounts a `GeminiSessionEngine`'s `WKWebView` with desktop viewport geometry (`1280×800`) inside a
 /// `1×1` non-expanding SwiftUI anchor so Gemini Web always renders desktop controls (`isDesktop = true`,
 /// `<gem-popover>` menus instead of mobile bottom sheets) without affecting narrow `360×400` window sizing.
@@ -223,6 +236,12 @@ final class AppCoordinator: ObservableObject {
                 weakBox.coordinator?.activeQuickEngine = quickEngine
                 return quickEngine
             },
+            onReleaseTransport: { transport in
+                if let engine = transport as? GeminiSessionEngine,
+                   weakBox.coordinator?.activeQuickEngine === engine {
+                    weakBox.coordinator?.activeQuickEngine = nil
+                }
+            },
             cache: sharedCache,
             activeAuthUserProvider: { [weak workspace, weak accountRegistry] in
                 workspace?.activeAuthUserIndex ?? accountRegistry?.lastActiveAuthUserIndex
@@ -435,9 +454,9 @@ final class AppCoordinator: ObservableObject {
     @ViewBuilder
     private func makeQuickPanelContent() -> some View {
         ZStack {
-            if let quickEngine = activeQuickEngine {
-                HiddenSessionWebViewHost(webView: quickEngine.webView)
-            }
+            // This content is built once for the panel's lifetime, so the engine host must observe
+            // the coordinator itself to follow Quick Mode's engine being released and recreated.
+            QuickHiddenEngineHost(coordinator: self)
 
             QuickRootView(
                 controller: quickWorkspaceController,
@@ -462,9 +481,13 @@ final class AppCoordinator: ObservableObject {
                     self?.quickPanelController.updateIntrinsicBarHeight(height)
                 }
             ) { [weak self] isExpanded in
-                if let coordinator = self {
+                // `activeSessionIfLoaded`, not `session`: re-rendering the hidden panel must not
+                // recreate the page an idle release just dropped. Every summon creates the session
+                // before showing the panel.
+                if let coordinator = self,
+                   let quickSession = coordinator.quickWorkspaceController.activeSessionIfLoaded {
                     ChatSurfaceView(
-                        store: coordinator.quickWorkspaceController.session,
+                        store: quickSession,
                         isExpanded: isExpanded,
                         topContentInset: LiquidGlassMetrics.topBarHeight,
                         isQuickMode: true,
@@ -491,7 +514,7 @@ final class AppCoordinator: ObservableObject {
                         composer: { [weak coordinator] in
                             if let coordinator {
                                 AdaptiveComposerView(
-                                    store: coordinator.quickWorkspaceController.session,
+                                    store: quickSession,
                                     quickModeTempBinding: coordinator.quickWorkspaceController.temporaryChatBinding,
                                     focusTrigger: coordinator.quickWorkspaceController.focusTrigger,
                                     onOpenFolderInWebMode: { [weak coordinator] in

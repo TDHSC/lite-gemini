@@ -30,7 +30,19 @@ final class QuickWorkspaceController: ObservableObject {
     @Published private(set) var phase: QuickPhase = .barOnly
 
     /// Whether the Quick Mode floating panel is currently shown on screen.
-    @Published private(set) var isVisible: Bool = false
+    /// Hiding the panel starts the idle countdown that releases Quick Mode's hidden Gemini page.
+    @Published private(set) var isVisible: Bool = false {
+        didSet {
+            guard isVisible != oldValue else {
+                return
+            }
+            if isVisible {
+                transportSlot.cancelScheduledRelease()
+            } else {
+                scheduleIdleRelease()
+            }
+        }
+    }
 
     /// Monotonically incremented token signaling the composer to claim keyboard focus.
     @Published private(set) var focusTrigger: Int = 0
@@ -52,20 +64,24 @@ final class QuickWorkspaceController: ObservableObject {
         _session != nil
     }
 
-    /// Existing `ChatSessionStore` if Quick Mode has already been summoned, or `nil` at cold launch.
+    /// Existing `ChatSessionStore` if Quick Mode has been summoned and its page has not been
+    /// released since, or `nil` otherwise. Views must read this rather than `session`, so a
+    /// re-render of the hidden panel never recreates the page it just released.
     var activeSessionIfLoaded: ChatSessionStore? {
         _session
     }
 
     /// Reusable `ChatSessionStore` backing Quick Mode, created lazily on first summon/access so
-    /// zero `WKWebView` / `GeminiSessionEngine` memory is consumed at cold launch.
+    /// zero `WKWebView` / `GeminiSessionEngine` memory is consumed at cold launch, and recreated
+    /// on the next summon after an idle release.
     var session: ChatSessionStore {
         ensureSession().store
     }
 
     // MARK: - Dependencies & Internal State
 
-    private let transportFactory: @MainActor () -> any ChatTransport
+    private let transportSlot: IdleReleasingTransportSlot
+    private let idleReleaseDelay: @MainActor () -> Duration?
     private let cache: SWRConversationCache?
     private let quickModeTempGetter: @MainActor () -> Bool
     private let quickModeTempSetter: @MainActor (Bool) -> Void
@@ -75,8 +91,15 @@ final class QuickWorkspaceController: ObservableObject {
     private let notificationCenter: NotificationCenter
     private let now: () -> Date
 
-    private var _transport: (any ChatTransport)?
-    private var _session: ChatSessionStore?
+    /// Published so the panel's SwiftUI content drops its reference when an idle release clears it;
+    /// otherwise the hidden view tree would keep the released engine and its WebContent process alive.
+    @Published private var _session: ChatSessionStore?
+    /// Unsent composer text and attachments carried over from a session dropped by an idle release.
+    private var retainedDraft: ComposerDraftState?
+
+    private var _transport: (any ChatTransport)? {
+        transportSlot.transport
+    }
     private var hasCompletedInitialHomeLoad: Bool = false
     private var mostRecentQuickWasTemporary: Bool = false
     private var homeLoadGeneration: UInt64 = 0
@@ -87,8 +110,18 @@ final class QuickWorkspaceController: ObservableObject {
     // MARK: - Initialization
 
     /// Creates a Quick Mode controller without allocating its `ChatTransport` until first summon.
+    ///
+    /// - Parameters:
+    ///   - onReleaseTransport: Called when the transport is released, so its hidden host can unmount it.
+    ///   - idleReleaseDelay: How long the panel may stay hidden before its page is released; `nil`
+    ///     keeps it forever. Defaults to the main window's Background Timeout setting, so Quick Mode
+    ///     "expires" on the same schedule as the main window.
     init(
         transportFactory: @escaping @MainActor () -> any ChatTransport,
+        onReleaseTransport: (@MainActor (any ChatTransport) -> Void)? = nil,
+        idleReleaseDelay: @escaping @MainActor () -> Duration? = {
+            SettingsManager.shared.backgroundTimeout.seconds.map { Duration.seconds($0) }
+        },
         cache: SWRConversationCache? = nil,
         quickModeTempGetter: @escaping @MainActor () -> Bool = { SettingsManager.shared.quickModeTemporaryChat },
         quickModeTempSetter: @escaping @MainActor (Bool) -> Void = { SettingsManager.shared.quickModeTemporaryChat = $0 },
@@ -99,7 +132,11 @@ final class QuickWorkspaceController: ObservableObject {
         notificationCenter: NotificationCenter = .default,
         now: @escaping () -> Date = { Date() }
     ) {
-        self.transportFactory = transportFactory
+        self.transportSlot = IdleReleasingTransportSlot(
+            makeTransport: transportFactory,
+            onRelease: onReleaseTransport
+        )
+        self.idleReleaseDelay = idleReleaseDelay
         self.cache = cache
         self.quickModeTempGetter = quickModeTempGetter
         self.quickModeTempSetter = quickModeTempSetter
@@ -115,6 +152,10 @@ final class QuickWorkspaceController: ObservableObject {
             object: nil
         ) { [weak self] in
             self?.handleBrowsingDataCleared()
+        }
+
+        transportSlot.willRelease = { [weak self] in
+            self?.dropSessionForReleasedPage()
         }
     }
 
@@ -386,13 +427,14 @@ final class QuickWorkspaceController: ObservableObject {
             return (existing, false)
         }
 
-        let transport = transportFactory()
+        let (transport, _) = transportSlot.acquire()
         let initialTemp = quickModeTempGetter()
         isTemporaryChatPreference = initialTemp
 
         let store = ChatSessionStore(
             transport: transport,
             cache: cache,
+            draft: retainedDraft ?? ComposerDraftState(),
             initialTemporaryChat: initialTemp,
             streamStartTimeout: streamStartTimeout,
             streamCoalesceInterval: streamCoalesceInterval,
@@ -411,9 +453,38 @@ final class QuickWorkspaceController: ObservableObject {
             self?.handleConversationCompleted(snapshot)
         }
 
-        _transport = transport
+        retainedDraft = nil
         _session = store
         return (store, true)
+    }
+
+    private func scheduleIdleRelease() {
+        transportSlot.scheduleRelease(after: idleReleaseDelay()) { [weak self] in
+            guard let self else {
+                return false
+            }
+            return !self.isVisible && !(self._session?.isStreaming ?? false)
+        }
+    }
+
+    /// Runs right before the idle release drops Quick Mode's page. The session is bound to that
+    /// page's transport, so it goes too; the next summon builds a fresh one.
+    ///
+    /// - An archived temporary chat cannot be continued on a new page (Gemini never stored it),
+    ///   so it expires: `Recent Quick Chat` then starts a new chat, like the main window does
+    ///   after its Background Timeout. A saved conversation stays restorable by id.
+    /// - Unsent composer text and attachments survive into the next session.
+    private func dropSessionForReleasedPage() {
+        cancelPendingHomeLoad()
+        captureMostRecentQuickSessionIfNeeded()
+        if mostRecentQuickWasTemporary {
+            mostRecentQuickSession = nil
+            mostRecentQuickWasTemporary = false
+        }
+        hasCompletedInitialHomeLoad = false
+        phase = .barOnly
+        retainedDraft = _session?.draft
+        _session = nil
     }
 
     private func captureMostRecentQuickSessionIfNeeded() {

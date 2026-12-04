@@ -15,6 +15,18 @@ enum AppDelegate {
     static let geminiSurfaceNSColor = NSColor.windowBackgroundColor
 }
 
+// Compile-time shim for the `SettingsManager.shared` defaults in `QuickWorkspaceController.init`;
+// the tests always inject their own getters, setters and idle delay.
+final class SettingsManager {
+    struct BackgroundTimeout {
+        var seconds: TimeInterval?
+    }
+
+    static let shared = SettingsManager()
+    var quickModeTemporaryChat = false
+    var backgroundTimeout = BackgroundTimeout()
+}
+
 // MARK: - Minimal Test Harness
 
 private struct TestFailure: Error, CustomStringConvertible {
@@ -949,6 +961,69 @@ struct LogicTestRunner {
             try expectEqual(ledger.created.count, 2)
             try expect(ledger.created[1].calls.contains("loadHome"), "the fresh page is bootstrapped again")
             try expectEqual(btw.entries.count, 2, "history survives the page release")
+        }
+
+        await runTest("Quick Mode releases its page when hidden past the delay and expires a temporary chat") {
+            let ledger = TransportLedger()
+            var temporaryPreference = true
+            let quick = QuickWorkspaceController(
+                transportFactory: ledger.make,
+                onReleaseTransport: ledger.release,
+                idleReleaseDelay: { .milliseconds(30) },
+                quickModeTempGetter: { temporaryPreference },
+                quickModeTempSetter: { temporaryPreference = $0 },
+                streamCoalesceInterval: .zero
+            )
+
+            quick.triggerNewQuickChat()
+            try expect(quick.isVisible, "summon shows the bar")
+            let store = try unwrap(quick.activeSessionIfLoaded, "summon creates the session")
+            try expectEqual(ledger.created.count, 1)
+
+            try await sendCompletedTurn(store, ledger.created[0], prompt: "Hi", reply: "Hello", responseId: "r_1")
+            try expectEqual(quick.phase, .expanded)
+
+            await quick.closeQuickWindow()
+            try expect(quick.mostRecentQuickSession != nil, "closing archives the chat")
+            try await waitUntil("quick idle release") { ledger.released.count == 1 }
+            try expect(quick.activeSessionIfLoaded == nil, "the session bound to the released page is dropped")
+            try expectEqual(quick.phase, .barOnly)
+            try expect(quick.mostRecentQuickSession == nil, "a temporary chat cannot be continued on a new page")
+
+            quick.triggerRecentQuickChat()
+            try expectEqual(ledger.created.count, 2, "the next summon builds a fresh page")
+            try expectEqual(quick.phase, .barOnly, "Recent Quick Chat falls back to a new chat")
+            try expect(quick.activeSessionIfLoaded?.hasTurns == false, "the new chat starts empty")
+        }
+
+        await runTest("Quick Mode keeps its page while shown and carries an unsent draft across a release") {
+            let ledger = TransportLedger()
+            var temporaryPreference = false
+            let quick = QuickWorkspaceController(
+                transportFactory: ledger.make,
+                onReleaseTransport: ledger.release,
+                idleReleaseDelay: { .milliseconds(30) },
+                quickModeTempGetter: { temporaryPreference },
+                quickModeTempSetter: { temporaryPreference = $0 },
+                streamCoalesceInterval: .zero
+            )
+
+            quick.triggerNewQuickChat()
+            quick.dismissPreSendBar()
+            quick.triggerNewQuickChat()
+            try expect(quick.isVisible, "re-summoned before the delay")
+            try await Task.sleep(for: .milliseconds(60))
+            try expectEqual(ledger.released.count, 0, "showing the panel cancels the pending release")
+
+            let store = try unwrap(quick.activeSessionIfLoaded, "session")
+            store.draft.text = "unsent question"
+            quick.dismissPreSendBar()
+            try await waitUntil("quick idle release") { ledger.released.count == 1 }
+
+            quick.triggerNewQuickChat()
+            let fresh = try unwrap(quick.activeSessionIfLoaded, "fresh session")
+            try expect(fresh !== store, "a new session is bound to the new page")
+            try expectEqual(fresh.draft.text, "unsent question")
         }
 
         print("Logic Tests Summary: \(passedTests) passed, \(failedTests) failed.")
