@@ -162,7 +162,11 @@ final class AppCoordinator: ObservableObject {
             popupCoordinator: popupCoordinator,
             downloadManager: downloadManager
         )
+        #if DEBUG
+        let sharedCache = ScreenshotDemo.isEnabled ? ScreenshotDemo.makeCache() : SWRConversationCache()
+        #else
         let sharedCache = SWRConversationCache()
+        #endif
         let weakBox = WeakCoordinatorBox()
 
         let mainEngine = Self.makeSessionEngine(
@@ -173,8 +177,14 @@ final class AppCoordinator: ObservableObject {
             defaultTemporaryChat: { SettingsManager.shared.defaultTemporaryChat }
         )
 
+        #if DEBUG
+        let mainTransport: any ChatTransport = ScreenshotDemo.isEnabled ? DemoChatTransport() : mainEngine
+        #else
+        let mainTransport: any ChatTransport = mainEngine
+        #endif
+
         let workspace = MainWorkspaceStore(
-            transport: mainEngine,
+            transport: mainTransport,
             cache: sharedCache,
             btwTransportFactory: {
                 let btwEngine = weakBox.coordinator?.makeSessionEngine(
@@ -224,6 +234,11 @@ final class AppCoordinator: ObservableObject {
 
         let quickController = QuickWorkspaceController(
             transportFactory: {
+                #if DEBUG
+                if ScreenshotDemo.isEnabled {
+                    return DemoChatTransport()
+                }
+                #endif
                 let quickEngine = weakBox.coordinator?.makeSessionEngine(
                     defaultTemporaryChat: { SettingsManager.shared.quickModeTemporaryChat }
                 ) ?? Self.makeSessionEngine(
@@ -275,6 +290,10 @@ final class AppCoordinator: ObservableObject {
         if settings.isNativeUIActive {
             bootstrapMainNativeEngineIfNeeded()
         }
+
+        #if DEBUG
+        ScreenshotDemo.stage(workspace: workspace, quick: quickController)
+        #endif
     }
 
     // MARK: - Session Engine Factory
