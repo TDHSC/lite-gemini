@@ -20,7 +20,10 @@
 </div>
 
 <p align="center">
-  <img src="assets/Main.png" width="760" alt="Lite Gemini main window">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/main-dark.png">
+    <img src="assets/screenshots/main-light.png" width="760" alt="Lite Gemini main window showing a reply with a typeset formula and a highlighted Swift code block">
+  </picture>
 </p>
 
 Lite Gemini is an unofficial, open-source Gemini client for macOS. You sign in with Google once. A hidden WebKit page talks to gemini.google.com, and the app draws the conversation in native SwiftUI views. When Gemini adds something the native view doesn't support yet, <kbd>⌘</kbd> <kbd>⇧</kbd> <kbd>M</kbd> switches to the plain web page and back.
@@ -32,6 +35,19 @@ Lite Gemini is an unofficial, open-source Gemini client for macOS. You sign in w
 - **Your account, your plan.** There's no API key and no separate billing. Whatever you get on gemini.google.com, free or paid, you get here. Multiple Google accounts are supported, each with its own history.
 - **Runs on Macs the official app skips.** Google's Gemini app needs macOS 15 and Apple silicon. Lite Gemini runs on macOS 14 Sonoma and on Intel Macs.
 - **Talks only to Google.** The only other server it contacts is GitHub, to check for updates. No analytics, no telemetry.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/quick-bar-dark.png">
+    <img src="assets/screenshots/quick-bar-light.png" width="520" alt="Quick Mode bar floating over other windows">
+  </picture>
+  <br>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/quick-answer-dark.png">
+    <img src="assets/screenshots/quick-answer-light.png" width="400" alt="Quick Mode mini window after Gemini answered">
+  </picture>
+</p>
+<p align="center"><sub><kbd>⌥</kbd> <kbd>Space</kbd> opens the bar over any app. Send a question and it becomes a small window you can keep on screen.</sub></p>
 
 ## Install
 
@@ -168,7 +184,7 @@ cd lite-gemini
 open LiteGemini.xcodeproj
 ```
 
-Pick the **LiteGemini** scheme and press <kbd>⌘</kbd> <kbd>R</kbd>. Tests live in `scripts/` (start with `scripts/run_swift_tests.sh`).
+Pick the **Lite Gemini** scheme and press <kbd>⌘</kbd> <kbd>R</kbd>. Tests live in `scripts/` (start with `scripts/run_swift_tests.sh`). `scripts/make_readme_screenshots.sh` regenerates the screenshots above from a demo build with a fake account.
 
 Built with SwiftUI and WebKit, plus [Sparkle](https://github.com/sparkle-project/Sparkle) for updates, [swift-markdown](https://github.com/apple/swift-markdown), [SwiftMath](https://github.com/mgriebling/SwiftMath) and [HighlightSwift](https://github.com/appstefan/HighlightSwift).
 

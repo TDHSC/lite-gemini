@@ -20,7 +20,10 @@
 </div>
 
 <p align="center">
-  <img src="assets/Main.png" width="760" alt="Lite Gemini 主界面">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/main-dark.png">
+    <img src="assets/screenshots/main-light.png" width="760" alt="Lite Gemini 主界面：回复中包含排版好的公式和高亮的 Swift 代码块">
+  </picture>
 </p>
 
 Lite Gemini 是一个非官方的开源 macOS Gemini 客户端。登录一次 Google 账号后，应用通过一个隐藏的 WebKit 页面和 gemini.google.com 通信，再用原生 SwiftUI 把对话画出来。如果 Gemini 上了原生界面暂时还不支持的新功能，按 <kbd>⌘</kbd> <kbd>⇧</kbd> <kbd>M</kbd> 就能切回网页版，再按一次切回来。
@@ -32,6 +35,19 @@ Lite Gemini 是一个非官方的开源 macOS Gemini 客户端。登录一次 Go
 - **用你自己的账号和套餐。** 不需要 API Key，也没有额外计费。你在 gemini.google.com 上能用什么（免费或付费），这里就能用什么。支持多个 Google 账号，历史记录按账号隔离。
 - **官方应用不支持的 Mac 也能用。** Google 官方 Gemini 应用要求 macOS 15 和 Apple 芯片。Lite Gemini 支持 macOS 14 Sonoma 和 Intel Mac。
 - **只和 Google 通信。** 除此之外唯一会访问的服务器是 GitHub，用来检查更新。没有统计，没有遥测。
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/quick-bar-dark.png">
+    <img src="assets/screenshots/quick-bar-light.png" width="520" alt="悬浮在其他窗口上方的快速模式输入条">
+  </picture>
+  <br>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/quick-answer-dark.png">
+    <img src="assets/screenshots/quick-answer-light.png" width="400" alt="Gemini 回答后的快速模式小窗">
+  </picture>
+</p>
+<p align="center"><sub>在任何应用里按 <kbd>⌥</kbd> <kbd>Space</kbd> 弹出输入条，发送后变成一个可以一直留在屏幕上的小窗。</sub></p>
 
 ## 安装
 
@@ -168,7 +184,7 @@ cd lite-gemini
 open LiteGemini.xcodeproj
 ```
 
-选择 **LiteGemini** scheme，按 <kbd>⌘</kbd> <kbd>R</kbd> 运行。测试脚本在 `scripts/` 目录下（可以从 `scripts/run_swift_tests.sh` 开始）。
+选择 **Lite Gemini** scheme，按 <kbd>⌘</kbd> <kbd>R</kbd> 运行。测试脚本在 `scripts/` 目录下（可以从 `scripts/run_swift_tests.sh` 开始）。`scripts/make_readme_screenshots.sh` 会用一个使用假账号的演示版本重新生成上面的截图。
 
 基于 SwiftUI 和 WebKit 构建，另外使用了 [Sparkle](https://github.com/sparkle-project/Sparkle)（自动更新）、[swift-markdown](https://github.com/apple/swift-markdown)、[SwiftMath](https://github.com/mgriebling/SwiftMath) 和 [HighlightSwift](https://github.com/appstefan/HighlightSwift)。
 
