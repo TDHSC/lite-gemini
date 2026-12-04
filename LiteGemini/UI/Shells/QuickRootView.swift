@@ -101,6 +101,9 @@ struct QuickRootView<Surface: View>: View {
                 if isExpanded {
                     WindowBackdropView()
                         .clipShape(expandedShape)
+                } else {
+                    QuickBarShadow()
+                        .padding(QuickPanelLayout.barShadowInset)
                 }
             }
             .overlay {
@@ -160,6 +163,54 @@ struct QuickRootView<Surface: View>: View {
             SpecularGlassRim(shape: expandedShape)
         }
         .clipShape(expandedShape)
+    }
+}
+
+// MARK: - QuickBarShadow
+
+/// Drop shadow under the `.barOnly` composer pill, drawn by SwiftUI inside the panel's transparent
+/// margin (`QuickPanelLayout.barShadowInset`).
+///
+/// The bar can't use the window shadow: the window server traces it from the content's alpha, which
+/// includes the glass's own faint shadow, so it drew a misshapen dark ring. This one follows the
+/// pill's rounded shape and fades out before the window edge, so it never ends in a hard edge. The
+/// pill's interior is cut out of it, so the translucent glass isn't darkened from behind.
+private struct QuickBarShadow: View {
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let isDark = colorScheme == .dark
+        let shape = RoundedRectangle(cornerRadius: LiquidGlassMetrics.composerOuterCornerRadius, style: .continuous)
+
+        // Radius 14 / y 6 reaches ~27pt below the pill, inside the 32pt margin.
+        shape
+            .fill(Color.black)
+            .shadow(color: .black.opacity(isDark ? 0.5 : 0.16), radius: 14, x: 0, y: 6)
+            .shadow(color: .black.opacity(isDark ? 0.35 : 0.1), radius: 2, x: 0, y: 1)
+            .mask {
+                PillCutout(cornerRadius: LiquidGlassMetrics.composerOuterCornerRadius)
+                    .fill(style: FillStyle(eoFill: true))
+            }
+            .allowsHitTesting(false)
+    }
+}
+
+/// Everything around a rounded rectangle, out to `margin` beyond it, for masking out the pill's
+/// interior. The hole is 0.5pt larger than the pill so no fill shows under the glass's rim.
+nonisolated private struct PillCutout: Shape {
+
+    let cornerRadius: CGFloat
+    var margin: CGFloat = QuickPanelLayout.barShadowInset
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path(rect.insetBy(dx: -margin, dy: -margin))
+        path.addRoundedRect(
+            in: rect.insetBy(dx: -0.5, dy: -0.5),
+            cornerSize: CGSize(width: cornerRadius + 0.5, height: cornerRadius + 0.5),
+            style: .continuous
+        )
+        return path
     }
 }
 
