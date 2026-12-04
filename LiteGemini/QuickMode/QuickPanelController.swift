@@ -711,6 +711,9 @@ protocol QuickPanelPresenting: AnyObject {
     /// Whether clicking non-interactive window background areas can drag the panel.
     var allowsBackgroundWindowDrag: Bool { get set }
 
+    /// Whether the window server draws a shadow around the panel's opaque content.
+    var drawsWindowShadow: Bool { get set }
+
     /// Called when the panel loses key window focus outside any attached sheet or child popover.
     var onResignKey: (@MainActor () -> Void)? { get set }
 
@@ -766,6 +769,16 @@ final class AppKitQuickPanelPresenter: QuickPanelPresenting {
     var allowsBackgroundWindowDrag: Bool = true {
         didSet {
             panel?.isMovableByWindowBackground = allowsBackgroundWindowDrag
+        }
+    }
+
+    var drawsWindowShadow: Bool = false {
+        didSet {
+            guard let panel, panel.hasShadow != drawsWindowShadow else {
+                return
+            }
+            panel.hasShadow = drawsWindowShadow
+            panel.invalidateShadow()
         }
     }
 
@@ -901,6 +914,7 @@ final class AppKitQuickPanelPresenter: QuickPanelPresenting {
 
         let created = QuickFloatingPanel(contentRect: pendingFrame)
         created.isMovableByWindowBackground = allowsBackgroundWindowDrag
+        created.hasShadow = drawsWindowShadow
 
         let containerBounds = NSRect(origin: .zero, size: pendingFrame.size)
         let containerView = NSView(frame: containerBounds)
@@ -1158,6 +1172,11 @@ final class QuickPanelController {
         let isSignedOut = (authState == .signedOut)
         presenter.isResizeEnabled = (phase == .expanded && !isSignedOut)
         presenter.allowsBackgroundWindowDrag = (phase == .barOnly && !isSignedOut)
+        // The bar's Liquid Glass draws its own shadow into the transparent padding around the pill.
+        // A window shadow is traced from the content's alpha, so it outlined that soft shadow as a
+        // dark ring offset from the glass, with misshapen corners once the bar grew past one line.
+        // The expanded and signed-out windows fill their frame edge to edge, so they keep it.
+        presenter.drawsWindowShadow = (phase == .expanded || isSignedOut)
     }
 
     private func wirePresenterCallbacks() {
