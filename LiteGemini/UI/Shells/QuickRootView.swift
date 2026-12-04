@@ -85,8 +85,7 @@ struct QuickRootView<Surface: View>: View {
                 )
             )
             .frame(maxWidth: .infinity, maxHeight: isExpanded ? .infinity : nil, alignment: .bottom)
-            .padding(.horizontal, isExpanded ? 0 : 8)
-            .padding(.vertical, isExpanded ? 0 : 8)
+            .padding(isExpanded ? 0 : QuickPanelLayout.barShadowInset)
             .background {
                 if isExpanded {
                     WindowBackdropView()
@@ -209,8 +208,8 @@ private nonisolated struct QuickBarIntrinsicHeightPreferenceKey: PreferenceKey {
                 .padding(.horizontal, 16)
                 .frame(height: 52)
                 .glassCapsule()
-                .padding(8)
+                .padding(QuickPanelLayout.barShadowInset)
         }
     }
-    .frame(width: QuickPanelLayout.panelWidth)
+    .frame(width: QuickPanelLayout.barPanelWidth)
 }

@@ -40,14 +40,33 @@ nonisolated enum QuickPanelResizeEdge: String, CaseIterable, Equatable, Sendable
 /// and interactive 8-direction mini-window resizing.
 nonisolated struct QuickPanelLayout: Equatable, Sendable {
 
-    /// Default width of the `.barOnly` composer bar and initial `.expanded` mini-window.
+    /// Default width of the initial `.expanded` mini-window and the signed-out gate.
     static let panelWidth: CGFloat = 548
-    /// Default compact height of the single-row `.barOnly` composer pill with vertical shadow clearance.
-    static let defaultBarHeight: CGFloat = 68
+    /// Transparent margin around the `.barOnly` glass pill, on every side. The native glass draws its
+    /// own shadow into this margin, and the window clips anything past it, so it must be wide enough
+    /// for that shadow to fade out completely; a thinner margin cut the shadow off in a hard-edged,
+    /// square-cornered box.
+    static let barShadowInset: CGFloat = 32
+    /// Width of the `.barOnly` glass pill itself.
+    static let barPillWidth: CGFloat = 532
+    /// Height of the single-row `.barOnly` glass pill.
+    static let minBarPillHeight: CGFloat = 52
+    /// Height cap of the `.barOnly` glass pill (multi-line text + attachment tiles).
+    static let maxBarPillHeight: CGFloat = 214
+    /// Width of the `.barOnly` panel: the pill plus its shadow margin.
+    static let barPanelWidth: CGFloat = barPillWidth + barShadowInset * 2
+    /// Default compact height of the single-row `.barOnly` panel, shadow margin included.
+    static let defaultBarHeight: CGFloat = minBarPillHeight + barShadowInset * 2
     /// Minimum `.barOnly` panel height.
-    static let minBarHeight: CGFloat = 68
-    /// Maximum `.barOnly` panel height (multi-line text + attachment tiles).
-    static let maxBarHeight: CGFloat = 230
+    static let minBarHeight: CGFloat = defaultBarHeight
+    /// Maximum `.barOnly` panel height.
+    static let maxBarHeight: CGFloat = maxBarPillHeight + barShadowInset * 2
+
+    /// Transparent margin between the panel frame and the visible surface for a phase. Only the
+    /// `.barOnly` pill has one; the expanded and signed-out windows fill their frame.
+    static func windowInset(for phase: QuickPhase, authState: AuthState) -> CGFloat {
+        phase == .barOnly && authState != .signedOut ? barShadowInset : 0
+    }
     /// Standard default height of the `.expanded` Quick Mode mini-window.
     static let expandedHeight: CGFloat = 500
     /// Minimum interactive width of the `.expanded` Quick Mode mini-window.
@@ -70,7 +89,7 @@ nonisolated struct QuickPanelLayout: Equatable, Sendable {
         CGSize(width: panelWidth, height: expandedHeight)
     }
 
-    /// Clamps an intrinsic composer measurement to the supported `.barOnly` height range (`68...230pt`).
+    /// Clamps an intrinsic composer measurement (pill plus shadow margin) to the `.barOnly` height range.
     static func clampBarHeight(_ rawHeight: CGFloat) -> CGFloat {
         guard rawHeight.isFinite else {
             return defaultBarHeight
@@ -116,7 +135,10 @@ nonisolated struct QuickPanelLayout: Equatable, Sendable {
             width: targetSize.width,
             in: visibleFrame
         )
+        // The visible bottom edge sits at the same place for every phase; a bar's frame starts its
+        // transparent margin lower.
         let idealBottomY = round(visibleFrame.midY - referenceExpandedSize.height / 2)
+            - windowInset(for: phase, authState: authState)
         let originY = clampOriginY(idealBottomY, height: targetSize.height, in: visibleFrame)
 
         return CGRect(x: originX, y: originY, width: targetSize.width, height: targetSize.height)
@@ -125,8 +147,14 @@ nonisolated struct QuickPanelLayout: Equatable, Sendable {
     /// Computes the updated frame when transitioning between `.barOnly` and `.expanded` (or resizing
     /// the pre-send composer), preserving both the bottom origin and horizontal center (`midX`) so a
     /// compact `548pt` bar expands symmetrically into any custom `.expanded` width and back without drift.
+    ///
+    /// `sourceInset` is the transparent margin of `currentFrame` (see `windowInset(for:authState:)`);
+    /// it defaults to the target's, so same-phase resizes leave the bottom edge exactly in place. Across
+    /// phases the visible bottom edge (frame bottom plus its margin) is what stays put, so the glass
+    /// pill does not jump by the margin when it expands into the mini-window and back.
     static func bottomAnchoredFrame(
         from currentFrame: CGRect,
+        sourceInset: CGFloat? = nil,
         targetPhase: QuickPhase,
         barHeight: CGFloat,
         expandedSize: CGSize? = nil,
@@ -140,10 +168,12 @@ nonisolated struct QuickPanelLayout: Equatable, Sendable {
             authState: authState,
             in: visibleFrame
         )
+        let targetInset = windowInset(for: targetPhase, authState: authState)
+        let visibleBottom = currentFrame.origin.y + (sourceInset ?? targetInset)
 
         let desiredOriginX = round(currentFrame.midX - targetSize.width / 2)
         let originX = clampOriginX(desiredOriginX, width: targetSize.width, in: visibleFrame)
-        let originY = clampOriginY(currentFrame.origin.y, height: targetSize.height, in: visibleFrame)
+        let originY = clampOriginY(visibleBottom - targetInset, height: targetSize.height, in: visibleFrame)
 
         return CGRect(x: round(originX), y: round(originY), width: targetSize.width, height: round(targetSize.height))
     }
@@ -320,6 +350,13 @@ nonisolated struct QuickPanelLayout: Equatable, Sendable {
         min(panelWidth, max(360, visibleFrame.width - screenEdgeMargin * 2))
     }
 
+    /// The bar's margin is transparent, so it may reach into the screen-edge margin; only the pill
+    /// itself is held to the compact width bounds.
+    private static func resolvedBarWidth(in visibleFrame: CGRect) -> CGFloat {
+        let pillWidth = min(barPillWidth, max(360 - barShadowInset * 2, visibleFrame.width - screenEdgeMargin * 2))
+        return pillWidth + barShadowInset * 2
+    }
+
     private static func resolvedSize(
         for phase: QuickPhase,
         barHeight: CGFloat,
@@ -337,7 +374,7 @@ nonisolated struct QuickPanelLayout: Equatable, Sendable {
         switch phase {
         case .barOnly:
             return CGSize(
-                width: resolvedCompactWidth(in: visibleFrame),
+                width: resolvedBarWidth(in: visibleFrame),
                 height: min(clampBarHeight(barHeight), maxAvailableHeight)
             )
         case .expanded:
@@ -813,7 +850,7 @@ final class AppKitQuickPanelPresenter: QuickPanelPresenting {
     // MARK: - Initialization
 
     init<Content: View>(
-        initialFrame: CGRect = CGRect(x: 0, y: 0, width: QuickPanelLayout.panelWidth, height: QuickPanelLayout.defaultBarHeight),
+        initialFrame: CGRect = CGRect(x: 0, y: 0, width: QuickPanelLayout.barPanelWidth, height: QuickPanelLayout.defaultBarHeight),
         notificationCenter: NotificationCenter = .default,
         animationDuration: TimeInterval = 0.20,
         @ViewBuilder content: @escaping @MainActor () -> Content
@@ -1009,7 +1046,7 @@ final class QuickPanelController {
     /// Underlying window presenter (`AppKitQuickPanelPresenter` in production, mock in headless tests).
     let presenter: any QuickPanelPresenting
 
-    /// Most recent intrinsic height reported by the `.barOnly` composer (`68...230pt`).
+    /// Most recent intrinsic height reported by the `.barOnly` composer, shadow margin included.
     private(set) var currentBarHeight: CGFloat = QuickPanelLayout.defaultBarHeight
 
     /// Session-scoped custom `.expanded` size chosen by interactive edge/corner resizing (`nil` until resized).
@@ -1072,7 +1109,7 @@ final class QuickPanelController {
 
     // MARK: - Intrinsic Bar Height & Window Chrome Actions
 
-    /// Updates the compact `.barOnly` height as the adaptive composer grows or shrinks (`~68–230pt`),
+    /// Updates the compact `.barOnly` height as the adaptive composer grows or shrinks,
     /// keeping the bottom edge anchored cleanly.
     func updateIntrinsicBarHeight(_ rawHeight: CGFloat) {
         let clamped = QuickPanelLayout.clampBarHeight(rawHeight)
@@ -1237,6 +1274,8 @@ final class QuickPanelController {
         authState: AuthState
     ) {
         let phaseChanged = phase != lastAppliedPhase
+        // Margin of the frame the panel has now, before this pass resizes it for `phase`.
+        let previousInset = QuickPanelLayout.windowInset(for: lastAppliedPhase, authState: lastAppliedAuthState)
         let visibilityChanged = isVisible != lastAppliedVisible
         let focusChanged = focusTrigger != lastAppliedFocusTrigger
         let signedOutChanged = (authState == .signedOut) != (lastAppliedAuthState == .signedOut)
@@ -1265,6 +1304,7 @@ final class QuickPanelController {
                 isZoomed = false
                 let targetFrame = QuickPanelLayout.bottomAnchoredFrame(
                     from: presenter.panelFrame,
+                    sourceInset: previousInset,
                     targetPhase: phase,
                     barHeight: currentBarHeight,
                     expandedSize: customExpandedSize,
@@ -1298,6 +1338,7 @@ final class QuickPanelController {
             } else {
                 targetFrame = QuickPanelLayout.bottomAnchoredFrame(
                     from: presenter.panelFrame,
+                    sourceInset: previousInset,
                     targetPhase: phase,
                     barHeight: currentBarHeight,
                     expandedSize: customExpandedSize,
@@ -1312,7 +1353,8 @@ final class QuickPanelController {
 
         if phaseChanged || signedOutChanged {
             isZoomed = false
-            let baseFrame = hasPositionedPanel
+            let wasPositioned = hasPositionedPanel
+            let baseFrame = wasPositioned
                 ? presenter.panelFrame
                 : QuickPanelLayout.defaultFrame(
                     for: phase,
@@ -1324,6 +1366,7 @@ final class QuickPanelController {
             hasPositionedPanel = true
             let targetFrame = QuickPanelLayout.bottomAnchoredFrame(
                 from: baseFrame,
+                sourceInset: wasPositioned ? previousInset : nil,
                 targetPhase: phase,
                 barHeight: currentBarHeight,
                 expandedSize: customExpandedSize,
