@@ -5,6 +5,9 @@ import SwiftUI
 
 /// Renders a Markdown string using memoized AST blocks from `MarkdownRenderCache`.
 /// Completed turns resolve their `[MarkdownBlock]` in O(1) without re-parsing during 120Hz scrolling.
+///
+/// Consecutive prose blocks render together in one `MarkdownProseTextView`, so a drag selects across
+/// paragraphs and list items; code blocks, tables and display math stay separate cards.
 struct MarkdownContentView: View {
 
     let markdown: String
@@ -14,14 +17,37 @@ struct MarkdownContentView: View {
     var foregroundOpacity: Double = 0.92
     var cache: MarkdownRenderCache = .shared
 
+    @Environment(\.colorScheme) private var colorScheme
+
     var body: some View {
-        let blocks = cache.blocks(for: markdown, turnId: turnId, partIndex: partIndex)
-        MarkdownBlockListView(
-            blocks: blocks,
-            baseFontSize: baseFontSize,
-            foregroundOpacity: foregroundOpacity,
-            listDepth: 0
+        let segments = MarkdownProseSegmentCache.shared.segments(
+            for: markdown,
+            turnId: turnId,
+            partIndex: partIndex,
+            style: MarkdownProseStyle(
+                baseFontSize: baseFontSize,
+                foregroundOpacity: foregroundOpacity,
+                isDark: colorScheme == .dark
+            ),
+            blockCache: cache
         )
+        VStack(alignment: .leading, spacing: MarkdownProseLayout.topLevelBlockSpacing) {
+            ForEach(segments) { segment in
+                switch segment {
+                case .prose(_, let content):
+                    MarkdownProseTextView(content: content)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                case .block(let block, let leadingIndent):
+                    MarkdownCardBlockView(
+                        block: block,
+                        baseFontSize: baseFontSize,
+                        foregroundOpacity: foregroundOpacity
+                    )
+                    .padding(.leading, leadingIndent)
+                }
+            }
+        }
         .environment(\.openURL, OpenURLAction { url in
             NSWorkspace.shared.open(url)
             return .handled
@@ -29,61 +55,17 @@ struct MarkdownContentView: View {
     }
 }
 
-// MARK: - MarkdownBlockListView
+// MARK: - MarkdownCardBlockView
 
-/// Renders an ordered list of AST-backed `MarkdownBlock` nodes natively in SwiftUI.
-struct MarkdownBlockListView: View {
-
-    let blocks: [MarkdownBlock]
-    var baseFontSize: CGFloat = 13.5
-    var foregroundOpacity: Double = 0.92
-    var listDepth: Int = 0
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: listDepth == 0 ? 10 : 6) {
-            ForEach(blocks) { block in
-                MarkdownBlockView(
-                    block: block,
-                    baseFontSize: baseFontSize,
-                    foregroundOpacity: foregroundOpacity,
-                    listDepth: listDepth
-                )
-            }
-        }
-    }
-}
-
-// MARK: - MarkdownBlockView
-
-private struct MarkdownBlockView: View {
+/// Renders the blocks that keep their own card UI: code blocks, tables and display math.
+private struct MarkdownCardBlockView: View {
 
     let block: MarkdownBlock
     let baseFontSize: CGFloat
     let foregroundOpacity: Double
-    let listDepth: Int
 
     var body: some View {
         switch block.kind {
-        case .heading(let level, let runs):
-            headingView(level: level, runs: runs)
-
-        case .paragraph(let runs):
-            MarkdownRichRunsTextView(
-                runs: runs,
-                fontSize: baseFontSize,
-                baseWeight: .regular
-            )
-            .foregroundStyle(Color.primary.opacity(foregroundOpacity))
-            .lineSpacing(4)
-            .textSelection(.enabled)
-            .fixedSize(horizontal: false, vertical: true)
-
-        case .list(let ordered, let startIndex, let items):
-            listView(ordered: ordered, startIndex: startIndex, items: items)
-
-        case .blockquote(let innerBlocks):
-            blockquoteView(blocks: innerBlocks)
-
         case .codeBlock(let language, let code, let isClosed):
             CodeBlockCardView(language: language, code: code, isClosed: isClosed)
 
@@ -99,105 +81,10 @@ private struct MarkdownBlockView: View {
         case .mathBlock(let latex, let isClosed):
             MathBlockCardView(latex: latex, isClosed: isClosed)
 
-        case .thematicBreak:
-            Rectangle()
-                .fill(LiquidGlassColors.subtleHairline)
-                .frame(height: 1)
-                .padding(.vertical, 6)
+        case .heading, .paragraph, .list, .blockquote, .thematicBreak:
+            // Prose blocks are rendered by `MarkdownProseTextView`.
+            EmptyView()
         }
-    }
-
-    // MARK: - Block Builders
-
-    private func headingView(level: Int, runs: [MarkdownInlineRun]) -> some View {
-        let (size, weight, topPadding): (CGFloat, Font.Weight, CGFloat) = switch level {
-        case 1:
-            (baseFontSize + 6.5, .bold, 8)
-        case 2:
-            (baseFontSize + 3.5, .semibold, 7)
-        case 3:
-            (baseFontSize + 1.5, .semibold, 5)
-        case 4:
-            (baseFontSize + 0.5, .semibold, 4)
-        default:
-            (baseFontSize, .semibold, 3)
-        }
-
-        return MarkdownRichRunsTextView(
-            runs: runs,
-            fontSize: size,
-            baseWeight: weight
-        )
-        .foregroundStyle(Color.primary.opacity(level >= 5 ? foregroundOpacity * 0.86 : 0.96))
-        .lineSpacing(3)
-        .textSelection(.enabled)
-        .fixedSize(horizontal: false, vertical: true)
-        .padding(.top, topPadding)
-    }
-
-    private func listView(ordered: Bool, startIndex: Int, items: [MarkdownListItem]) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            ForEach(Array(items.enumerated()), id: \.element.id) { offset, item in
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    listMarker(
-                        ordered: ordered,
-                        number: startIndex + offset,
-                        taskState: item.taskState
-                    )
-
-                    MarkdownBlockListView(
-                        blocks: item.blocks,
-                        baseFontSize: baseFontSize,
-                        foregroundOpacity: foregroundOpacity,
-                        listDepth: listDepth + 1
-                    )
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-            }
-        }
-        .padding(.leading, listDepth == 0 ? 2 : 12)
-    }
-
-    @ViewBuilder
-    private func listMarker(ordered: Bool, number: Int, taskState: MarkdownTaskState?) -> some View {
-        if let taskState {
-            Image(systemName: taskState == .checked ? "checkmark.square.fill" : "square")
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(taskState == .checked ? LiquidGlassColors.sendButtonBlue : Color.secondary)
-                .frame(minWidth: 16, alignment: .center)
-        } else if ordered {
-            Text(verbatim: "\(number).")
-                .font(.system(size: baseFontSize - 0.5, weight: .medium).monospacedDigit())
-                .foregroundStyle(.secondary)
-                .frame(minWidth: 18, alignment: .trailing)
-        } else {
-            let bullet: String = switch listDepth % 3 {
-            case 0: "•"
-            case 1: "◦"
-            default: "▪"
-            }
-            Text(bullet)
-                .font(.system(size: baseFontSize, weight: .semibold))
-                .foregroundStyle(.secondary)
-                .frame(width: 14, alignment: .center)
-        }
-    }
-
-    private func blockquoteView(blocks: [MarkdownBlock]) -> some View {
-        HStack(alignment: .top, spacing: 11) {
-            Capsule(style: .continuous)
-                .fill(Color.primary.opacity(0.22))
-                .frame(width: 2.5)
-
-            MarkdownBlockListView(
-                blocks: blocks,
-                baseFontSize: baseFontSize,
-                foregroundOpacity: foregroundOpacity * 0.85,
-                listDepth: listDepth + 1
-            )
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .padding(.vertical, 2)
     }
 }
 
