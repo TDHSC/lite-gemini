@@ -33,6 +33,33 @@ extension NSAttributedString.Key {
     static let liteGeminiQuoteBars = NSAttributedString.Key("LiteGeminiProseQuoteBars")
     /// `MarkdownProseRule`: draws a horizontal rule through this paragraph's line.
     static let liteGeminiRule = NSAttributedString.Key("LiteGeminiProseRule")
+    /// `MarkdownProseInlineBackground`: a rounded pill drawn behind this run on each line it spans
+    /// (inline code, unrendered inline math).
+    static let liteGeminiInlineBackground = NSAttributedString.Key("LiteGeminiProseInlineBackground")
+}
+
+/// Background pill for an inline run. Drawn by `MarkdownProseNSTextView` instead of using
+/// `.backgroundColor`: TextKit 1 extends that background to the line fragment's edges whenever the
+/// run wraps, so a wrapped code span painted a bar out to the container's left and right edges.
+///
+/// A class without an `isEqual` override, so two adjacent spans stay separate runs and get two pills.
+final class MarkdownProseInlineBackground: NSObject {
+    let color: NSColor
+
+    init(color: NSColor) {
+        self.color = color
+    }
+}
+
+extension MarkdownProseLayout {
+    /// Padding on each side of an inline code or math span: U+202F NARROW NO-BREAK SPACE, so a line
+    /// never breaks between the padding and the span's text (U+2009 THIN SPACE allowed that, which
+    /// left a lone padded sliver at a line end).
+    static let inlinePadding = "\u{202F}"
+
+    static func padded(_ text: String) -> String {
+        inlinePadding + text + inlinePadding
+    }
 }
 
 /// Pasteboard replacement for an attributed run.
@@ -550,9 +577,11 @@ enum MarkdownProseLayout {
                         ofSize: max(11, size - 1),
                         weight: run.style.contains(.bold) ? .semibold : .regular
                     )
-                    attributes[.backgroundColor] = style.primary.withAlphaComponent(style.isDark ? 0.13 : 0.07)
+                    attributes[.liteGeminiInlineBackground] = MarkdownProseInlineBackground(
+                        color: style.primary.withAlphaComponent(style.isDark ? 0.13 : 0.07)
+                    )
                     attributes[.liteGeminiCopyText] = MarkdownProseCopyText(run.text)
-                    segment = NSMutableAttributedString(string: "\u{2009}\(run.text)\u{2009}", attributes: attributes)
+                    segment = NSMutableAttributedString(string: MarkdownProseLayout.padded(run.text), attributes: attributes)
 
                 case .inlineMath:
                     if let rendered = inlineMath?(run.text, size + 0.5) {
@@ -574,9 +603,11 @@ enum MarkdownProseLayout {
                             ofSize: max(11.5, size - 0.5),
                             weight: run.style.contains(.bold) ? .semibold : .regular
                         )
-                        attributes[.backgroundColor] = style.accentBlue.withAlphaComponent(style.isDark ? 0.15 : 0.08)
+                        attributes[.liteGeminiInlineBackground] = MarkdownProseInlineBackground(
+                            color: style.accentBlue.withAlphaComponent(style.isDark ? 0.15 : 0.08)
+                        )
                         attributes[.liteGeminiCopyText] = MarkdownProseCopyText("$\(run.text)$")
-                        segment = NSMutableAttributedString(string: "\u{2009}\(run.text)\u{2009}", attributes: attributes)
+                        segment = NSMutableAttributedString(string: MarkdownProseLayout.padded(run.text), attributes: attributes)
                     }
                 }
 

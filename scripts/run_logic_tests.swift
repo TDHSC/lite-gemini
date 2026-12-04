@@ -623,6 +623,30 @@ struct LogicTestRunner {
             try expect(codeRange.location != NSNotFound, "inline code text is present in the view string")
         }
 
+        await runTest("MarkdownProseLayout pads inline code with no-break spaces and a drawn pill, not .backgroundColor") {
+            let segments = proseSegments("拿 `maxSum` 去减 `nums[left]`")
+            guard case .prose(_, let content) = segments.first, segments.count == 1 else {
+                throw TestFailure(message: "expected one prose segment")
+            }
+            let string = content.string as NSString
+            let code = string.range(of: "maxSum")
+            try expect(code.location != NSNotFound, "inline code text is present")
+            try expectEqual(string.substring(with: NSRange(location: code.location - 1, length: 1)), "\u{202F}")
+            try expectEqual(string.substring(with: NSRange(location: NSMaxRange(code), length: 1)), "\u{202F}")
+            try expect(!content.string.contains("\u{2009}"), "no breakable thin-space padding")
+
+            var pillRuns = 0
+            content.enumerateAttribute(.liteGeminiInlineBackground, in: NSRange(location: 0, length: content.length)) { value, _, _ in
+                if value is MarkdownProseInlineBackground { pillRuns += 1 }
+            }
+            try expectEqual(pillRuns, 2, "one pill run per code span")
+            var nativeBackground = false
+            content.enumerateAttribute(.backgroundColor, in: NSRange(location: 0, length: content.length)) { value, _, _ in
+                if value != nil { nativeBackground = true }
+            }
+            try expect(!nativeBackground, ".backgroundColor fills to the line edge when a run wraps")
+        }
+
         await runTest("MarkdownProseLayout indents a code block nested in a list item") {
             let segments = proseSegments("""
             - item

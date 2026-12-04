@@ -174,6 +174,8 @@ final class MarkdownProseNSTextView: NSTextView {
         let fullRange = NSRange(location: 0, length: textStorage.length)
         let origin = textContainerOrigin
 
+        drawInlineBackgrounds(in: fullRange, layoutManager: layoutManager, textStorage: textStorage, origin: origin)
+
         var quoteBounds: [Int: (bar: MarkdownProseQuoteBar, rect: CGRect)] = [:]
         textStorage.enumerateAttribute(.liteGeminiQuoteBars, in: fullRange) { value, range, _ in
             guard let bars = value as? [MarkdownProseQuoteBar], !bars.isEmpty else {
@@ -228,6 +230,58 @@ final class MarkdownProseNSTextView: NSTextView {
                 height: 1
             ).fill()
         }
+    }
+
+    /// Draws one rounded pill per line for each `.liteGeminiInlineBackground` run, sized to the run's
+    /// font rather than the whole line fragment. A span that wraps gets a pill on each line covering
+    /// only its own glyphs; ordinary spaces at the wrap point are left out.
+    private func drawInlineBackgrounds(
+        in fullRange: NSRange,
+        layoutManager: NSLayoutManager,
+        textStorage: NSTextStorage,
+        origin: NSPoint
+    ) {
+        let string = textStorage.string as NSString
+        textStorage.enumerateAttribute(.liteGeminiInlineBackground, in: fullRange) { value, range, _ in
+            guard let background = value as? MarkdownProseInlineBackground else {
+                return
+            }
+            let font = textStorage.attribute(.font, at: range.location, effectiveRange: nil) as? NSFont
+                ?? NSFont.systemFont(ofSize: NSFont.systemFontSize)
+            let runGlyphs = layoutManager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+            background.color.setFill()
+
+            layoutManager.enumerateLineFragments(forGlyphRange: runGlyphs) { lineRect, _, container, lineGlyphs, _ in
+                let pieceGlyphs = NSIntersectionRange(runGlyphs, lineGlyphs)
+                var piece = layoutManager.characterRange(forGlyphRange: pieceGlyphs, actualGlyphRange: nil)
+                while piece.length > 0, Self.isWrapSpace(string.character(at: piece.location)) {
+                    piece = NSRange(location: piece.location + 1, length: piece.length - 1)
+                }
+                while piece.length > 0, Self.isWrapSpace(string.character(at: NSMaxRange(piece) - 1)) {
+                    piece.length -= 1
+                }
+                guard piece.length > 0 else {
+                    return
+                }
+                let glyphs = layoutManager.glyphRange(forCharacterRange: piece, actualCharacterRange: nil)
+                let bounds = layoutManager.boundingRect(forGlyphRange: glyphs, in: container)
+                let baseline = lineRect.minY + layoutManager.location(forGlyphAt: glyphs.location).y
+                let top = baseline - font.ascender - 2
+                let bottom = baseline - font.descender + 2
+                let pill = NSRect(
+                    x: bounds.minX + origin.x,
+                    y: top + origin.y,
+                    width: bounds.width,
+                    height: bottom - top
+                )
+                NSBezierPath(roundedRect: pill, xRadius: 4, yRadius: 4).fill()
+            }
+        }
+    }
+
+    /// Breakable whitespace a line can wrap at inside a span. The no-break padding is not included.
+    private static func isWrapSpace(_ character: unichar) -> Bool {
+        character == 0x20 || character == 0x09 || character == 0x0A || character == 0x2028
     }
 
     private func usedLineRect(for characterRange: NSRange, layoutManager: NSLayoutManager, container: NSTextContainer) -> CGRect {
