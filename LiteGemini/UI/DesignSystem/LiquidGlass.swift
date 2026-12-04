@@ -25,6 +25,8 @@ nonisolated enum LiquidGlassMetrics: Sendable {
     static let composerOuterCornerRadius: CGFloat = 26
     /// Inner inset padding of the 3-state adaptive morphing composer capsule.
     static let composerInsetPadding: CGFloat = 8
+    /// Bottom padding under the composer in an expanded chat surface (main window and Quick mini-window).
+    static let expandedComposerBottomInset: CGFloat = 12
     /// Outer corner radius of Quick Mode's `.expanded` floating Liquid Glass mini-window.
     static let quickExpandedCornerRadius: CGFloat = 20
     /// Hairline stroke width for specular borders and internal pill dividers.

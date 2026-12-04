@@ -13,6 +13,7 @@ struct QuickRootView<Surface: View>: View {
     static var expandedCornerRadius: CGFloat { LiquidGlassMetrics.quickExpandedCornerRadius }
 
     @ObservedObject var controller: QuickWorkspaceController
+    @ObservedObject var presentation: QuickPanelPresentation
     let onClose: () -> Void
     let onMinimize: () -> Void
     let onZoom: () -> Void
@@ -24,6 +25,7 @@ struct QuickRootView<Surface: View>: View {
 
     init(
         controller: QuickWorkspaceController,
+        presentation: QuickPanelPresentation,
         onClose: (() -> Void)? = nil,
         onMinimize: @escaping () -> Void = {},
         onZoom: @escaping () -> Void = {},
@@ -34,6 +36,7 @@ struct QuickRootView<Surface: View>: View {
         @ViewBuilder surface: @escaping (_ isExpanded: Bool) -> Surface
     ) {
         self._controller = ObservedObject(wrappedValue: controller)
+        self._presentation = ObservedObject(wrappedValue: presentation)
         self.onClose = onClose ?? {
             Task { @MainActor in
                 await controller.closeQuickWindow()
@@ -48,8 +51,9 @@ struct QuickRootView<Surface: View>: View {
         self.surface = surface
     }
 
+    /// Follows `presentation`, not `controller.phase`, so the layout changes in step with the panel.
     private var isExpanded: Bool {
-        controller.phase == .expanded
+        presentation.isExpanded
     }
 
     var body: some View {
@@ -62,6 +66,13 @@ struct QuickRootView<Surface: View>: View {
         }
         .frame(maxWidth: .infinity, maxHeight: isExpanded || controller.authState == .signedOut ? .infinity : nil, alignment: .bottom)
         .background(Color.clear)
+        // The panel reveals the phase change itself (QuickPanelController). The first send also flips
+        // `isStreaming`, whose `.animation` in the composer would otherwise turn the composer's move
+        // from the bar into the mini-window into a slide across the window.
+        .transaction(value: isExpanded) { transaction in
+            transaction.animation = nil
+            transaction.disablesAnimations = true
+        }
         .environment(\.controlActiveState, .key)
     }
 
@@ -190,7 +201,7 @@ private nonisolated struct QuickBarIntrinsicHeightPreferenceKey: PreferenceKey {
 
 #Preview {
     let controller = QuickWorkspaceController(transportFactory: { NoopChatTransport() })
-    QuickRootView(controller: controller) { isExpanded in
+    QuickRootView(controller: controller, presentation: QuickPanelPresentation(isExpanded: false)) { isExpanded in
         VStack(spacing: 0) {
             if isExpanded {
                 QuickMiniTopBarView(

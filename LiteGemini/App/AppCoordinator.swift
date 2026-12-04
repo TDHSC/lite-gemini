@@ -479,6 +479,7 @@ final class AppCoordinator: ObservableObject {
 
             QuickRootView(
                 controller: quickWorkspaceController,
+                presentation: quickPanelController.presentation,
                 onClose: { [weak self] in
                     self?.quickPanelController.handleCloseButton()
                 },

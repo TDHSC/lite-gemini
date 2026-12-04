@@ -62,10 +62,20 @@ nonisolated struct QuickPanelLayout: Equatable, Sendable {
     /// Maximum `.barOnly` panel height.
     static let maxBarHeight: CGFloat = maxBarPillHeight + barShadowInset * 2
 
-    /// Transparent margin between the panel frame and the visible surface for a phase. Only the
-    /// `.barOnly` pill has one; the expanded and signed-out windows fill their frame.
-    static func windowInset(for phase: QuickPhase, authState: AuthState) -> CGFloat {
-        phase == .barOnly && authState != .signedOut ? barShadowInset : 0
+    /// Distance from a phase's frame bottom to the edge that stays put across phase changes: the
+    /// composer's bottom. In `.barOnly` that is the pill's shadow margin; in `.expanded` it is the
+    /// composer's bottom padding inside the mini-window, so the composer stays in place while the
+    /// window grows up around it. The signed-out gate has no composer and anchors on its frame.
+    static func anchorInset(for phase: QuickPhase, authState: AuthState) -> CGFloat {
+        guard authState != .signedOut else {
+            return 0
+        }
+        switch phase {
+        case .barOnly:
+            return barShadowInset
+        case .expanded:
+            return LiquidGlassMetrics.expandedComposerBottomInset
+        }
     }
     /// Standard default height of the `.expanded` Quick Mode mini-window.
     static let expandedHeight: CGFloat = 500
@@ -135,10 +145,9 @@ nonisolated struct QuickPanelLayout: Equatable, Sendable {
             width: targetSize.width,
             in: visibleFrame
         )
-        // The visible bottom edge sits at the same place for every phase; a bar's frame starts its
-        // transparent margin lower.
+        // The composer's bottom edge sits at the same place for every phase.
         let idealBottomY = round(visibleFrame.midY - referenceExpandedSize.height / 2)
-            - windowInset(for: phase, authState: authState)
+            - anchorInset(for: phase, authState: authState)
         let originY = clampOriginY(idealBottomY, height: targetSize.height, in: visibleFrame)
 
         return CGRect(x: originX, y: originY, width: targetSize.width, height: targetSize.height)
@@ -148,10 +157,10 @@ nonisolated struct QuickPanelLayout: Equatable, Sendable {
     /// the pre-send composer), preserving both the bottom origin and horizontal center (`midX`) so a
     /// compact `548pt` bar expands symmetrically into any custom `.expanded` width and back without drift.
     ///
-    /// `sourceInset` is the transparent margin of `currentFrame` (see `windowInset(for:authState:)`);
-    /// it defaults to the target's, so same-phase resizes leave the bottom edge exactly in place. Across
-    /// phases the visible bottom edge (frame bottom plus its margin) is what stays put, so the glass
-    /// pill does not jump by the margin when it expands into the mini-window and back.
+    /// `sourceInset` is `anchorInset(for:authState:)` of `currentFrame`'s phase; it defaults to the
+    /// target's, so same-phase resizes leave the bottom edge exactly in place. Across phases the
+    /// composer's bottom edge is what stays put, so the composer does not jump when the bar expands
+    /// into the mini-window and back.
     static func bottomAnchoredFrame(
         from currentFrame: CGRect,
         sourceInset: CGFloat? = nil,
@@ -168,7 +177,7 @@ nonisolated struct QuickPanelLayout: Equatable, Sendable {
             authState: authState,
             in: visibleFrame
         )
-        let targetInset = windowInset(for: targetPhase, authState: authState)
+        let targetInset = anchorInset(for: targetPhase, authState: authState)
         let visibleBottom = currentFrame.origin.y + (sourceInset ?? targetInset)
 
         let desiredOriginX = round(currentFrame.midX - targetSize.width / 2)
@@ -769,6 +778,18 @@ protocol QuickPanelPresenting: AnyObject {
     /// Updates the panel's screen frame, optionally animating smoothly.
     func setFrame(_ frame: CGRect, animated: Bool)
 
+    /// Moves the panel to `frame` in one step, then grows its visible area from `sourceRect` (screen
+    /// coordinates, the bar's pill) to the whole frame with a Core Animation mask.
+    func revealExpansion(
+        to frame: CGRect,
+        from sourceRect: CGRect,
+        sourceCornerRadius: CGFloat,
+        targetCornerRadius: CGFloat
+    )
+
+    /// Moves the panel to `frame` in one step and fades the new content in.
+    func revealCollapse(to frame: CGRect)
+
     /// Orders the floating panel front and focuses it for keyboard input.
     func showAndFocus()
 
@@ -811,7 +832,8 @@ final class AppKitQuickPanelPresenter: QuickPanelPresenting {
 
     var drawsWindowShadow: Bool = false {
         didSet {
-            guard let panel, panel.hasShadow != drawsWindowShadow else {
+            // A running reveal turns the shadow off and applies this when it ends.
+            guard !isRevealing, let panel, panel.hasShadow != drawsWindowShadow else {
                 return
             }
             panel.hasShadow = drawsWindowShadow
@@ -846,6 +868,15 @@ final class AppKitQuickPanelPresenter: QuickPanelPresenting {
     private var didMoveObserver: (any NSObjectProtocol)?
     private var programmaticFrameChangeDepth: Int = 0
     private var isInteractivelyResizing: Bool = false
+    /// Bumped by every reveal and every frame change that cancels one; a reveal's completion only
+    /// cleans up when it is still the latest.
+    private var revealGeneration: Int = 0
+    private var isRevealing: Bool = false
+
+    private static let revealDuration: CFTimeInterval = 0.3
+    /// Strong ease-out: the window is already in place, so the reveal opens fast and settles softly.
+    private static let revealTiming = CAMediaTimingFunction(controlPoints: 0.23, 1, 0.32, 1)
+    private static let collapseFadeDuration: CFTimeInterval = 0.16
 
     // MARK: - Initialization
 
@@ -884,6 +915,7 @@ final class AppKitQuickPanelPresenter: QuickPanelPresenting {
         guard let panel else {
             return
         }
+        cancelReveal()
 
         if animated {
             programmaticFrameChangeDepth += 1
@@ -935,7 +967,119 @@ final class AppKitQuickPanelPresenter: QuickPanelPresenting {
     }
 
     func hide() {
+        cancelReveal()
         panel?.orderOut(nil)
+    }
+
+    // MARK: - Phase Reveals
+
+    // Animating the window frame itself (`animator().setFrame`) resized the window on the main thread
+    // every frame, and every step re-laid out the whole SwiftUI tree: timeline, glass and composer.
+    // It ran while the first send was also busy on the main thread, so frames dropped. The reveals
+    // below resize once and lay out once; the motion is a layer animation the render server
+    // interpolates on its own, so a busy main thread no longer stalls it. The only extra memory is one
+    // `CAShapeLayer`, held only while it runs.
+
+    func revealExpansion(
+        to frame: CGRect,
+        from sourceRect: CGRect,
+        sourceCornerRadius: CGFloat,
+        targetCornerRadius: CGFloat
+    ) {
+        guard let panel, let contentView = panel.contentView, let layer = contentView.layer else {
+            setFrame(frame, animated: false)
+            return
+        }
+        pendingFrame = frame
+        cancelReveal()
+        revealGeneration &+= 1
+        let generation = revealGeneration
+        isRevealing = true
+
+        let bounds = CGRect(origin: .zero, size: frame.size)
+        let startRect = CGRect(
+            x: sourceRect.minX - frame.minX,
+            y: sourceRect.minY - frame.minY,
+            width: sourceRect.width,
+            height: sourceRect.height
+        ).intersection(bounds)
+        let endPath = Self.roundedPath(bounds, cornerRadius: targetCornerRadius)
+        let startPath = startRect.isEmpty ? endPath : Self.roundedPath(startRect, cornerRadius: sourceCornerRadius)
+
+        let mask = CAShapeLayer()
+        mask.frame = bounds
+        mask.path = endPath
+
+        let animation = CABasicAnimation(keyPath: "path")
+        animation.fromValue = startPath
+        animation.toValue = endPath
+        animation.duration = Self.revealDuration
+        animation.timingFunction = Self.revealTiming
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        CATransaction.setCompletionBlock { [weak self] in
+            Task { @MainActor in
+                self?.finishReveal(generation: generation)
+            }
+        }
+        // The window server traces a window shadow from the content's alpha once; it cannot follow
+        // the mask, so it stays off until the window is fully revealed.
+        panel.hasShadow = false
+        layer.mask = mask
+        mask.add(animation, forKey: "reveal")
+        programmaticFrameChangeDepth += 1
+        panel.setFrame(frame, display: false)
+        programmaticFrameChangeDepth = max(0, programmaticFrameChangeDepth - 1)
+        // Lay SwiftUI out at the final size now, inside this transaction, so the first revealed frame
+        // already shows the mini-window's layout.
+        contentView.layoutSubtreeIfNeeded()
+        CATransaction.commit()
+    }
+
+    func revealCollapse(to frame: CGRect) {
+        setFrame(frame, animated: false)
+        guard let layer = panel?.contentView?.layer else {
+            return
+        }
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 0
+        fade.toValue = 1
+        fade.duration = Self.collapseFadeDuration
+        fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        layer.add(fade, forKey: "collapseFade")
+    }
+
+    private func finishReveal(generation: Int) {
+        guard generation == revealGeneration else {
+            return
+        }
+        cancelReveal()
+    }
+
+    /// Ends any running reveal at once: drops the mask and restores the window shadow.
+    private func cancelReveal() {
+        guard isRevealing else {
+            return
+        }
+        isRevealing = false
+        revealGeneration &+= 1
+        guard let panel else {
+            return
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        panel.contentView?.layer?.mask = nil
+        CATransaction.commit()
+        panel.hasShadow = drawsWindowShadow
+        panel.invalidateShadow()
+    }
+
+    private static func roundedPath(_ rect: CGRect, cornerRadius: CGFloat) -> CGPath {
+        // CGPath requires 2 * radius <= each side. Keeping the radius above zero keeps both paths'
+        // element structure the same, so the path animation interpolates instead of jumping.
+        let radius = max(0.5, min(cornerRadius, rect.width / 2, rect.height / 2) - 0.01)
+        return CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil)
     }
 
     func minimize() {
@@ -1030,6 +1174,23 @@ final class AppKitQuickPanelPresenter: QuickPanelPresenting {
     }
 }
 
+// MARK: - QuickPanelPresentation
+
+/// The phase the Quick panel's SwiftUI content lays out for.
+///
+/// `QuickPanelController` sets it in the same step as it resizes the panel. SwiftUI used to read
+/// `QuickWorkspaceController.phase` directly, and that changes before the panel controller hears
+/// about it (Combine delivers `@Published` changes in willSet), so for a frame or two the content
+/// showed the new phase at the old window size.
+@MainActor
+final class QuickPanelPresentation: ObservableObject {
+    @Published fileprivate(set) var isExpanded: Bool
+
+    init(isExpanded: Bool) {
+        self.isExpanded = isExpanded
+    }
+}
+
 // MARK: - QuickPanelController
 
 /// Coordinates `QuickWorkspaceController` state transitions with `QuickPanelPresenting` geometry,
@@ -1045,6 +1206,9 @@ final class QuickPanelController {
 
     /// Underlying window presenter (`AppKitQuickPanelPresenter` in production, mock in headless tests).
     let presenter: any QuickPanelPresenting
+
+    /// Phase the panel's SwiftUI content lays out for; follows `controller.phase` in step with resizes.
+    let presentation: QuickPanelPresentation
 
     /// Most recent intrinsic height reported by the `.barOnly` composer, shadow margin included.
     private(set) var currentBarHeight: CGFloat = QuickPanelLayout.defaultBarHeight
@@ -1078,6 +1242,7 @@ final class QuickPanelController {
     ) {
         self.controller = controller
         self.presenter = presenter
+        self.presentation = QuickPanelPresentation(isExpanded: controller.phase == .expanded)
         self.activeScreenVisibleFrame = activeScreenVisibleFrame
         self.animationsEnabled = animationsEnabled
 
@@ -1275,12 +1440,15 @@ final class QuickPanelController {
     ) {
         let phaseChanged = phase != lastAppliedPhase
         // Margin of the frame the panel has now, before this pass resizes it for `phase`.
-        let previousInset = QuickPanelLayout.windowInset(for: lastAppliedPhase, authState: lastAppliedAuthState)
+        let previousPhase = lastAppliedPhase
+        let previousAuthState = lastAppliedAuthState
+        let previousInset = QuickPanelLayout.anchorInset(for: previousPhase, authState: previousAuthState)
         let visibilityChanged = isVisible != lastAppliedVisible
         let focusChanged = focusTrigger != lastAppliedFocusTrigger
         let signedOutChanged = (authState == .signedOut) != (lastAppliedAuthState == .signedOut)
 
         lastAppliedPhase = phase
+        presentation.isExpanded = (phase == .expanded)
         lastAppliedVisible = isVisible
         lastAppliedFocusTrigger = focusTrigger
         lastAppliedAuthState = authState
@@ -1373,7 +1541,20 @@ final class QuickPanelController {
                 authState: authState,
                 in: visibleFrame
             )
-            presenter.setFrame(targetFrame, animated: animationsEnabled())
+            let isSignedIn = authState != .signedOut && previousAuthState != .signedOut
+            if wasPositioned, isSignedIn, animationsEnabled(), previousPhase == .barOnly, phase == .expanded {
+                let pill = baseFrame.insetBy(dx: QuickPanelLayout.barShadowInset, dy: QuickPanelLayout.barShadowInset)
+                presenter.revealExpansion(
+                    to: targetFrame,
+                    from: pill,
+                    sourceCornerRadius: min(LiquidGlassMetrics.composerOuterCornerRadius, pill.height / 2),
+                    targetCornerRadius: LiquidGlassMetrics.quickExpandedCornerRadius
+                )
+            } else if wasPositioned, isSignedIn, animationsEnabled(), previousPhase == .expanded, phase == .barOnly {
+                presenter.revealCollapse(to: targetFrame)
+            } else {
+                presenter.setFrame(targetFrame, animated: animationsEnabled())
+            }
         }
 
         if focusChanged {

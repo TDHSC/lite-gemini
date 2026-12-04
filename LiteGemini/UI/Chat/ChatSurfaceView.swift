@@ -177,7 +177,7 @@ struct ChatSurfaceView<TopBar: View, EmptyState: View, Composer: View>: View {
         composer()
             .frame(maxWidth: 640)
             .padding(.horizontal, isExpanded ? 14 : 0)
-            .padding(.bottom, isExpanded ? 12 : 0)
+            .padding(.bottom, isExpanded ? LiquidGlassMetrics.expandedComposerBottomInset : 0)
             .frame(maxWidth: .infinity)
             .background(
                 GeometryReader { geometry in
