@@ -37,6 +37,7 @@ final class ResponseSelectionPillController {
     private var localEventMonitor: Any?
     private var notificationObservers: [any NSObjectProtocol] = []
     private var pendingCaptureTask: Task<Void, Never>?
+    private var proseTrackingToken: UUID?
 
     private var lastMouseDownScreenPoint: CGPoint?
     private var lastMouseDownWindowNumber: Int?
@@ -67,6 +68,11 @@ final class ResponseSelectionPillController {
     /// `NSPasteboard.general`, sends `copy:`, reads only if `changeCount` advanced, and restores
     /// the original pasteboard contents verbatim.
     static func captureSelectedTextNonDestructively() -> String? {
+        if let proseView = NSApp?.keyWindow?.firstResponder as? MarkdownProseNSTextView {
+            let text = proseView.selectedCopyText.trimmingCharacters(in: .whitespacesAndNewlines)
+            return text.isEmpty ? nil : text
+        }
+
         if let textView = NSApp?.keyWindow?.firstResponder as? NSTextView {
             let selectedRange = textView.selectedRange()
             if selectedRange.length > 0 {
@@ -165,6 +171,10 @@ final class ResponseSelectionPillController {
             notificationCenter.removeObserver(observer)
         }
         notificationObservers.removeAll()
+        if let proseTrackingToken {
+            MarkdownProseNSTextView.removeMouseTrackingHandler(proseTrackingToken)
+            self.proseTrackingToken = nil
+        }
 
         trackedView = nil
         trackedWindow = nil
@@ -315,6 +325,12 @@ final class ResponseSelectionPillController {
             return self.handleLocalEvent(event)
         }
 
+        // Prose text views run their own mouse tracking loop, which hides the drag and mouse-up
+        // from the local monitor above; they report the end of tracking through this handler instead.
+        proseTrackingToken = MarkdownProseNSTextView.addMouseTrackingHandler { [weak self] textView, event in
+            self?.handleProseMouseTrackingEnded(in: textView, event: event)
+        }
+
         let appResignObserver = notificationCenter.addObserver(
             forName: NSApplication.didResignActiveNotification,
             object: nil,
@@ -409,6 +425,30 @@ final class ResponseSelectionPillController {
 
         default:
             return event
+        }
+    }
+
+    private func handleProseMouseTrackingEnded(in textView: MarkdownProseNSTextView, event: NSEvent) {
+        guard textView.selectedRange().length > 0, let window = textView.window else {
+            dismiss()
+            return
+        }
+        // The mouse-up may not have reached the monitor, so treat a non-empty selection as a drag.
+        didDragSinceMouseDown = true
+        if event.window === window, event.type == .leftMouseUp {
+            handleLeftMouseUp(event)
+        } else if let mouseUp = NSEvent.mouseEvent(
+            with: .leftMouseUp,
+            location: window.mouseLocationOutsideOfEventStream,
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: window.windowNumber,
+            context: nil,
+            eventNumber: 0,
+            clickCount: 1,
+            pressure: 0
+        ) {
+            handleLeftMouseUp(mouseUp)
         }
     }
 
