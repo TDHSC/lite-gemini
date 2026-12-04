@@ -114,6 +114,7 @@ LOGIC_SOURCES=(
     LiteGemini/Bridge/GeminiBridgeSelectors.swift
     LiteGemini/Bridge/GeminiPayloadParser.swift
     LiteGemini/Markdown/IncrementalMarkdownParser.swift
+    LiteGemini/Markdown/MarkdownProseLayout.swift
     LiteGemini/Storage/SWRConversationCache.swift
     LiteGemini/Store/BtwPromptBuilder.swift
     LiteGemini/Store/ComposerDraftState.swift

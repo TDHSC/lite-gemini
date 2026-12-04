@@ -532,6 +532,113 @@ struct LogicTestRunner {
             try expectEqual(cache.blocks(for: "", turnId: "t9"), [])
         }
 
+        // MARK: MarkdownProseLayout
+
+        func proseSegments(_ markdown: String) -> [MarkdownProseSegment] {
+            MarkdownProseLayout.segments(for: IncrementalMarkdownParser.parse(markdown), style: MarkdownProseStyle())
+        }
+
+        func fullCopyText(_ content: NSAttributedString) -> String {
+            MarkdownProseLayout.copyText(in: content, range: NSRange(location: 0, length: content.length))
+        }
+
+        await runTest("MarkdownProseLayout merges prose blocks and splits only at code, tables and display math") {
+            let segments = proseSegments("""
+            # Title
+
+            Intro paragraph.
+
+            - one
+            - two
+
+            > quoted
+
+            ```swift
+            let x = 1
+            ```
+
+            After code.
+
+            | a | b |
+            |---|---|
+            | 1 | 2 |
+
+            $$
+            x^2
+            $$
+
+            Tail.
+            """)
+            let kinds = segments.map { segment -> String in
+                switch segment {
+                case .prose: return "prose"
+                case .block(let block, _):
+                    switch block.kind {
+                    case .codeBlock: return "code"
+                    case .table: return "table"
+                    case .mathBlock: return "math"
+                    default: return "other"
+                    }
+                }
+            }
+            try expectEqual(kinds, ["prose", "code", "prose", "table", "math", "prose"])
+            try expectEqual(Set(segments.map(\.id)).count, segments.count, "segment ids are unique")
+
+            guard case .prose(_, let first) = segments[0] else {
+                throw TestFailure(message: "first segment must be prose")
+            }
+            try expectEqual(first.string, "Title\nIntro paragraph.\n\t•\tone\n\t•\ttwo\nquoted")
+            try expectEqual(fullCopyText(first), "Title\n\nIntro paragraph.\n\n- one\n- two\n\nquoted")
+
+            let quoteStart = (first.string as NSString).range(of: "quoted").location
+            let bars = first.attribute(.liteGeminiQuoteBars, at: quoteStart, effectiveRange: nil) as? [MarkdownProseQuoteBar]
+            try expectEqual(bars?.count, 1, "quote paragraph carries its bar")
+            try expect(first.attribute(.liteGeminiQuoteBars, at: 0, effectiveRange: nil) == nil, "heading has no bar")
+        }
+
+        await runTest("MarkdownProseLayout copies ordered, nested and task lists as Markdown-style text") {
+            let segments = proseSegments("""
+            3. three
+            4. four
+               - nested
+            - [x] done
+            - [ ] todo
+            """)
+            try expectEqual(segments.count, 1)
+            guard case .prose(_, let content) = segments[0] else {
+                throw TestFailure(message: "expected one prose segment")
+            }
+            try expectEqual(fullCopyText(content), "3. three\n4. four\n    - nested\n\n- [x] done\n- [ ] todo")
+        }
+
+        await runTest("MarkdownProseLayout copies inline code and inline math without padding or attachments") {
+            let segments = proseSegments("Use `swift build` and $a^2$ here.\n\n---\n\nNext")
+            guard case .prose(_, let content) = segments.first, segments.count == 1 else {
+                throw TestFailure(message: "expected one prose segment")
+            }
+            try expectEqual(fullCopyText(content), "Use swift build and $a^2$ here.\n\n---\n\nNext")
+            let codeRange = (content.string as NSString).range(of: "swift build")
+            let partial = MarkdownProseLayout.copyText(in: content, range: NSRange(location: 0, length: 3))
+            try expectEqual(partial, "Use")
+            try expect(codeRange.location != NSNotFound, "inline code text is present in the view string")
+        }
+
+        await runTest("MarkdownProseLayout indents a code block nested in a list item") {
+            let segments = proseSegments("""
+            - item
+
+              ```
+              code
+              ```
+            - next
+            """)
+            try expectEqual(segments.count, 3)
+            guard case .block(_, let indent) = segments[1] else {
+                throw TestFailure(message: "second segment must be the code block")
+            }
+            try expectEqual(indent, 24, "2pt list inset + 14pt bullet column + 8pt gutter")
+        }
+
         // MARK: ConversationDocumentExporter
 
         await runTest("Exporter Markdown resolves titles, attachments, images, artifacts and sources") {
