@@ -11,10 +11,10 @@ nonisolated enum GeminiBridgeSelectors: Sendable {
     // MARK: - Schema Metadata
 
     /// Monotonic selector contract version bumped whenever Google shifts endpoints or DOM structure
-    static let schemaVersion = "2026-12-03.1"
+    static let schemaVersion = "2026-12-07.1"
 
     /// Live `WIZ_global_data["cfb2h"]` build label verified during contract audit
-    static let verifiedBuildLabel = "boq_gemini-web-uiserver_20261203.03_p0"
+    static let verifiedBuildLabel = "boq_gemini-web-uiserver_20261207.02_p0"
 
     /// A primary CSS selector paired with ordered resilient fallbacks for DOM lookups
     struct SelectorGroup: Sendable, Equatable {
@@ -182,20 +182,20 @@ nonisolated enum GeminiBridgeSelectors: Sendable {
 
         /// Verified `persistedQueryId` tokens for Omakase GraphQL operations
         nonisolated enum PersistedQuery: Sendable {
-            static let branchConversation = "2/mFHfTGI1bEchiYSGej7GNrLGOa0PyRlyoRO4AuYuRuE="
-            static let createPublicShareLink = "2/Spsekgo2vVnC5iaRylP94KKmzzi0DC8AMjlCWO4GuLM="
+            static let branchConversation = "2/iIKgZFhrxe2bivtIWkMqmOvaQ8Axh2JzjZBEmBf6WNU="
+            static let createPublicShareLink = "2/H71+2EYb/Uk+ewObEe89vB2vnLrwmHukDaQAqbqGEpQ="
             static let exportMessage = "2/5VQOYy/e314m5sPqgdiBi2I/yACWnQk4VqP+bTgFhX8="
-            static let searchChats = "2/lBgE4PYHwYfkNGZG3NVTXe+VnRHG8QvA9/ps2aEcvts="
-            static let responseTts = "2/Et0QvC+4P7RJ7R4/dA7JdD6lp3yfPsb5/OgGD0FOhkk="
+            static let searchChats = "2/FP2Q9Z3oF2Q8590D3DE1vbLGsr+g1YHINDk+NAb8NIQ="
+            static let responseTts = "2/i2ESStt4r3Nwo85E4d+Q8lck/NU0GjpsL3932A+t+zM="
         }
 
         /// Canonical GraphQL `operationName` values paired with Omakase persisted queries
         nonisolated enum OperationName: Sendable {
-            static let branchConversation = "ChatResponseActionBarBranchMutation"
+            static let branchConversation = "useBranchConversationMutation"
             static let createPublicShareLink = "useCreatePublicShareLinkMutation"
             static let exportMessage = "useExportMessageMutation"
             static let searchChats = "SearchChatsPageQuery"
-            static let responseTts = "useResponseTtsQuery"
+            static let responseTts = "VegaTtsPlaybackProviderGetTtsQuery"
         }
 
         /// Allowed Google cloud hosts for validated `useExportMessageMutation` artifact URLs

@@ -104,7 +104,7 @@ protocol GeminiWriteDriving: AnyObject {
         limit: Int
     ) async -> [ConversationSearchHit]
 
-    /// Synthesizes a spoken MP3 audio chunk via `useResponseTtsQuery`.
+    /// Synthesizes a spoken MP3 audio chunk via `VegaTtsPlaybackProviderGetTtsQuery`.
     func synthesizeSpeechChunk(
         in webView: WKWebView,
         text: String,

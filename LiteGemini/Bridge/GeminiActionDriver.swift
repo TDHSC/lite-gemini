@@ -737,7 +737,7 @@ final class GeminiActionDriver {
 
     /// Branches a conversation from the given turn into a new chat, returning the new `conversationId`.
     ///
-    /// Path A executes `ChatResponseActionBarBranchMutation` via Omakase GraphQL (with dynamic
+    /// Path A executes `useBranchConversationMutation` via Omakase GraphQL (with dynamic
     /// `persistedQueryId` discovery). Path B falls back to clicking `[data-test-id="branch-button"]`
     /// inside `<model-response>` and observing the SPA `/app/<newConversationId>` navigation.
     func branchConversation(
@@ -977,7 +977,7 @@ final class GeminiActionDriver {
             "queryEmpty": false,
             "excludeMonothreadTaskConversations": true,
             "includeEnterpriseStatus": false,
-            "pageSize": limit
+            "searchHistoryPageSize": limit
         ]
 
         typealias Gateway = GeminiBridgeSelectors.GraphQLGateway
@@ -997,7 +997,7 @@ final class GeminiActionDriver {
         }
     }
 
-    /// Synthesizes neural MP3 audio for `text` in `locale` via `useResponseTtsQuery`, decoding `base64url` into `Data`.
+    /// Synthesizes neural MP3 audio for `text` in `locale` via `VegaTtsPlaybackProviderGetTtsQuery`, decoding `base64url` into `Data`.
     func synthesizeSpeechChunk(
         text: String,
         locale: String,

@@ -209,7 +209,7 @@ protocol ChatTransport: AnyObject {
     /// Searches remote Gemini chat history semantically via `SearchChatsPageQuery`.
     func searchRemoteConversations(query: String, limit: Int) async -> [ConversationSearchHit]
 
-    /// Synthesizes a spoken MP3 audio chunk for `text` in `locale` via `useResponseTtsQuery`.
+    /// Synthesizes a spoken MP3 audio chunk for `text` in `locale` via `VegaTtsPlaybackProviderGetTtsQuery`.
     func synthesizeSpeechChunk(text: String, locale: String) async -> Data?
 }
 

@@ -460,7 +460,7 @@ struct GeminiGraphQLClient {
         GeminiWireFraming.canonicalConversationId(raw) ?? ""
     }
 
-    /// Extracts the newly created `conversationId` from `ChatResponseActionBarBranchMutation`.
+    /// Extracts the newly created `conversationId` from `useBranchConversationMutation`.
     nonisolated static func decodeBranchConversationId(from response: GeminiGraphQLResponse) -> String? {
         guard let branch = response.data?["branchConversation"] else {
             return nil
@@ -626,7 +626,7 @@ struct GeminiGraphQLClient {
         return hits
     }
 
-    /// Decodes `base64url`-encoded MP3 audio bytes from `useResponseTtsQuery`.
+    /// Decodes `base64url`-encoded MP3 audio bytes from `VegaTtsPlaybackProviderGetTtsQuery`.
     nonisolated static func decodeAudioData(from response: GeminiGraphQLResponse) -> Data? {
         let ttsNode = response.data?["viewer"]?["rpcs"]?["getTts"]
             ?? response.data?["getTts"]
