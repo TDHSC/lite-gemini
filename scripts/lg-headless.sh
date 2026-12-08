@@ -10,6 +10,8 @@
 #   ./scripts/lg-headless.sh [options] < session.jsonl          # session: one request per stdin line
 #   ./scripts/lg-headless.sh [options] -c '{"cmd":"state"}'     # one command, then exit
 #   ./scripts/lg-headless.sh [options] <cmd> key=value ...      # short form of the same
+#   ./scripts/lg-headless.sh [options] --scenario tests/headless/<name>.json [--report out.json]
+#   ./scripts/lg-headless.sh --live-smoke [live-smoke options]   # the temporary-chat suite alias
 #
 # Examples:
 #   ./scripts/lg-headless.sh --transport demo boot
@@ -25,6 +27,11 @@
 #   --allow-external         Allow export_cloud (Docs/Gmail/Colab/Sheets; cannot be deleted)
 #   --force-id <id>          Let a delete command remove this exact pre-existing ID (repeatable)
 #   --ledger <path>          Recovery: `cleanup --ledger <path>` deletes the leftovers of a killed run
+#   --allow-js               Allow the js command (read-only page evaluation)
+#   --scenario <file>        Run a scenario file: PASS/FAIL/SKIP per step on stderr, exit 0 only if no
+#                            step failed; a missing required flag skips instead of failing
+#   --report <path>          With --scenario: write a redacted JSON report
+#   --only <group,...>       With --scenario: run only steps of these groups
 #   --show-text              Include reply text previews in output
 #   --timeout <seconds>      Overall run timeout (default 900)
 #   --help, -h               Show the CLI help
@@ -62,12 +69,21 @@ if [ "$CONFIG" != "Release" ] && [ "$CONFIG" != "Debug" ]; then
 fi
 
 # --- Argument split: launch options, then either -c <json> or <cmd> key=value ... ---------------
+# `--live-smoke` as the first argument runs the app's `--live-smoke` alias (the temporary-chat suite
+# scenario) instead of `--headless`; scripts/run_live_smoke.sh uses it. Its options pass through.
+ENTRY_FLAG="--headless"
 LAUNCH_ARGS=()
 SHORT_CMD=""
 SHORT_ARGS=()
+if [ "${1:-}" = "--live-smoke" ]; then
+    ENTRY_FLAG="--live-smoke"
+    shift
+    LAUNCH_ARGS=("$@")
+    set --
+fi
 while [ $# -gt 0 ]; do
     case "$1" in
-        --transport|--auth-user|--timeout|--command|-c|--force-id|--ledger)
+        --transport|--auth-user|--timeout|--command|-c|--force-id|--ledger|--scenario|--report|--only)
             if [ $# -lt 2 ]; then
                 echo "[LG-HEADLESS] Error: Missing value for $1." >&2
                 exit 2
@@ -75,7 +91,7 @@ while [ $# -gt 0 ]; do
             LAUNCH_ARGS+=("$1" "$2")
             shift 2
             ;;
-        --transport=*|--auth-user=*|--timeout=*|--command=*|--force-id=*|--ledger=*|--allow-history|--allow-public|--allow-external|--show-text|--help|-h)
+        --transport=*|--auth-user=*|--timeout=*|--command=*|--force-id=*|--ledger=*|--scenario=*|--report=*|--only=*|--allow-history|--allow-public|--allow-external|--allow-js|--show-text|--help|-h)
             LAUNCH_ARGS+=("$1")
             shift
             ;;
@@ -194,7 +210,7 @@ codesign --force --entitlements "$ENTITLEMENTS" --sign - "$APP_PATH" >/dev/null 
 # Run the binary directly (never through LaunchServices) so nothing activates or registers. It is
 # started in the background with stdin re-attached (`<&0`) so SIGTERM/SIGINT sent to this script can
 # be forwarded and the host can clean up.
-"$APP_BIN" --headless "${LAUNCH_ARGS[@]+"${LAUNCH_ARGS[@]}"}" <&0 &
+"$APP_BIN" "$ENTRY_FLAG" "${LAUNCH_ARGS[@]+"${LAUNCH_ARGS[@]}"}" <&0 &
 CHILD_PID=$!
 forward_signal() {
     kill -"$1" "$CHILD_PID" 2>/dev/null || true

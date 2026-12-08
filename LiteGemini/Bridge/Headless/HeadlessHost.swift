@@ -26,7 +26,11 @@ enum HeadlessCLI {
             HeadlessSupport.writeStderr(HeadlessOptions.usageText)
             Darwin.exit(2)
         }
+        run(options: options)
+    }
 
+    /// Shared by `--headless` and the `--live-smoke` alias (which builds its options itself).
+    static func run(options: HeadlessOptions) -> Never {
         if options.recoveryLedgerPath != nil {
             // `--ledger` only makes sense with the cleanup command.
             if let command = options.oneShotCommand,
@@ -41,9 +45,49 @@ enum HeadlessCLI {
             Darwin.exit(0)
         }
 
+        var scenario: HeadlessScenario?
+        if let path = options.scenarioPath {
+            if options.oneShotCommand != nil || options.recoveryLedgerPath != nil {
+                HeadlessSupport.writeStderr("[HEADLESS] Argument error: --scenario cannot be combined with --command or --ledger.")
+                Darwin.exit(2)
+            }
+            let loaded: HeadlessScenario
+            do {
+                loaded = try HeadlessScenario.load(path: path)
+            } catch let error as HeadlessScenario.LoadError {
+                HeadlessSupport.writeStderr("[HEADLESS] Scenario error: \(error.message)")
+                Darwin.exit(2)
+            } catch {
+                HeadlessSupport.writeStderr("[HEADLESS] Scenario error: \(error.localizedDescription)")
+                Darwin.exit(2)
+            }
+            if let only = options.onlyGroups {
+                let unknown = only.subtracting(loaded.groups).sorted()
+                if !unknown.isEmpty {
+                    HeadlessSupport.writeStderr("[HEADLESS] Argument error: unknown --only group(s) \(unknown.joined(separator: ", ")). Groups in this scenario: \(loaded.groups.joined(separator: ", ")).")
+                    Darwin.exit(2)
+                }
+            }
+            let unmet = loaded.unmetRequirements(for: options)
+            if !unmet.isEmpty {
+                HeadlessSupport.writeStderr("\(options.logPrefix) [SKIP] Scenario '\(loaded.name)' - requires \(unmet.joined(separator: ", "))")
+                if let reportPath = options.reportPath {
+                    HeadlessScenarioRunner.writeReport(
+                        HeadlessScenarioRunner.skippedReport(scenario: loaded, options: options, unmet: unmet),
+                        to: reportPath
+                    )
+                }
+                Darwin.exit(0)
+            }
+            scenario = loaded
+        } else if options.reportPath != nil || options.onlyGroups != nil {
+            HeadlessSupport.writeStderr("[HEADLESS] Argument error: --report and --only need --scenario.")
+            Darwin.exit(2)
+        }
+
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
-        let delegate = HeadlessAppDelegate(options: options)
+        let delegate = HeadlessAppDelegate(options: options, scenario: scenario)
         app.delegate = delegate
         withExtendedLifetime(delegate) {
             app.run()
@@ -55,15 +99,17 @@ enum HeadlessCLI {
 @MainActor
 private final class HeadlessAppDelegate: NSObject, NSApplicationDelegate {
     private let options: HeadlessOptions
+    private let scenario: HeadlessScenario?
     private var host: HeadlessHost?
 
-    init(options: HeadlessOptions) {
+    init(options: HeadlessOptions, scenario: HeadlessScenario?) {
         self.options = options
+        self.scenario = scenario
         super.init()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        let host = HeadlessHost(options: options)
+        let host = HeadlessHost(options: options, scenario: scenario)
         self.host = host
         host.start()
     }
@@ -107,6 +153,8 @@ enum HeadlessRunLock {
 final class HeadlessHost {
 
     private let options: HeadlessOptions
+    private let scenario: HeadlessScenario?
+    private var scenarioRunner: HeadlessScenarioRunner?
     private var lockDescriptor: Int32 = -1
     private var world: HeadlessWorld?
     private var dispatcher: HeadlessCommandDispatcher?
@@ -119,8 +167,9 @@ final class HeadlessHost {
     /// A `"wait": "none"` generation in flight; only then may interleavable commands overtake it.
     private var detachedGenerationRunning = false
 
-    init(options: HeadlessOptions) {
+    init(options: HeadlessOptions, scenario: HeadlessScenario? = nil) {
         self.options = options
+        self.scenario = scenario
     }
 
     func start() {
@@ -182,6 +231,19 @@ final class HeadlessHost {
             "[HEADLESS] run=\(runId) transport=\(options.transport.rawValue) allowHistory=\(options.allowHistory) allowPublic=\(options.allowPublic) allowExternal=\(options.allowExternal) ledger=\(dispatcher?.ledger.path.path ?? "-")"
         )
 
+        if let scenario, let dispatcher {
+            let runner = HeadlessScenarioRunner(scenario: scenario, options: options)
+            scenarioRunner = runner
+            await runner.run { [weak self] request, fullState in
+                guard let self else {
+                    return .init(result: nil, error: HeadlessError(.internalError, "Host went away."), state: .null, ms: 0)
+                }
+                return await self.perform(request, dispatcher: dispatcher, fullState: fullState)
+            }
+            await finish(exitCode: runner.passed ? 0 : 1)
+            return
+        }
+
         var inflight: Task<Void, Never>?
         var extras: [Task<Void, Never>] = []
 
@@ -230,6 +292,20 @@ final class HeadlessHost {
 
     private func handle(_ request: HeadlessRequest) async {
         guard let dispatcher else { return }
+        let outcome = await perform(request, dispatcher: dispatcher, fullState: dispatcher.wantsFullState(request))
+        if outcome.error != nil { anyFailure = true }
+        let response = HeadlessWire.response(
+            id: request.id, ms: outcome.ms, result: outcome.result, error: outcome.error, state: outcome.state
+        )
+        HeadlessSupport.writeStdout(HeadlessWire.serialize(response))
+    }
+
+    /// Runs one request and projects the state after it. Shared by session lines and scenario steps.
+    private func perform(
+        _ request: HeadlessRequest,
+        dispatcher: HeadlessCommandDispatcher,
+        fullState: Bool
+    ) async -> HeadlessScenarioRunner.Outcome {
         let started = ContinuousClock.now
         var result: SmokeJSON?
         var failure: HeadlessError?
@@ -257,15 +333,8 @@ final class HeadlessHost {
         } catch {
             failure = HeadlessError(.internalError, error.localizedDescription)
         }
-        if failure != nil { anyFailure = true }
         let ms = HeadlessSupport.durationMilliseconds(ContinuousClock.now - started)
-        emitResponse(
-            id: request.id,
-            ms: ms,
-            result: result,
-            error: failure,
-            full: dispatcher.wantsFullState(request)
-        )
+        return .init(result: result, error: failure, state: dispatcher.projector.project(full: fullState), ms: ms)
     }
 
     private func emitResponse(id: SmokeJSON, ms: Int, result: SmokeJSON?, error: HeadlessError?, full: Bool) {
@@ -320,6 +389,11 @@ final class HeadlessHost {
         didFinish = true
         watchdogTask?.cancel()
         var exitCode = exitCode
+        if let runner = scenarioRunner, exitCode >= 128 || (exitCode != 0 && runner.records.count < runner.scenario.steps.count) {
+            runner.abort(reason: exitCode >= 128 ? "interrupted by signal \(exitCode - 128)" : "overall timeout (\(Int(options.timeoutSeconds))s) exceeded")
+        }
+        var cleanupJSON: SmokeJSON?
+        var cleanupOk = true
 
         // Cleanup runs on every way out except a crash or SIGKILL (those leave the ledger on disk for
         // `cleanup --ledger`). The run loop stays alive until it finishes, bounded by its own
@@ -332,6 +406,8 @@ final class HeadlessHost {
             }
             let report = await dispatcher.cleanupAll(deadline: ContinuousClock.now.advanced(by: .seconds(budget)))
             var event = report.toJSON(ledgerPath: dispatcher.ledger.path.path)
+            cleanupJSON = event
+            cleanupOk = report.failed.isEmpty
             if case .object(var fields) = event {
                 fields["event"] = .string("cleanup")
                 event = .object(fields)
@@ -347,6 +423,16 @@ final class HeadlessHost {
                 HeadlessSupport.writeStderr("[HEADLESS] Retry with: lg-headless.sh cleanup --ledger \(dispatcher.ledger.path.path)")
                 exitCode = exitCode == 0 ? 1 : exitCode
             }
+        }
+        if let runner = scenarioRunner {
+            HeadlessSupport.writeStderr(runner.summaryLine(cleanupOk: cleanupOk))
+            if let reportPath = options.reportPath {
+                HeadlessScenarioRunner.writeReport(
+                    runner.reportJSON(authUser: dispatcher?.workspace.activeAuthUserIndex, cleanup: cleanupJSON),
+                    to: reportPath
+                )
+            }
+            if !runner.passed { exitCode = exitCode == 0 ? 1 : exitCode }
         }
         await world?.tearDown()
         if lockDescriptor >= 0 {

@@ -21,6 +21,8 @@ nonisolated struct HeadlessOptions: Equatable, Sendable {
     var allowHistory = false
     var allowPublic = false
     var allowExternal = false
+    /// `js` evaluates arbitrary read-only expressions in the page, so it is opt-in per run.
+    var allowJS = false
     /// Exact IDs `delete_conversation` / `delete_share_link` may remove although this run did not
     /// create them. Never deleted automatically.
     var forceIds: Set<String> = []
@@ -29,6 +31,14 @@ nonisolated struct HeadlessOptions: Equatable, Sendable {
     var timeoutSeconds: Double = HeadlessOptions.defaultTimeoutSeconds
     /// JSON for `--command` one-shot mode (a session with exactly one command).
     var oneShotCommand: String?
+    /// `--scenario <file.json>`: run a scenario file instead of reading stdin.
+    var scenarioPath: String?
+    /// `--report <path>`: redacted JSON report of a scenario run.
+    var reportPath: String?
+    /// `--only a,b`: run only scenario steps whose `group` is listed (others report SKIP).
+    var onlyGroups: Set<String>?
+    /// Label for log lines; the `--live-smoke` alias sets it so its output keeps its old prefix.
+    var logPrefix = "[SCENARIO]"
 
     // MARK: Launch interception
 
@@ -50,8 +60,8 @@ nonisolated struct HeadlessOptions: Equatable, Sendable {
 
     /// Flags that take a value. New flags (for example `--allow-public`) only need a case here and
     /// in `apply`, so the parser stays a single table.
-    private static let valueFlags: Set<String> = ["--transport", "--auth-user", "--timeout", "--command", "-c", "--force-id", "--ledger"]
-    private static let switchFlags: Set<String> = ["--headless", "--help", "-h", "--show-text", "--allow-history", "--allow-public", "--allow-external"]
+    private static let valueFlags: Set<String> = ["--transport", "--auth-user", "--timeout", "--command", "-c", "--force-id", "--ledger", "--scenario", "--report", "--only"]
+    private static let switchFlags: Set<String> = ["--headless", "--help", "-h", "--show-text", "--allow-history", "--allow-public", "--allow-external", "--allow-js"]
 
     static func parse(arguments: [String]) -> Result<HeadlessOptions, ParseError> {
         var options = HeadlessOptions()
@@ -107,6 +117,7 @@ nonisolated struct HeadlessOptions: Equatable, Sendable {
         case "--allow-history": options.allowHistory = true
         case "--allow-public": options.allowPublic = true
         case "--allow-external": options.allowExternal = true
+        case "--allow-js": options.allowJS = true
         default: break
         }
         return nil
@@ -138,10 +149,41 @@ nonisolated struct HeadlessOptions: Equatable, Sendable {
         case "--ledger":
             guard !value.isEmpty else { return .invalid("Empty value for --ledger.") }
             options.recoveryLedgerPath = value
+        case "--scenario":
+            guard !value.isEmpty else { return .invalid("Empty value for --scenario.") }
+            options.scenarioPath = value
+        case "--report":
+            guard !value.isEmpty else { return .invalid("Empty value for --report.") }
+            options.reportPath = value
+        case "--only":
+            let names = value.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+            guard !names.isEmpty else { return .invalid("Empty value for --only.") }
+            options.onlyGroups = (options.onlyGroups ?? []).union(names)
         default:
             break
         }
         return nil
+    }
+
+    /// Whether this run satisfies a scenario `requires` entry such as `--allow-history` or
+    /// `--transport demo`. `nil` means the entry is not a known requirement.
+    ///
+    /// A leading `!` negates the entry (`!--allow-public`): guard scenarios assert what happens
+    /// when a flag is missing, so they only make sense when it really is.
+    func satisfies(requirement: String) -> Bool? {
+        if requirement.hasPrefix("!") {
+            return satisfies(requirement: String(requirement.dropFirst())).map { !$0 }
+        }
+        switch requirement.replacingOccurrences(of: "=", with: " ") {
+        case "--allow-history": return allowHistory
+        case "--allow-public": return allowPublic
+        case "--allow-external": return allowExternal
+        case "--allow-js": return allowJS
+        case "--show-text": return showText
+        case "--transport live": return transport == .live
+        case "--transport demo": return transport == .demo
+        default: return nil
+        }
     }
 
     // MARK: Help
@@ -165,6 +207,11 @@ nonisolated struct HeadlessOptions: Equatable, Sendable {
                                this run did not create it (repeatable; never deleted automatically)
       --ledger <path>          With the cleanup command: boot, delete the remaining entries of that
                                ledger (/tmp/lg-headless/<run>/ledger.json), and exit
+      --allow-js               Allow the js command (read-only page evaluation)
+      --scenario <file.json>   Run a scenario file (see tests/headless/) instead of reading stdin;
+                               prints PASS/FAIL/SKIP per step on stderr, exits 0 only if no step failed
+      --report <path>          With --scenario: write a redacted JSON report
+      --only <group,...>       With --scenario: run only steps whose "group" is listed
       --show-text              Include reply text (first 80 chars per turn) in state and results
       --timeout <seconds>      Overall run timeout (default: 900)
       --help, -h               Show this help
@@ -212,6 +259,28 @@ nonisolated struct HeadlessOptions: Equatable, Sendable {
       delete_share_link {externalUrlId}      Only ledger IDs or --force-id IDs [--allow-public]
       cleanup                            Delete every ledger entry (links first, then conversations,
                                          branches before parents) and verify via public_links/recent
+
+    Diagnostics:
+      wire_dump {on, fields?, drain?}    on=true starts collecting a redacted dump of every parsed
+                                         StreamGenerate frame (field numbers, wire types, numeric
+                                         values, string lengths; text only with --show-text);
+                                         on=false stops and returns the frames. fields=[3,47] limits
+                                         the dump to those top-level field numbers; drain=true
+                                         returns and clears the frames while staying on.
+      js {expr}                          Evaluate one read-only JavaScript expression in the page and
+                                         return its JSON value (capped at 4000 chars) [--allow-js].
+                                         Expressions mentioning document.cookie, localStorage,
+                                         sessionStorage or indexedDB are refused.
+      edit_begin                         Enter edit mode for the last turn without sending
+      inspect_turn {turn?, promptEquals?, replyContains?, replyMatches?}
+                                         Compare a turn's text without revealing it: returns booleans
+
+    Scenario files: {"name", "transport"?, "requires"?: [flags], "steps": [{"cmd", "args"?, "name"?,
+    "group"?, "expect"?, "expectError"?, "requires"?: [flags], "delayMs"?, "continueOnFail"?}]}.
+    expect/expectError map dotted paths into {ok, result, state, error} to a literal or one of
+    {matches, gte, lte, exists, contains, equals}. A missing required flag makes the scenario or
+    step SKIP, never FAIL. After a failed step the rest is skipped unless it sets continueOnFail.
+    Cleanup and the ledger work as in a session, so a scenario leaves nothing behind.
 
     Safety: boot defaults to a temporary chat. send, regenerate and edit in a saved chat fail with
     error kind side_effect_not_allowed unless the run was started with --allow-history; share needs
