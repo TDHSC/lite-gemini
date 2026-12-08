@@ -529,6 +529,98 @@ struct GeminiGraphQLClient {
         )
     }
 
+    // MARK: - Delete & List Public Links
+
+    /// Variables for `useDeleteConversationMutation`: `{request: {conversationId}}`, id in canonical
+    /// `c_...` form (the web client passes the sidebar item's `c_` id unchanged).
+    nonisolated static func deleteConversationVariables(conversationId: String) -> [String: Any] {
+        ["request": ["conversationId": canonicalConversationId(conversationId)]]
+    }
+
+    /// Variables for `DeleteLinkDialogMutation`. `isDeleteAll` is hard-coded to `false`: `true` would
+    /// delete every public link on the account, and no code path may be able to request that.
+    nonisolated static func deletePublicShareLinkVariables(externalUrlId: String) -> [String: Any] {
+        ["request": ["externalUrlId": externalUrlId, "isDeleteAll": false]]
+    }
+
+    /// Variables for `PublicLinksPagePaginationQuery`: `{count, cursor}` (`cursor` is `null` on page one).
+    nonisolated static func listPublicShareLinksVariables(count: Int, cursor: String?) -> [String: Any] {
+        ["count": count, "cursor": cursor.map { $0 as Any } ?? NSNull()]
+    }
+
+    /// Deterministic JSON text of GraphQL variables, as sent in `variables`.
+    nonisolated static func serializeVariables(_ variables: [String: Any]) throws -> String {
+        guard JSONSerialization.isValidJSONObject(variables),
+              let data = try? JSONSerialization.data(withJSONObject: variables, options: [.sortedKeys]),
+              let json = String(data: data, encoding: .utf8) else {
+            throw GeminiTransportActionError.invalidArguments("Failed to serialize GraphQL variables.")
+        }
+        return json
+    }
+
+    /// Throws unless `useDeleteConversationMutation` reported success (`deleteConversation` present, no errors).
+    nonisolated static func validateDeleteConversationResponse(_ response: GeminiGraphQLResponse) throws {
+        try throwFirstError(in: response)
+        guard let node = response.data?["deleteConversation"], !node.isNull else {
+            throw GeminiTransportActionError.malformedResponse(
+                "Delete conversation response did not contain deleteConversation."
+            )
+        }
+    }
+
+    /// Throws unless `DeleteLinkDialogMutation` reported success (`deleteSharedConversation` present, no errors).
+    nonisolated static func validateDeletePublicShareLinkResponse(_ response: GeminiGraphQLResponse) throws {
+        try throwFirstError(in: response)
+        guard let node = response.data?["deleteSharedConversation"], !node.isNull else {
+            throw GeminiTransportActionError.malformedResponse(
+                "Delete share link response did not contain deleteSharedConversation."
+            )
+        }
+    }
+
+    /// One decoded page of `viewer.sharedConversations`.
+    struct PublicShareLinksPage: Equatable, Sendable {
+        let links: [PublicShareLinkSummary]
+        let hasNextPage: Bool
+        let endCursor: String?
+    }
+
+    /// Decodes `viewer.sharedConversations` (`edges[].node{externalUrlId, landingPageMetadata{title}, createdTime}`).
+    nonisolated static func decodePublicShareLinksPage(from response: GeminiGraphQLResponse) throws -> PublicShareLinksPage {
+        try throwFirstError(in: response)
+        guard let connection = response.data?["viewer"]?["sharedConversations"], !connection.isNull else {
+            throw GeminiTransportActionError.malformedResponse(
+                "Public links response did not contain viewer.sharedConversations."
+            )
+        }
+        var links: [PublicShareLinkSummary] = []
+        for edge in connection["edges"]?.arrayValue ?? [] {
+            guard let node = edge["node"],
+                  let externalUrlId = node["externalUrlId"]?.nonEmptyStringValue else {
+                continue
+            }
+            links.append(
+                PublicShareLinkSummary(
+                    externalUrlId: externalUrlId,
+                    title: node["landingPageMetadata"]?["title"]?.nonEmptyStringValue,
+                    createdAt: GeminiWireFraming.parseFlexibleTimestamp(node["createdTime"])
+                )
+            )
+        }
+        let pageInfo = connection["pageInfo"]
+        return PublicShareLinksPage(
+            links: links,
+            hasNextPage: pageInfo?["hasNextPage"]?.boolValue ?? false,
+            endCursor: pageInfo?["endCursor"]?.nonEmptyStringValue
+        )
+    }
+
+    private nonisolated static func throwFirstError(in response: GeminiGraphQLResponse) throws {
+        if let error = response.firstError {
+            throw GeminiTransportActionError.graphQLError(code: error.effectiveCode, message: error.message)
+        }
+    }
+
     /// Decodes and host-validates the artifact `URL` returned by `useExportMessageMutation`.
     nonisolated static func decodeExportArtifactURL(
         from response: GeminiGraphQLResponse,
@@ -766,12 +858,7 @@ struct GeminiGraphQLClient {
     }
 
     private func serializeVariablesJSON(_ variables: [String: Any]) throws -> String {
-        guard JSONSerialization.isValidJSONObject(variables),
-              let data = try? JSONSerialization.data(withJSONObject: variables, options: [.sortedKeys]),
-              let json = String(data: data, encoding: .utf8) else {
-            throw GeminiTransportActionError.invalidArguments("Failed to serialize GraphQL variables.")
-        }
-        return json
+        try Self.serializeVariables(variables)
     }
 
     private nonisolated static func durationMilliseconds(_ duration: Duration) -> Int {

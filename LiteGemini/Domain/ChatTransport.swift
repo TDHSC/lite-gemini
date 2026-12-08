@@ -211,6 +211,15 @@ protocol ChatTransport: AnyObject {
 
     /// Synthesizes a spoken MP3 audio chunk for `text` in `locale` via `VegaTtsPlaybackProviderGetTtsQuery`.
     func synthesizeSpeechChunk(text: String, locale: String) async -> Data?
+
+    /// Permanently deletes one saved conversation from the signed-in account (`useDeleteConversationMutation`).
+    func deleteConversation(id: String) async throws
+
+    /// Revokes one public share link (`DeleteLinkDialogMutation`). Never revokes "all links".
+    func deletePublicShareLink(externalUrlId: String) async throws
+
+    /// Lists up to `limit` of the account's public share links, newest first (`PublicLinksPagePaginationQuery`).
+    func listPublicShareLinks(limit: Int) async throws -> [PublicShareLinkSummary]
 }
 
 extension ChatTransport {
@@ -293,5 +302,17 @@ extension ChatTransport {
 
     func synthesizeSpeechChunk(text: String, locale: String) async -> Data? {
         nil
+    }
+
+    func deleteConversation(id: String) async throws {
+        throw GeminiTransportActionError.unsupported
+    }
+
+    func deletePublicShareLink(externalUrlId: String) async throws {
+        throw GeminiTransportActionError.unsupported
+    }
+
+    func listPublicShareLinks(limit: Int) async throws -> [PublicShareLinkSummary] {
+        throw GeminiTransportActionError.unsupported
     }
 }

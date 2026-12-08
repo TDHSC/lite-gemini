@@ -190,6 +190,19 @@ nonisolated enum SearchHitSource: String, Codable, Equatable, Hashable, Sendable
     case merged
 }
 
+// MARK: - PublicShareLinkSummary
+
+/// One public share link owned by the signed-in account, as listed by Gemini's "Public links" page.
+nonisolated struct PublicShareLinkSummary: Identifiable, Equatable, Hashable, Codable, Sendable {
+
+    /// The link's `externalUrlId` (the `<id>` in `gemini.google.com/share/<id>`).
+    let externalUrlId: String
+    let title: String?
+    let createdAt: Date?
+
+    var id: String { externalUrlId }
+}
+
 // MARK: - ConversationSearchHit
 
 /// Single search result surfaced in the global `⌘K` hybrid conversation search palette.

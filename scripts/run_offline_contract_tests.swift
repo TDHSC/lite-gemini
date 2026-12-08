@@ -713,6 +713,148 @@ struct OfflineContractTestRunner {
             }
         }
 
+        runTest("v2.2 delete conversation / delete share link / list public links: variable shapes & response decoding") {
+            // Variable shapes: conversation ids go out in canonical `c_` form.
+            let delConvJSON = try GeminiGraphQLClient.serializeVariables(
+                GeminiGraphQLClient.deleteConversationVariables(conversationId: "abc123")
+            )
+            try expectEqual(delConvJSON, #"{"request":{"conversationId":"c_abc123"}}"#)
+            let delConvJSON2 = try GeminiGraphQLClient.serializeVariables(
+                GeminiGraphQLClient.deleteConversationVariables(conversationId: "c_abc123")
+            )
+            try expectEqual(delConvJSON2, #"{"request":{"conversationId":"c_abc123"}}"#)
+
+            // Safety: isDeleteAll is always the literal false, whatever the id looks like.
+            for id in ["XyZ", "isDeleteAll", "true", "\", \"isDeleteAll\": true, \"x\":\""] {
+                let json = try GeminiGraphQLClient.serializeVariables(
+                    GeminiGraphQLClient.deletePublicShareLinkVariables(externalUrlId: id)
+                )
+                try expect(json.contains(#""isDeleteAll":false"#), "isDeleteAll must serialize as false: \(json)")
+                try expect(!json.contains(#""isDeleteAll":true"#), "isDeleteAll:true must never be sent: \(json)")
+                let parsed = try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any]
+                let request = parsed?["request"] as? [String: Any]
+                try expectEqual(request?["externalUrlId"] as? String, id)
+                try expectEqual(request?["isDeleteAll"] as? Bool, false)
+                try expectEqual(request?.count, 2)
+            }
+            try expectEqual(
+                try GeminiGraphQLClient.serializeVariables(
+                    GeminiGraphQLClient.deletePublicShareLinkVariables(externalUrlId: "ext_1")
+                ),
+                #"{"request":{"externalUrlId":"ext_1","isDeleteAll":false}}"#
+            )
+
+            try expectEqual(
+                try GeminiGraphQLClient.serializeVariables(
+                    GeminiGraphQLClient.listPublicShareLinksVariables(count: 20, cursor: nil)
+                ),
+                #"{"count":20,"cursor":null}"#
+            )
+            try expectEqual(
+                try GeminiGraphQLClient.serializeVariables(
+                    GeminiGraphQLClient.listPublicShareLinksVariables(count: 5, cursor: "CUR")
+                ),
+                #"{"count":5,"cursor":"CUR"}"#
+            )
+
+            // Persisted query ids / names are pinned to the live Relay operations.
+            typealias Gateway = GeminiBridgeSelectors.GraphQLGateway
+            try expectEqual(Gateway.OperationName.deleteConversation, "useDeleteConversationMutation")
+            try expectEqual(Gateway.OperationName.deletePublicShareLink, "DeleteLinkDialogMutation")
+            try expectEqual(Gateway.OperationName.listPublicShareLinks, "PublicLinksPagePaginationQuery")
+
+            // Delete conversation: success needs `deleteConversation`; errors and empty data throw.
+            let delOK = GeminiGraphQLClient.parseResponse(
+                .object(["data": .object(["deleteConversation": .object(["_isPresent": .bool(true)])])])
+            )
+            try GeminiGraphQLClient.validateDeleteConversationResponse(delOK)
+            let delNull = GeminiGraphQLClient.parseResponse(.object(["data": .object(["deleteConversation": .null])]))
+            var rejectedNull = false
+            do { try GeminiGraphQLClient.validateDeleteConversationResponse(delNull) } catch { rejectedNull = true }
+            try expect(rejectedNull, "Null deleteConversation must throw")
+            let delErr = GeminiGraphQLClient.parseResponse(
+                .object([
+                    "data": .object(["deleteConversation": .null]),
+                    "errors": .array([.object(["message": .string("Request contains an invalid argument."), "code": .int(3)])])
+                ])
+            )
+            var delErrCode: Int?
+            do {
+                try GeminiGraphQLClient.validateDeleteConversationResponse(delErr)
+            } catch GeminiTransportActionError.graphQLError(let code, _) {
+                delErrCode = code
+            }
+            try expectEqual(delErrCode, 3)
+
+            // Delete share link.
+            let linkOK = GeminiGraphQLClient.parseResponse(
+                .object(["data": .object(["deleteSharedConversation": .object(["viewer": .object([:])])])])
+            )
+            try GeminiGraphQLClient.validateDeletePublicShareLinkResponse(linkOK)
+            var rejectedLinkErr = false
+            do {
+                try GeminiGraphQLClient.validateDeletePublicShareLinkResponse(
+                    GeminiGraphQLClient.parseResponse(
+                        .object(["errors": .array([.object(["message": .string("nope")])])])
+                    )
+                )
+            } catch { rejectedLinkErr = true }
+            try expect(rejectedLinkErr, "GraphQL errors must throw for delete share link")
+
+            // List public links.
+            let listResp = GeminiGraphQLClient.parseResponse(
+                .object([
+                    "data": .object([
+                        "viewer": .object([
+                            "sharedConversations": .object([
+                                "edges": .array([
+                                    .object([
+                                        "node": .object([
+                                            "externalUrlId": .string("ext_a"),
+                                            "landingPageMetadata": .object(["title": .string("First")]),
+                                            "createdTime": .int(1_730_000_000)
+                                        ]),
+                                        "cursor": .string("c1")
+                                    ]),
+                                    .object(["node": .object(["landingPageMetadata": .object([:])])]),
+                                    .object(["node": .object(["externalUrlId": .string("ext_b")])])
+                                ]),
+                                "pageInfo": .object([
+                                    "endCursor": .string("c2"),
+                                    "hasNextPage": .bool(true)
+                                ])
+                            ])
+                        ])
+                    ])
+                ])
+            )
+            let page = try GeminiGraphQLClient.decodePublicShareLinksPage(from: listResp)
+            try expectEqual(page.links.map(\.externalUrlId), ["ext_a", "ext_b"])
+            try expectEqual(page.links[0].title, "First")
+            try expect(page.links[0].createdAt != nil, "createdTime must decode")
+            try expectEqual(page.links[1].title, nil)
+            try expectEqual(page.hasNextPage, true)
+            try expectEqual(page.endCursor, "c2")
+
+            var rejectedMissing = false
+            do {
+                _ = try GeminiGraphQLClient.decodePublicShareLinksPage(
+                    from: GeminiGraphQLClient.parseResponse(.object(["data": .object([:])]))
+                )
+            } catch { rejectedMissing = true }
+            try expect(rejectedMissing, "Missing sharedConversations must throw")
+
+            // A persisted id starting `2//` must still be extractable from bundle source.
+            let slashId = "2//rji3oBWs/6EbyUSAO+LPdLVFT+ackD4c+PoB3nITzo="
+            try expectEqual(
+                GeminiGraphQLClient.extractPersistedQueryId(
+                    fromModuleSource: "params:{cacheID:`x`,id:`\(slashId)`,metadata:{},name:`PublicLinksPagePaginationQuery`}",
+                    operationName: "PublicLinksPagePaginationQuery"
+                ),
+                slashId
+            )
+        }
+
         runTest("v2.2 BtwPromptBuilder 10-turn / 16,000-char packing, /btw parser & QuotedPassage") {
             // Slash command parser
             let cmd1 = BtwPromptBuilder.parseSlashCommand("  /btw   what does this mean?  ")

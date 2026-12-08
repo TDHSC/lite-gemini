@@ -1004,6 +1004,74 @@ final class GeminiActionDriver {
         }
     }
 
+    /// Permanently deletes one saved conversation via `useDeleteConversationMutation`.
+    ///
+    /// Throws on any GraphQL error or when the response lacks `deleteConversation`, so callers never
+    /// mistake a rejected delete for success.
+    func deleteConversation(conversationId: String, in webView: WKWebView) async throws {
+        let trimmed = conversationId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw GeminiTransportActionError.invalidArguments("Cannot delete a conversation without an ID.")
+        }
+        typealias Gateway = GeminiBridgeSelectors.GraphQLGateway
+        let response = try await graphQLClient.execute(
+            operationName: Gateway.OperationName.deleteConversation,
+            persistedQueryId: Gateway.PersistedQuery.deleteConversation,
+            variables: GeminiGraphQLClient.deleteConversationVariables(conversationId: trimmed),
+            in: webView
+        )
+        try GeminiGraphQLClient.validateDeleteConversationResponse(response)
+    }
+
+    /// Revokes a single public share link via `DeleteLinkDialogMutation`.
+    ///
+    /// The variables always carry `isDeleteAll: false`; see `GeminiGraphQLClient.deletePublicShareLinkVariables`.
+    func deletePublicShareLink(externalUrlId: String, in webView: WKWebView) async throws {
+        let trimmed = externalUrlId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw GeminiTransportActionError.invalidArguments("Cannot delete a share link without its ID.")
+        }
+        typealias Gateway = GeminiBridgeSelectors.GraphQLGateway
+        let response = try await graphQLClient.execute(
+            operationName: Gateway.OperationName.deletePublicShareLink,
+            persistedQueryId: Gateway.PersistedQuery.deletePublicShareLink,
+            variables: GeminiGraphQLClient.deletePublicShareLinkVariables(externalUrlId: trimmed),
+            in: webView
+        )
+        try GeminiGraphQLClient.validateDeletePublicShareLinkResponse(response)
+    }
+
+    /// Lists the account's public share links via `PublicLinksPagePaginationQuery`, following cursors
+    /// until `limit` links are collected or the connection ends.
+    func listPublicShareLinks(limit: Int, in webView: WKWebView) async throws -> [PublicShareLinkSummary] {
+        guard limit > 0 else { return [] }
+        typealias Gateway = GeminiBridgeSelectors.GraphQLGateway
+
+        var collected: [PublicShareLinkSummary] = []
+        var cursor: String?
+        var seenCursors: Set<String> = []
+        while collected.count < limit {
+            let pageSize = min(max(limit - collected.count, 1), 50)
+            let response = try await graphQLClient.execute(
+                operationName: Gateway.OperationName.listPublicShareLinks,
+                persistedQueryId: Gateway.PersistedQuery.listPublicShareLinks,
+                variables: GeminiGraphQLClient.listPublicShareLinksVariables(count: pageSize, cursor: cursor),
+                in: webView
+            )
+            let page = try GeminiGraphQLClient.decodePublicShareLinksPage(from: response)
+            for link in page.links where !collected.contains(where: { $0.externalUrlId == link.externalUrlId }) {
+                collected.append(link)
+            }
+            guard page.hasNextPage,
+                  let next = page.endCursor,
+                  seenCursors.insert(next).inserted else {
+                break
+            }
+            cursor = next
+        }
+        return Array(collected.prefix(limit))
+    }
+
     /// Synthesizes neural MP3 audio for `text` in `locale` via `VegaTtsPlaybackProviderGetTtsQuery`, decoding `base64url` into `Data`.
     func synthesizeSpeechChunk(
         text: String,
@@ -3334,6 +3402,18 @@ final class DefaultGeminiWriteDriver: GeminiWriteDriving {
         locale: String
     ) async -> Data? {
         await actionDriver.synthesizeSpeechChunk(text: text, locale: locale, in: webView)
+    }
+
+    func deleteConversation(in webView: WKWebView, conversationId: String) async throws {
+        try await actionDriver.deleteConversation(conversationId: conversationId, in: webView)
+    }
+
+    func deletePublicShareLink(in webView: WKWebView, externalUrlId: String) async throws {
+        try await actionDriver.deletePublicShareLink(externalUrlId: externalUrlId, in: webView)
+    }
+
+    func listPublicShareLinks(in webView: WKWebView, limit: Int) async throws -> [PublicShareLinkSummary] {
+        try await actionDriver.listPublicShareLinks(limit: limit, in: webView)
     }
 
     func captureDOMDiagnostics(in webView: WKWebView) async -> [String: Any] {

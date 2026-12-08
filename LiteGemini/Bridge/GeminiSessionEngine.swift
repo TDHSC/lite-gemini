@@ -104,6 +104,15 @@ protocol GeminiWriteDriving: AnyObject {
         limit: Int
     ) async -> [ConversationSearchHit]
 
+    /// Deletes one saved conversation via `useDeleteConversationMutation`.
+    func deleteConversation(in webView: WKWebView, conversationId: String) async throws
+
+    /// Revokes one public share link via `DeleteLinkDialogMutation` (never "delete all").
+    func deletePublicShareLink(in webView: WKWebView, externalUrlId: String) async throws
+
+    /// Lists the account's public share links via `PublicLinksPagePaginationQuery`.
+    func listPublicShareLinks(in webView: WKWebView, limit: Int) async throws -> [PublicShareLinkSummary]
+
     /// Synthesizes a spoken MP3 audio chunk via `VegaTtsPlaybackProviderGetTtsQuery`.
     func synthesizeSpeechChunk(
         in webView: WKWebView,
@@ -201,6 +210,18 @@ extension GeminiWriteDriving {
         locale: String
     ) async -> Data? {
         nil
+    }
+
+    func deleteConversation(in webView: WKWebView, conversationId: String) async throws {
+        throw GeminiTransportActionError.unsupported
+    }
+
+    func deletePublicShareLink(in webView: WKWebView, externalUrlId: String) async throws {
+        throw GeminiTransportActionError.unsupported
+    }
+
+    func listPublicShareLinks(in webView: WKWebView, limit: Int) async throws -> [PublicShareLinkSummary] {
+        throw GeminiTransportActionError.unsupported
     }
 
     func captureDOMDiagnostics(in webView: WKWebView) async -> [String: Any] {
@@ -857,6 +878,27 @@ final class GeminiSessionEngine: NSObject, ChatTransport, WKNavigationDelegate, 
             title: title,
             markdownText: markdownText
         )
+    }
+
+    func deleteConversation(id: String) async throws {
+        guard let driver = writeDriver else {
+            throw GeminiTransportActionError.unsupported
+        }
+        try await driver.deleteConversation(in: webView, conversationId: id)
+    }
+
+    func deletePublicShareLink(externalUrlId: String) async throws {
+        guard let driver = writeDriver else {
+            throw GeminiTransportActionError.unsupported
+        }
+        try await driver.deletePublicShareLink(in: webView, externalUrlId: externalUrlId)
+    }
+
+    func listPublicShareLinks(limit: Int) async throws -> [PublicShareLinkSummary] {
+        guard let driver = writeDriver else {
+            throw GeminiTransportActionError.unsupported
+        }
+        return try await driver.listPublicShareLinks(in: webView, limit: limit)
     }
 
     func searchRemoteConversations(query: String, limit: Int) async -> [ConversationSearchHit] {
