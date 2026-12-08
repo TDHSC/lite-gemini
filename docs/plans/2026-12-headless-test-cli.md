@@ -87,7 +87,7 @@ scripts/lg-headless.sh ──build (incremental, LG_HEADLESS_CLI flag)──► 
   workflow never set it, so `build.yml` artifacts do not contain the command channel.
   Rationale: the channel can send prompts, create share links, and delete conversations as the
   signed-in user. That is fine for a local test build, but nothing a shipped app needs.
-  `--live-smoke` stays as it is for now (it is already in Release builds and CI checks it).
+  `--live-smoke` used to ship in Release builds; Phase 4 moved it behind the same flag.
 - `scripts/lg-headless.sh` builds into its own derived-data directory, ad-hoc signs with the app
   entitlements (same as `run_live_smoke.sh`), runs the binary directly (not through
   LaunchServices), and unregisters the scratch build on exit so LaunchServices never confuses it
@@ -321,6 +321,28 @@ demo screenshot script.
 - CI: build with `LG_HEADLESS_CLI` in the existing Debug job, run `--headless --help`, and run one
   demo-transport scenario. Live scenarios stay local, because CI has no Google login.
 - Done when: `--live-smoke` delegates to the scenario, and CI runs the demo scenario on every push.
+- Implementation notes (deviations from the plan):
+  - `--only` filters by a step `group` label, because one old smoke step is several CLI commands.
+    Output is per command; `--only` still needs the steps it depends on (boot, send).
+  - After the first failed step the rest of a scenario is skipped (unless `continueOnFail`), and
+    cleanup still runs in the host. The report is written after cleanup and includes its result.
+  - `requires` also accepts `--transport live|demo`, and `!--allow-x` for "flag must be absent",
+    which `side-effect-guards.json` needs. A scenario-level `transport` field skips the scenario on
+    the other transport so a live scenario never runs against the demo.
+  - New commands beyond the plan's catalogue: `edit_begin` (the smoke suite's cancel-then-resubmit
+    flow), `inspect_turn` (compare prompt/reply text and return booleans, so scenarios assert on
+    content without printing it), and `boot.domTemporaryChat`.
+  - The settle waits of the old suite are `delayMs` on a following `state` step, and the post-edit
+    DOM check is the `js` command (that step SKIPs without `--allow-js`; `--live-smoke` passes it).
+  - `js` also refuses network and dynamic-code APIs (`fetch(`, `eval(`, ...) in addition to the four
+    storage/cookie names; it is a guard against accidents, not a sandbox, so it stays opt-in.
+  - `--live-smoke` finds the scenario via the working directory, `LG_HEADLESS_SCENARIO_DIR`, or the
+    compile-time `#filePath` of the source tree. `run_live_smoke.sh` delegates to
+    `lg-headless.sh --live-smoke` (default Debug, shared derived data) and `--use-installed` is gone.
+  - Demo-transport runs skip `NSApplication` entirely (no WindowServer needed), so the CI demo
+    scenario does not depend on the runner having a GUI session.
+  - The CI job also builds plain Release and greps its binaries with `strings`; this adds about a
+    minute. Not verifiable locally: the GitHub runner itself (the commands were run here).
 
 ### Phase 5 (optional): offscreen rendering
 

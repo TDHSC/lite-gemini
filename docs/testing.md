@@ -1,0 +1,129 @@
+# Testing Lite Gemini
+
+Two layers, both runnable without touching your own Lite Gemini window.
+
+## Offline logic and contract tests
+
+```bash
+./scripts/run_swift_tests.sh                         # offline contract, WebKit behavior and logic suites
+python3 -m unittest discover -s tests/ci -p "test_*.py"
+python3 scripts/audit_gemini_contract.py             # live contract audit against Gemini's web client
+```
+
+## The headless CLI (live account, no UI)
+
+`scripts/lg-headless.sh` builds a scratch copy of the app with the test CLI compiled in
+(`-D LG_HEADLESS_CLI`) and drives the real `MainWorkspaceStore` / `ChatSessionStore` /
+`GeminiSessionEngine` over JSON Lines. It never activates a window, never reads or writes your
+settings or conversation cache, and uses a copy of your signed-in cookies. The CLI is not part of
+shipped builds: a plain Release or Debug build contains neither `--headless` nor `--live-smoke`
+(CI checks this with `strings`).
+
+You need to be signed in to Gemini in Lite Gemini once. Everything below runs against that account.
+
+### One command, or a session
+
+```bash
+./scripts/lg-headless.sh --auth-user 1 search query=the          # short form: <cmd> key=value ...
+./scripts/lg-headless.sh -c '{"cmd":"models"}'
+printf '%s\n' '{"cmd":"boot"}' '{"cmd":"send","args":{"text":"[lg-test] Reply with ONLY the word PEAR."}}' \
+  | ./scripts/lg-headless.sh --show-text
+./scripts/lg-headless.sh --help                                 # every flag and command
+```
+
+stdout carries protocol lines only; build output and logs go to stderr. Every response includes a
+`state` projection (conversation ID, temporary flag, turns, `state.ui` action availability).
+
+### Flags that allow side effects
+
+Runs are read-only and temporary by default. Anything that creates data must be allowed per run:
+
+| Flag | Allows |
+| --- | --- |
+| `--allow-history` | send / regenerate / edit / branch in **saved** chats |
+| `--allow-public` | `share` (creates a public link) |
+| `--allow-external` | `export_cloud` (Docs, Gmail draft, Colab, Sheets; cannot be undone, use only deliberately) |
+| `--allow-js` | the `js` command (read-only page expressions) |
+| `--force-id <id>` | delete one pre-existing ID; never use this casually |
+
+Everything a run creates is recorded in `/tmp/lg-headless/<run>/ledger.json` and deleted again when
+the run ends (normal exit, timeout, SIGINT/SIGTERM). After a SIGKILL or crash:
+`./scripts/lg-headless.sh cleanup --ledger /tmp/lg-headless/<run>/ledger.json`. Prefix every live
+prompt with `[lg-test]` so any leftover is easy to spot.
+
+### Scenarios
+
+A scenario is a JSON file of steps (`tests/headless/`). Each file's `name` says which behavior or
+bug it guards.
+
+```bash
+./scripts/lg-headless.sh --transport demo --allow-history --allow-public \
+    --scenario tests/headless/demo-smoke.json                    # offline, what CI runs
+./scripts/lg-headless.sh --auth-user 1 --scenario tests/headless/chat-search.json
+./scripts/lg-headless.sh --auth-user 1 --allow-history --scenario tests/headless/saved-chat-first-send.json
+./scripts/lg-headless.sh --auth-user 1 --allow-history --allow-public --scenario tests/headless/share-single-turn.json
+./scripts/run_live_smoke.sh --auth-user 1                        # temporary-chat-suite.json via --live-smoke
+```
+
+| Scenario | Needs | Guards |
+| --- | --- | --- |
+| `demo-smoke.json` | `--transport demo --allow-history --allow-public` | the CLI plumbing, offline |
+| `temporary-chat-suite.json` | `--allow-js` for the last check | boot, send, regenerate, edit, settle waits in a temporary chat |
+| `saved-chat-first-send.json` | `--allow-history` | first send in a saved chat stays non-temporary (91393c9) |
+| `share-single-turn.json`, `share-entire-chat.json` | `--allow-history --allow-public` | share returns an https URL (d7de3d4, a73ac7e) |
+| `chat-search.json` | nothing | cloud search results and fields |
+| `side-effect-guards.json` | run **without** `--allow-*` | guard errors for share, export, delete, send, branch, js |
+
+Output is a PASS/FAIL/SKIP line per step on stderr; the exit code is 0 only if no step failed and
+cleanup finished. `--report out.json` writes a redacted JSON report, `--only group1,group2` runs
+selected step groups. A scenario or step whose required flag is missing reports SKIP, not FAIL.
+After a failed step the remaining steps are skipped (unless a step sets `continueOnFail`), and
+cleanup still runs.
+
+```json
+{
+  "name": "what this guards",
+  "transport": "live",
+  "requires": ["--allow-history"],
+  "steps": [
+    {"cmd": "boot", "args": {"temporary": false}},
+    {"cmd": "send", "args": {"text": "[lg-test] Reply with ONLY the word KIWI."},
+     "expect": {"state.isTemporaryChat": false, "state.conversationId": {"matches": "^c_"}}},
+    {"cmd": "share", "args": {"scope": "turn"}, "requires": ["--allow-public"], "delayMs": 8000,
+     "expect": {"result.url": {"matches": "^https://"}}},
+    {"cmd": "delete_conversation", "args": {"conversationId": "c_x"},
+     "expectError": {"kind": "not_in_ledger"}},
+    {"cmd": "cleanup"}
+  ]
+}
+```
+
+- `expect` / `expectError` map dotted paths (array indices allowed, for example
+  `state.turns.0.markdownChars`) into `{ok, result, state, error}` to a literal or a matcher:
+  `{"matches": regex}`, `{"gte": n}`, `{"lte": n}`, `{"exists": bool}`, `{"contains": x}`, `{"equals": x}`.
+  `expectError` paths are relative to `error` (`{"kind": "side_effect_not_allowed"}`).
+- `requires` takes `--allow-history|public|external|js`, `--show-text`, `--transport live|demo`, and
+  `!--allow-x` when the flag must be absent. `delayMs` (alias `waitBefore`) waits before the step.
+  `group` labels steps for `--only`.
+- Reply text is never printed: use `inspect_turn` (`promptEquals`, `replyContains`, `replyMatches`)
+  to assert on content, and `--show-text` only when you need to read it.
+
+### Diagnostics
+
+- `wire_dump {on: true}` ... `wire_dump {on: false}` returns a redacted dump of every parsed
+  StreamGenerate frame (field numbers, wire types, numbers, string lengths) instead of hand-editing
+  the parser to probe a field.
+- `js {expr}` with `--allow-js` evaluates one read-only expression in the page. Cookies, storage,
+  network and dynamic-code APIs are refused.
+- `diagnose` captures engine, DOM and store diagnostics; `state {full: true}` returns the whole
+  projection.
+
+### Known quirks
+
+- `recent` reloads the page and ends temporary mode; run it last or start a new chat afterwards.
+- Sharing within a few seconds of the first reply can fail with "Internal error encountered"; wait
+  about 8 seconds (the share scenarios do).
+- `delete_conversation` reports success even for an ID that does not exist; cleanup verifies by
+  listing recent conversations and public links.
+- `--live-smoke` and `run_live_smoke.sh --use-installed`: the installed app cannot run the suite
+  anymore (Release builds do not contain it), so that option is gone.

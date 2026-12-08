@@ -184,7 +184,7 @@ cd lite-gemini
 open LiteGemini.xcodeproj
 ```
 
-Pick the **Lite Gemini** scheme and press <kbd>⌘</kbd> <kbd>R</kbd>. Tests live in `scripts/` (start with `scripts/run_swift_tests.sh`). `scripts/make_readme_screenshots.sh` regenerates the screenshots above from a demo build with a fake account.
+Pick the **Lite Gemini** scheme and press <kbd>⌘</kbd> <kbd>R</kbd>. Tests live in `scripts/` (start with `scripts/run_swift_tests.sh`); [docs/testing.md](docs/testing.md) covers the headless CLI that tests the app against a live account without opening a window. `scripts/make_readme_screenshots.sh` regenerates the screenshots above from a demo build with a fake account.
 
 Built with SwiftUI and WebKit, plus [Sparkle](https://github.com/sparkle-project/Sparkle) for updates, [swift-markdown](https://github.com/apple/swift-markdown), [SwiftMath](https://github.com/mgriebling/SwiftMath) and [HighlightSwift](https://github.com/appstefan/HighlightSwift).
 
