@@ -1,0 +1,75 @@
+{
+  "name": "share the entire chat returns an https link (guards d7de3d4 and a73ac7e)",
+  "transport": "live",
+  "requires": [
+    "--allow-history",
+    "--allow-public"
+  ],
+  "steps": [
+    {
+      "cmd": "boot",
+      "args": {
+        "temporary": false
+      },
+      "expect": {
+        "state.lastErrorMessage": null,
+        "state.challengeBanner": null,
+        "ok": true,
+        "result.temporary": false,
+        "state.isTemporaryChat": false
+      }
+    },
+    {
+      "cmd": "send",
+      "args": {
+        "text": "[lg-test] Reply with ONLY the word MANGO."
+      },
+      "expect": {
+        "state.lastErrorMessage": null,
+        "state.challengeBanner": null,
+        "state.isTemporaryChat": false,
+        "state.conversationId": {
+          "matches": "^c_"
+        },
+        "result.isTemporaryChat": false,
+        "state.turnCount": 1
+      }
+    },
+    {
+      "cmd": "share",
+      "args": {
+        "scope": "chat"
+      },
+      "name": "share (chat) after the first reply settled",
+      "delayMs": 8000,
+      "expect": {
+        "ok": true,
+        "result.scope": "chat",
+        "result.url": {
+          "matches": "^https://"
+        },
+        "result.externalUrlId": {
+          "exists": true
+        }
+      }
+    },
+    {
+      "cmd": "public_links",
+      "expect": {
+        "ok": true
+      }
+    },
+    {
+      "cmd": "cleanup",
+      "expect": {
+        "ok": true,
+        "result.deleted.1": {
+          "exists": true
+        },
+        "result.failed.0": {
+          "exists": false
+        }
+      }
+    }
+  ]
+}

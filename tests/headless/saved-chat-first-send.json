@@ -1,0 +1,70 @@
+{
+  "name": "saved chat first send stays non-temporary and offers share and branch (guards 91393c9: stream field 47 is not the temporary flag)",
+  "transport": "live",
+  "requires": [
+    "--allow-history"
+  ],
+  "steps": [
+    {
+      "cmd": "boot",
+      "args": {
+        "temporary": false
+      },
+      "expect": {
+        "state.lastErrorMessage": null,
+        "state.challengeBanner": null,
+        "ok": true,
+        "result.temporary": false,
+        "state.isTemporaryChat": false
+      }
+    },
+    {
+      "cmd": "send",
+      "args": {
+        "text": "[lg-test] Reply with ONLY the word KIWI."
+      },
+      "expect": {
+        "state.lastErrorMessage": null,
+        "state.challengeBanner": null,
+        "state.isTemporaryChat": false,
+        "state.conversationId": {
+          "matches": "^c_"
+        },
+        "result.isTemporaryChat": false,
+        "state.turnCount": 1,
+        "state.ui.serverTurnActions": true,
+        "state.ui.topBarShareLink": true,
+        "state.ui.turns.0.shareThisTurn": true,
+        "state.ui.turns.0.shareEntireChat": true,
+        "state.ui.turns.0.branch": true
+      }
+    },
+    {
+      "cmd": "state",
+      "name": "still non-temporary 2 s later",
+      "delayMs": 2000,
+      "expect": {
+        "state.lastErrorMessage": null,
+        "state.challengeBanner": null,
+        "state.isTemporaryChat": false,
+        "state.conversationId": {
+          "matches": "^c_"
+        },
+        "state.ui.turns.0.shareThisTurn": true,
+        "state.ui.turns.0.branch": true
+      }
+    },
+    {
+      "cmd": "cleanup",
+      "expect": {
+        "ok": true,
+        "result.deleted.0": {
+          "exists": true
+        },
+        "result.failed.0": {
+          "exists": false
+        }
+      }
+    }
+  ]
+}

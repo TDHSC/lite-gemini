@@ -1,0 +1,151 @@
+{
+  "name": "side-effect guards: share, export_cloud, branch, send in saved chats and delete refuse without the matching flag or ledger entry (run without --allow-* flags)",
+  "transport": "live",
+  "steps": [
+    {
+      "cmd": "boot",
+      "args": {
+        "temporary": true
+      },
+      "expect": {
+        "ok": true,
+        "result.temporary": true
+      }
+    },
+    {
+      "cmd": "send",
+      "args": {
+        "text": "[lg-test] Reply with ONLY the word FIG."
+      },
+      "name": "send in a temporary chat needs no flag",
+      "expect": {
+        "ok": true,
+        "state.isTemporaryChat": true,
+        "state.conversationId": null
+      }
+    },
+    {
+      "cmd": "share",
+      "args": {
+        "scope": "turn"
+      },
+      "expectError": {
+        "kind": "side_effect_not_allowed"
+      },
+      "requires": [
+        "!--allow-public"
+      ]
+    },
+    {
+      "cmd": "export_cloud",
+      "args": {
+        "service": "docs"
+      },
+      "expectError": {
+        "kind": "side_effect_not_allowed"
+      },
+      "requires": [
+        "!--allow-external"
+      ]
+    },
+    {
+      "cmd": "delete_conversation",
+      "args": {
+        "conversationId": "c_0000000000000000"
+      },
+      "expectError": {
+        "kind": "not_in_ledger"
+      }
+    },
+    {
+      "cmd": "delete_share_link",
+      "args": {
+        "externalUrlId": "lg-test-not-a-real-link"
+      },
+      "expectError": {
+        "kind": "not_in_ledger"
+      }
+    },
+    {
+      "cmd": "new_chat",
+      "args": {
+        "temporary": false
+      },
+      "expect": {
+        "ok": true,
+        "state.isTemporaryChat": false
+      }
+    },
+    {
+      "cmd": "send",
+      "args": {
+        "text": "[lg-test] this must never be sent"
+      },
+      "expectError": {
+        "kind": "side_effect_not_allowed"
+      },
+      "requires": [
+        "!--allow-history"
+      ],
+      "expect": {
+        "state.turnCount": 0,
+        "state.conversationId": null
+      }
+    },
+    {
+      "cmd": "branch",
+      "args": {},
+      "expectError": {
+        "kind": "side_effect_not_allowed"
+      },
+      "requires": [
+        "!--allow-history"
+      ]
+    },
+    {
+      "cmd": "js",
+      "args": {
+        "expr": "1"
+      },
+      "expectError": {
+        "kind": "side_effect_not_allowed"
+      },
+      "requires": [
+        "!--allow-js"
+      ]
+    },
+    {
+      "cmd": "js",
+      "args": {
+        "expr": "document.cookie"
+      },
+      "expectError": {
+        "kind": "invalid_args"
+      },
+      "requires": [
+        "--allow-js"
+      ]
+    },
+    {
+      "cmd": "js",
+      "args": {
+        "expr": "localStorage.length"
+      },
+      "expectError": {
+        "kind": "invalid_args"
+      },
+      "requires": [
+        "--allow-js"
+      ]
+    },
+    {
+      "cmd": "cleanup",
+      "expect": {
+        "ok": true,
+        "result.failed.0": {
+          "exists": false
+        }
+      }
+    }
+  ]
+}

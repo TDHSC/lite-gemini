@@ -1,0 +1,68 @@
+{
+  "name": "cloud chat search returns results with conversationId, title and updatedAt (temporary chat only, read-only; assumes the account has chats containing the word 'the')",
+  "transport": "live",
+  "steps": [
+    {
+      "cmd": "boot",
+      "args": {
+        "temporary": true
+      },
+      "expect": {
+        "ok": true,
+        "result.temporary": true
+      }
+    },
+    {
+      "cmd": "search",
+      "args": {
+        "query": "the",
+        "limit": 10
+      },
+      "expect": {
+        "ok": true,
+        "result.count": {
+          "gte": 1
+        },
+        "result.cloudCount": {
+          "gte": 1
+        },
+        "result.items.0.conversationId": {
+          "matches": "^c_"
+        },
+        "result.items.0.title": {
+          "exists": true
+        },
+        "result.items.0.updatedAt": {
+          "matches": "^\\d{4}-\\d{2}-\\d{2}T"
+        },
+        "result.items.0.isCloudMatch": {
+          "exists": true
+        },
+        "state.isTemporaryChat": true,
+        "state.lastErrorMessage": null
+      }
+    },
+    {
+      "cmd": "search",
+      "args": {
+        "query": "zzqxjv-lg-test-no-such-chat"
+      },
+      "name": "a query that matches nothing returns zero results",
+      "expect": {
+        "ok": true,
+        "result.count": 0
+      }
+    },
+    {
+      "cmd": "state",
+      "args": {
+        "full": true
+      },
+      "fullState": true,
+      "expect": {
+        "state.isTemporaryChat": true,
+        "state.isSearchingCloud": false
+      }
+    }
+  ]
+}
