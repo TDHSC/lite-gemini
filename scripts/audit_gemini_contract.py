@@ -429,6 +429,18 @@ def _extract_graphql_expected_fields(graphql_path: Path, rel_path: str) -> dict[
             "func decodeAudioData",
             ["getTts", "encodedAudio"],
         ),
+        "deleteConversation": (
+            "func validateDeleteConversationResponse",
+            ["deleteConversation"],
+        ),
+        "deletePublicShareLink": (
+            "func validateDeletePublicShareLinkResponse",
+            ["deleteSharedConversation"],
+        ),
+        "listPublicShareLinks": (
+            "func decodePublicShareLinksPage",
+            ["sharedConversations", "externalUrlId", "createdTime"],
+        ),
     }
     output: dict[str, tuple[list[str], SourceLocation]] = {}
     for op_key, (anchor, candidate_fields) in specs.items():

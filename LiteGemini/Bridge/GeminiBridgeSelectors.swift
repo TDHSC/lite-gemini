@@ -197,6 +197,12 @@ nonisolated enum GeminiBridgeSelectors: Sendable {
             static let exportMessage = "2/5VQOYy/e314m5sPqgdiBi2I/yACWnQk4VqP+bTgFhX8="
             static let searchChats = "2/FP2Q9Z3oF2Q8590D3DE1vbLGsr+g1YHINDk+NAb8NIQ="
             static let responseTts = "2/i2ESStt4r3Nwo85E4d+Q8lck/NU0GjpsL3932A+t+zM="
+            /// `useDeleteConversationMutation` (Islands chunk `shared-61a9caaf-*.js`)
+            static let deleteConversation = "2/tdJ4zFa8opZfTfpdLPEa9x9Vwqp+aFSZ7H8xsdLhj84="
+            /// `DeleteLinkDialogMutation` (Islands chunk `PublicLinksSurface-*.js`)
+            static let deletePublicShareLink = "2/tg+ClwXK2zsJEjUGEKb55Jv160L1Q4JuQSmaTYjpuHM="
+            /// `PublicLinksPagePaginationQuery` (Islands chunk `PublicLinksSurface-*.js`); the id really starts with `2//`
+            static let listPublicShareLinks = "2//rji3oBWs/6EbyUSAO+LPdLVFT+ackD4c+PoB3nITzo="
         }
 
         /// Canonical GraphQL `operationName` values paired with Omakase persisted queries
@@ -206,6 +212,9 @@ nonisolated enum GeminiBridgeSelectors: Sendable {
             static let exportMessage = "useExportMessageMutation"
             static let searchChats = "SearchChatsPageQuery"
             static let responseTts = "VegaTtsPlaybackProviderGetTtsQuery"
+            static let deleteConversation = "useDeleteConversationMutation"
+            static let deletePublicShareLink = "DeleteLinkDialogMutation"
+            static let listPublicShareLinks = "PublicLinksPagePaginationQuery"
         }
 
         /// Allowed Google cloud hosts for validated `useExportMessageMutation` artifact URLs

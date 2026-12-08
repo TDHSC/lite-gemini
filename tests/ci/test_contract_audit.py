@@ -185,7 +185,7 @@ class ContractAuditUnitTests(unittest.TestCase):
         self.assertTrue(self.contract.verified_build_label.startswith("boq_gemini-web-uiserver_"))
         self.assertGreaterEqual(len(self.contract.wiz_keys), 15)
         self.assertEqual(len(self.contract.batch_rpcs), 15)
-        self.assertEqual(len(self.contract.graphql_operations), 5)
+        self.assertEqual(len(self.contract.graphql_operations), 8)
         self.assertEqual(len(self.contract.selector_groups), 47)
 
         # Verify Swift raw strings with embedded quotes were extracted intact
