@@ -650,9 +650,10 @@ struct AdaptiveComposerView: View {
     }
 
     private var primaryActionButton: some View {
-        let isStreaming = store.isStreaming
+        let composerActions = store.actionAvailability(includeTurns: false).composer
+        let isStreaming = composerActions.stop
         let canSubmit = draft.canSubmit
-        let isActive = canSubmit || isStreaming
+        let isActive = composerActions.primaryEnabled
 
         return Button {
             if isStreaming {
@@ -747,7 +748,7 @@ struct AdaptiveComposerView: View {
             }
             return
         }
-        guard !store.isStreaming, draft.canSubmit else {
+        guard store.actionAvailability(includeTurns: false).composer.send else {
             return
         }
         Task {
@@ -756,7 +757,7 @@ struct AdaptiveComposerView: View {
     }
 
     private func handleEditLastTurnAction() {
-        guard store.canEditLastTurn else {
+        guard store.actionAvailability(includeTurns: false).composer.editLastTurn else {
             return
         }
         store.beginEditingLastTurn()

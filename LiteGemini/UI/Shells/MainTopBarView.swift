@@ -129,14 +129,18 @@ struct MainTopBarView: View {
 
     private var rightActionCluster: some View {
         HStack(spacing: 8) {
-            if !session.turns.isEmpty && !session.isTemporaryChat && !isCompactWidth {
+            let availability = session.actionAvailability(
+                surface: ChatActionSurface(isCompactWidth: isCompactWidth),
+                includeTurns: false
+            )
+            if availability.topBarShareExport {
                 ShareExportMenuButton(
                     style: .topBarOrb,
-                    isBusy: session.isCreatingShareLink || session.isExportingDocument,
-                    isShareLinkAvailable: session.conversationId != nil,
+                    isBusy: availability.shareExportBusy,
+                    isShareLinkAvailable: availability.hasConversationId,
                     hasPythonCode: session.turns.contains { ShareExportMenuButton.containsPythonCode(in: $0.assistantMarkdown) },
                     shareLinkLabel: String(localized: "Copy Public Share Link"),
-                    onCreateShareLink: session.conversationId != nil
+                    onCreateShareLink: availability.hasConversationId
                         ? {
                             Task {
                                 await session.createPublicShareLink(for: nil)

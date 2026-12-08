@@ -212,7 +212,23 @@ struct ConversationTimelineView: View {
     private func turnRow(for turn: ChatTurn, index: Int) -> some View {
         let isLatest = (index == store.turns.count - 1)
         let isTurnStreaming = isLatest && (store.isStreaming || activeStreamingTurnId == turn.id)
-        let allowsServerTurnActions = !isQuickMode && !store.isTemporaryChat && store.conversationId != nil
+        let actionContext = TurnActionContext(
+            turnId: turn.id,
+            isLatest: isLatest,
+            isTurnStreaming: isTurnStreaming,
+            canEditLastTurn: store.canEditLastTurn,
+            canRegenerateLastTurn: store.canRegenerateLastTurn,
+            isQuickMode: isQuickMode,
+            isTemporaryChat: store.isTemporaryChat,
+            hasConversationId: store.conversationId != nil,
+            isBranchingThisTurn: store.branchingTurnId == turn.id,
+            isShareExportBusy: store.isCreatingShareLink || store.isExportingDocument,
+            hasSpeechPlayback: true
+        )
+        let allowsServerTurnActions = TurnActionAvailability.make(
+            context: actionContext,
+            content: TurnContentFlags()
+        ).serverTurnActions
 
         let branchAction: (() -> Void)? = allowsServerTurnActions
             ? { Task { await store.branchFromTurn(turn) } }
@@ -230,21 +246,16 @@ struct ConversationTimelineView: View {
         return ChatTurnRowView(
             turn: turn,
             containerWidth: effectiveColumnWidth,
-            isLatestTurn: isLatest,
             isStreaming: isTurnStreaming,
-            canEdit: isLatest && store.canEditLastTurn,
-            canRegenerate: isLatest && store.canRegenerateLastTurn,
+            actionContext: actionContext,
             onEdit: { store.beginEditingLastTurn() },
             onRegenerate: { Task { await store.regenerateLastTurn() } },
             onRegenerateVariant: { variant, modelId in
                 Task { await store.regenerateLatestTurn(variant: variant, modelId: modelId) }
             },
             isQuickMode: isQuickMode,
-            isTemporaryChat: store.isTemporaryChat,
             availableModels: store.availableModels,
             selectedModelId: store.selectedModelId,
-            isBranchingThisTurn: store.branchingTurnId == turn.id,
-            isShareExportBusy: store.isCreatingShareLink || store.isExportingDocument,
             speechController: store.speechController,
             onSynthesizeSpeechChunk: { [weak store] chunkText, locale in
                 await store?.synthesizeSpeechChunk(text: chunkText, locale: locale)

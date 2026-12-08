@@ -14,19 +14,16 @@ struct ChatTurnRowView: View {
 
     let turn: ChatTurn
     let containerWidth: CGFloat
-    let isLatestTurn: Bool
     let isStreaming: Bool
-    let canEdit: Bool
-    let canRegenerate: Bool
+    /// Store-derived facts that decide which footer actions this row offers
+    /// (see `TurnActionAvailability`); built by `ConversationTimelineView`.
+    let actionContext: TurnActionContext
     var onEdit: (() -> Void)? = nil
     var onRegenerate: (() -> Void)? = nil
     var onRegenerateVariant: ((RegenerateVariant, String?) -> Void)? = nil
     var isQuickMode: Bool = false
-    var isTemporaryChat: Bool = false
     var availableModels: [ModelOption] = []
     var selectedModelId: String? = nil
-    var isBranchingThisTurn: Bool = false
-    var isShareExportBusy: Bool = false
     var speechController: TurnSpeechController? = nil
     var onSynthesizeSpeechChunk: (@MainActor (String, String) async -> Data?)? = nil
     var onBranchFromTurn: (() -> Void)? = nil
@@ -75,15 +72,23 @@ struct ChatTurnRowView: View {
         TurnRenderPlanCache.shared.plan(for: turn)
     }
 
+    /// Footer action decisions, computed by the shared pure rules instead of in this view.
+    /// `hasPythonCode` is left to the menu button (it needs the clean Markdown only when the menu shows).
+    private var actionAvailability: TurnActionAvailability {
+        TurnActionAvailability.make(
+            context: actionContext,
+            content: TurnContentFlags(
+                hasCopyableMarkdown: !turnRenderPlan.cleanMarkdown.isEmpty,
+                hasAssistantMarkdown: !turn.assistantMarkdown.isEmpty,
+                hasArtifacts: turn.hasArtifacts,
+                hasCitations: !turn.citations.isEmpty,
+                hasPythonCode: false
+            )
+        )
+    }
+
     private var shouldShowFooter: Bool {
-        guard !isStreaming else {
-            return false
-        }
-        return !turn.assistantMarkdown.isEmpty
-            || turn.hasArtifacts
-            || !turn.citations.isEmpty
-            || (isLatestTurn && (canEdit || canRegenerate))
-            || (!isQuickMode && !isTemporaryChat && onBranchFromTurn != nil)
+        actionAvailability.footerVisible
     }
 
     private var isSpeechActiveOnThisTurn: Bool {
@@ -324,13 +329,12 @@ struct ChatTurnRowView: View {
 
     private var unifiedTurnFooter: some View {
         let cleanMarkdown = turnRenderPlan.cleanMarkdown
-        let hasCopyableMarkdown = !cleanMarkdown.isEmpty
-        let allowsExtendedActions = !isQuickMode && !isTemporaryChat && !isStreaming
+        let availability = actionAvailability
 
         return HStack(spacing: 4) {
             LiquidGlassContainer(spacing: 6) {
                 HStack(spacing: 4) {
-                    if hasCopyableMarkdown {
+                    if availability.copy {
                         GlassIconOrbButton(
                             systemName: copyFeedback.didCopy ? "checkmark" : "doc.on.doc",
                             size: 28,
@@ -345,7 +349,7 @@ struct ChatTurnRowView: View {
                         .liquidGlassID("turn-footer-copy", in: turnFooterGlassNamespace)
                         .liquidGlassTransitionMaterialize()
 
-                        if let speechController, let onSynthesizeSpeechChunk {
+                        if availability.listen, let speechController, let onSynthesizeSpeechChunk {
                             TurnSpeechControlView(
                                 turnId: TurnSpeechController.stableTurnUUID(for: turn.id),
                                 markdown: cleanMarkdown,
@@ -357,7 +361,7 @@ struct ChatTurnRowView: View {
                         }
                     }
 
-                    if isLatestTurn && canRegenerate {
+                    if availability.regenerate {
                         TurnRegenerateSplitButton(
                             hasArtifacts: turn.hasArtifacts,
                             availableModels: availableModels,
@@ -381,7 +385,7 @@ struct ChatTurnRowView: View {
                         .liquidGlassTransitionMaterialize()
                     }
 
-                    if isLatestTurn && canEdit {
+                    if availability.edit {
                         GlassIconOrbButton(
                             systemName: "pencil",
                             size: 28,
@@ -396,7 +400,7 @@ struct ChatTurnRowView: View {
                         .liquidGlassTransitionMaterialize()
                     }
 
-                    if allowsExtendedActions, let onBranchFromTurn {
+                    if availability.branch, let onBranchFromTurn {
                         GlassIconOrbButton(
                             systemName: "arrow.triangle.branch",
                             size: 28,
@@ -404,7 +408,7 @@ struct ChatTurnRowView: View {
                             iconWeight: .medium,
                             idleOpacity: 0.68,
                             hoverOpacity: 0.94,
-                            isBusy: isBranchingThisTurn,
+                            isBusy: availability.branchBusy,
                             helpText: String(localized: "Branch in new chat"),
                             action: onBranchFromTurn
                         )
@@ -412,10 +416,10 @@ struct ChatTurnRowView: View {
                         .liquidGlassTransitionMaterialize()
                     }
 
-                    if allowsExtendedActions && (hasCopyableMarkdown || turn.hasArtifacts) {
+                    if availability.shareExportMenu {
                         ShareExportMenuButton(
                             style: .turnFooterOrb,
-                            isBusy: isShareExportBusy,
+                            isBusy: actionContext.isShareExportBusy,
                             isShareLinkAvailable: onShareThisTurn != nil || onShareEntireChat != nil,
                             hasPythonCode: ShareExportMenuButton.containsPythonCode(in: cleanMarkdown),
                             shareLinkLabel: String(localized: "Share This Response"),
@@ -433,8 +437,8 @@ struct ChatTurnRowView: View {
                     }
                 }
             }
-            .animation(LiquidGlassMotion.materialize(reduceMotion: reduceMotion), value: canRegenerate)
-            .animation(LiquidGlassMotion.materialize(reduceMotion: reduceMotion), value: canEdit)
+            .animation(LiquidGlassMotion.materialize(reduceMotion: reduceMotion), value: availability.canRegenerate)
+            .animation(LiquidGlassMotion.materialize(reduceMotion: reduceMotion), value: availability.canEdit)
 
             if !turn.citations.isEmpty {
                 Rectangle()
@@ -447,7 +451,7 @@ struct ChatTurnRowView: View {
 
             Spacer(minLength: 0)
         }
-        .opacity(isHoveringRow || copyFeedback.didCopy || isSpeechActiveOnThisTurn || isBranchingThisTurn || !turn.citations.isEmpty ? 1.0 : 0.72)
+        .opacity(isHoveringRow || copyFeedback.didCopy || isSpeechActiveOnThisTurn || availability.branchBusy || !turn.citations.isEmpty ? 1.0 : 0.72)
     }
 
     // MARK: - Actions & Helpers
