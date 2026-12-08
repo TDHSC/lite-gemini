@@ -69,6 +69,7 @@ bug it guards.
 | --- | --- | --- |
 | `demo-smoke.json` | `--transport demo --allow-history --allow-public` | the CLI plumbing, offline |
 | `temporary-chat-suite.json` | `--allow-js` for the last check | boot, send, regenerate, edit, settle waits in a temporary chat |
+| `recent-keeps-temporary-chat.json` | nothing (live) | refreshing Recent chats does not reload the page: temporary mode, turns and the next send survive |
 | `saved-chat-first-send.json` | `--allow-history` | first send in a saved chat stays non-temporary (91393c9) |
 | `share-single-turn.json`, `share-entire-chat.json` | `--allow-history --allow-public` | share returns an https URL (d7de3d4, a73ac7e) |
 | `render-timeline.json` | nothing (live) | `render` draws the timeline and top bar into PNGs of plausible size |
@@ -147,7 +148,6 @@ printf '%s\n' '{"cmd":"boot"}' '{"cmd":"send","args":{"text":"[lg-test] Reply wi
 
 ### Known quirks
 
-- `recent` reloads the page and ends temporary mode; run it last or start a new chat afterwards.
 - Sharing within a few seconds of the first reply can fail with "Internal error encountered"; wait
   about 8 seconds (the share scenarios do).
 - `delete_conversation` reports success even for an ID that does not exist; cleanup verifies by

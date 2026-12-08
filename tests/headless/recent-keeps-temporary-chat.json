@@ -1,0 +1,37 @@
+{
+  "name": "refreshing Recent chats keeps a live temporary chat: no page reload, same turns, the next send appends a turn (guards the old webView.reload() in refreshRecentConversations)",
+  "transport": "live",
+  "steps": [
+    {
+      "cmd": "boot",
+      "args": {"temporary": true},
+      "expect": {"ok": true, "result.temporary": true, "result.domTemporaryChat": true, "state.isTemporaryChat": true}
+    },
+    {
+      "cmd": "send",
+      "args": {"text": "[lg-test] Reply with ONLY the word MANGO."},
+      "expect": {"state.lastErrorMessage": null, "state.isTemporaryChat": true, "state.turnCount": 1}
+    },
+    {
+      "cmd": "recent",
+      "args": {"limit": 5},
+      "expect": {"ok": true, "result.count": {"gte": 1}, "state.lastErrorMessage": null, "state.isTemporaryChat": true, "state.turnCount": 1}
+    },
+    {
+      "cmd": "state",
+      "name": "a reload would flip the flag within about a second",
+      "delayMs": 2500,
+      "expect": {"state.lastErrorMessage": null, "state.isTemporaryChat": true, "state.turnCount": 1, "state.turns.0.markdownChars": {"gte": 1}}
+    },
+    {
+      "cmd": "send",
+      "args": {"text": "[lg-test] Reply with ONLY the word GUAVA."},
+      "expect": {"state.lastErrorMessage": null, "state.isTemporaryChat": true, "state.turnCount": 2, "result.turn.markdownChars": {"gte": 1}}
+    },
+    {
+      "cmd": "inspect_turn",
+      "args": {"turn": "1", "promptEquals": "[lg-test] Reply with ONLY the word GUAVA.", "replyContains": "GUAVA"},
+      "expect": {"result.promptEquals": true, "result.replyContains": true}
+    }
+  ]
+}

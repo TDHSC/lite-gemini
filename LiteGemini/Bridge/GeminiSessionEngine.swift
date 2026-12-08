@@ -624,11 +624,35 @@ final class GeminiSessionEngine: NSObject, ChatTransport, WKNavigationDelegate, 
         )
     }
 
+    /// Refreshes the Recent list. The primary path issues the page's own `MaZiqc` call from inside the
+    /// page (same origin, account-prefixed, with the page's `at` token), so nothing navigates: a reload
+    /// would drop temporary mode and any other in-page state. Only if that call fails, and the surface is
+    /// not a temporary chat, does it fall back to reloading the page and waiting for the page's own call.
     func refreshRecentConversations() async throws -> [ConversationSummary] {
         if case .signedOut = authState {
             throw ChatTransportError.notSignedIn
         }
 
+        if webView.url != nil {
+            do {
+                return try await fetchRecentConversationsInPage()
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                if isTemporaryChat {
+                    // Reloading would destroy the live temporary chat; surface the failure instead.
+                    Self.logger.error("Recent refresh in page failed during a temporary chat; not reloading: \(String(describing: error), privacy: .public)")
+                    throw ChatTransportError.networkError(
+                        message: "Could not refresh recent chats without reloading the page, which would end the temporary chat."
+                    )
+                }
+                Self.logger.notice("Recent refresh in page failed, falling back to a page reload: \(String(describing: error), privacy: .public)")
+            }
+        }
+        return try await reloadPageForRecentConversations()
+    }
+
+    private func reloadPageForRecentConversations() async throws -> [ConversationSummary] {
         pendingRecentRefresh?.fail(with: ChatTransportError.cancelled)
         let request = PendingRequest<[ConversationSummary]>()
         pendingRecentRefresh = request
@@ -649,6 +673,106 @@ final class GeminiSessionEngine: NSObject, ChatTransport, WKNavigationDelegate, 
             }
         )
     }
+
+    private func fetchRecentConversationsInPage() async throws -> [ConversationSummary] {
+        typealias WizKeys = GeminiBridgeSelectors.WizGlobalDataKeys
+        typealias Request = GeminiBridgeSelectors.ListConversationsRequest
+        let rpcId = GeminiBridgeSelectors.BatchExecuteRPC.listConversations
+        let timeoutMs = max(1000, Int(requestTimeout.components.seconds) * 1000)
+
+        let raw = try await webView.callAsyncJavaScript(
+            Self.fetchListConversationsScript,
+            arguments: [
+                "rpcId": rpcId,
+                "argsJSON": Request.argsJSON,
+                "callKind": Request.callKind,
+                "probeQuery": Request.probeQuery,
+                "batchExecutePath": GeminiBridgeSelectors.Endpoints.batchExecutePath,
+                "timeoutMs": timeoutMs,
+                "wizKeys": [
+                    "xsrfToken": WizKeys.xsrfToken,
+                    "buildLabel": WizKeys.buildLabel,
+                    "sessionId": WizKeys.sessionId,
+                    "rpcPathPrefix": WizKeys.rpcPathPrefix,
+                    "locale": WizKeys.locale
+                ]
+            ],
+            in: nil,
+            contentWorld: .page
+        )
+        try Task.checkCancellation()
+
+        guard let payload = raw.flatMap({ JSONValue.from($0) }) else {
+            throw ChatTransportError.networkError(message: "Recent refresh returned an empty bridge response.")
+        }
+        let status = payload["status"]?.intValue ?? 0
+        if let jsError = payload["error"]?.nonEmptyStringValue {
+            throw ChatTransportError.networkError(message: "Recent refresh failed in page: \(jsError)")
+        }
+        guard (200..<300).contains(status), let body = payload["text"]?.stringValue, !body.isEmpty else {
+            throw ChatTransportError.networkError(message: "Recent refresh failed (HTTP \(status)).")
+        }
+
+        let frames = GeminiPayloadParser.parseBatchExecuteEnvelope(body)
+        guard let frame = frames.first(where: { ($0.rpcId ?? rpcId) == rpcId }) else {
+            throw ChatTransportError.networkError(message: "Recent refresh response had no \(rpcId) frame.")
+        }
+        if let errorKind = frame.errorKind {
+            throw GeminiPayloadParser.transportError(for: errorKind)
+        }
+        guard let innerJSON = frame.innerJSON else {
+            throw ChatTransportError.networkError(message: "Recent refresh response had no payload.")
+        }
+
+        let summaries = GeminiPayloadParser.parseListConversations(innerJSON)
+        recentConversations = summaries
+        onEvent?(.recentConversationsUpdated(summaries))
+        return summaries
+    }
+
+    /// Same-origin `MaZiqc` batchexecute call with the page's own `at`, `bl`, `f.sid` and account prefix.
+    /// Returns `{status, text}` or `{error}`; never throws into Swift for expected failures.
+    private nonisolated static let fetchListConversationsScript = #"""
+    const wiz = (window.WIZ_global_data && typeof window.WIZ_global_data === 'object') ? window.WIZ_global_data : {};
+    const str = (key) => (typeof wiz[key] === 'string' ? wiz[key].trim() : '');
+    const at = str(wizKeys.xsrfToken);
+    if (!at) return { error: 'missing at token' };
+    const prefix = str(wizKeys.rpcPathPrefix);
+    if (!prefix.startsWith('/') || prefix.indexOf('/_/BardChatUi') < 0) return { error: 'missing rpc path prefix' };
+    const base = prefix.endsWith('/') ? prefix : prefix + '/';
+    const params = new URLSearchParams();
+    params.set('rpcids', rpcId);
+    params.set('source-path', window.location.pathname || '/app');
+    const bl = str(wizKeys.buildLabel);
+    if (bl) params.set('bl', bl);
+    const sid = str(wizKeys.sessionId);
+    if (sid) params.set('f.sid', sid);
+    const locale = str(wizKeys.locale) || navigator.language || 'en';
+    params.set('hl', locale.split('-')[0]);
+    params.set('_reqid', String(100000 + Math.floor(Math.random() * 900000)));
+    params.set('rt', 'c');
+    const url = `${base}data/batchexecute?${params.toString()}&${probeQuery}`;
+    const body = new URLSearchParams();
+    body.set('f.req', JSON.stringify([[[rpcId, argsJSON, null, callKind]]]));
+    body.set('at', at);
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+    try {
+        const resp = await fetch(url, {
+            method: 'POST',
+            credentials: 'include',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
+            body: body.toString() + '&',
+            signal: controller ? controller.signal : undefined
+        });
+        const text = await resp.text();
+        return { status: resp.status, text };
+    } catch (e) {
+        return { error: String(e && e.message ? e.message : e) };
+    } finally {
+        if (timer) clearTimeout(timer);
+    }
+    """#
 
     func switchAccount(authUserIndex: Int) async throws -> HomeLoadResult {
         let clampedIndex = max(0, authUserIndex)

@@ -167,6 +167,23 @@ nonisolated enum GeminiBridgeSelectors: Sendable {
         static let batchGetLatestArtifactVersions = "TqnaG"
     }
 
+    // MARK: - ListConversations Request Shape
+
+    /// The `MaZiqc` request the page itself sends on `/app` load (captured 2026-12-08, build
+    /// `boq_gemini-web-uiserver_20261208.03_p0`): `POST <eptZe>data/batchexecute?rpcids=MaZiqc&source-path=<path>
+    /// &bl=<cfb2h>&f.sid=<FdrFJe>&hl=<lang>&_reqid=<n>&rt=c` with a form body `f.req=<envelope>&at=<SNlM0e>&`.
+    /// The envelope is `[[["MaZiqc", <argsJSON>, null, "generic"]]]`. Lets the engine refresh Recent chats
+    /// from inside the page without navigating (a reload ends a temporary chat).
+    nonisolated enum ListConversationsRequest: Sendable {
+        /// Inner args JSON string: `[pageSize, null, [null, null, 1, null, null, null, null, null, null, 1]]`
+        /// (page size 28 is what the web client asks for; the `1` flags are unnamed on the wire)
+        static let argsJSON = "[28,null,[null,null,1,null,null,null,null,null,null,1]]"
+        /// Fourth element of the `f.req` call tuple
+        static let callKind = "generic"
+        /// Query parameter that makes the engine's passive tee ignore a request as its own probe
+        static let probeQuery = "_lg_probe=1"
+    }
+
     // MARK: - Omakase GraphQL HTTP Gateway
 
     /// Verified Omakase GraphQL HTTP Gateway (`oxygen-http`) endpoint paths, origins,
