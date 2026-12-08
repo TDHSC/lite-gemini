@@ -85,6 +85,14 @@ enum HeadlessCLI {
             Darwin.exit(2)
         }
 
+        if options.transport == .demo {
+            // The demo transport has no web view, so nothing needs AppKit. Skipping NSApplication
+            // lets a demo scenario run where there is no WindowServer session (CI runners, ssh).
+            let host = HeadlessHost(options: options, scenario: scenario)
+            host.start()
+            dispatchMain()
+        }
+
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         let delegate = HeadlessAppDelegate(options: options, scenario: scenario)
