@@ -1,0 +1,88 @@
+{
+  "name": "render draws the conversation timeline and top bar offscreen into non-trivial PNGs (temporary chat only; checks layout and content, not Liquid Glass)",
+  "transport": "live",
+  "steps": [
+    {
+      "cmd": "boot",
+      "args": {
+        "temporary": true
+      },
+      "expect": {
+        "ok": true,
+        "result.temporary": true
+      }
+    },
+    {
+      "cmd": "send",
+      "args": {
+        "text": "[lg-test] Reply with ONLY a two-line poem about pears, then a code block containing print(1)."
+      },
+      "expect": {
+        "state.turnCount": 1,
+        "state.isTemporaryChat": true,
+        "state.lastErrorMessage": null
+      }
+    },
+    {
+      "cmd": "render",
+      "args": {
+        "view": "timeline",
+        "appearance": "light"
+      },
+      "expect": {
+        "result.path": {
+          "matches": "render-[0-9]+\\.png$"
+        },
+        "result.technique": "nshostingview",
+        "result.width": {
+          "gte": 1000
+        },
+        "result.bytes": {
+          "gte": 20000
+        }
+      }
+    },
+    {
+      "cmd": "render",
+      "args": {
+        "view": "timeline",
+        "appearance": "dark",
+        "width": 600,
+        "height": 500
+      },
+      "expect": {
+        "result.width": {
+          "gte": 1000
+        },
+        "result.bytes": {
+          "gte": 15000
+        }
+      }
+    },
+    {
+      "cmd": "render",
+      "args": {
+        "view": "topbar",
+        "appearance": "light"
+      },
+      "expect": {
+        "result.technique": "imagerenderer",
+        "result.bytes": {
+          "gte": 8000
+        }
+      }
+    },
+    {
+      "cmd": "render",
+      "args": {
+        "view": "sidebar"
+      },
+      "expectError": {
+        "kind": "invalid_args"
+      }
+    },
+    {
+      "cmd": "cleanup"
+    }
+  ]
+}

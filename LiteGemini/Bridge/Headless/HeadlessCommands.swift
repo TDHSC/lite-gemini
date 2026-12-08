@@ -101,6 +101,7 @@ final class HeadlessCommandDispatcher {
         case "diagnose": return try await diagnose()
         case "tts": return try await tts(args)
         case "export": return try await export(args)
+        case "render": return try await render(args)
         case "branch": return try await branch(args)
         case "share": return try await share(args)
         case "export_cloud": return try await exportCloud(args)

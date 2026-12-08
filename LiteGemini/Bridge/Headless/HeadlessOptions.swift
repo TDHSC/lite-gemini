@@ -274,6 +274,14 @@ nonisolated struct HeadlessOptions: Equatable, Sendable {
       edit_begin                         Enter edit mode for the last turn without sending
       inspect_turn {turn?, promptEquals?, replyContains?, replyMatches?}
                                          Compare a turn's text without revealing it: returns booleans
+      render {view=timeline|topbar, path?, width?, height?, appearance=light|dark}
+                                         Draw ConversationTimelineView or MainTopBarView, bound to the
+                                         live stores, into a PNG offscreen (no window is shown, nothing
+                                         is activated). Default path <run dir>/render-<n>.png; returns
+                                         {path, width, height, bytes} in pixels. Liquid Glass renders
+                                         flat here: this checks layout and content, not glass looks.
+                                         Live transport only: --transport demo has no NSApplication, so
+                                         it returns error unsupported_in_demo.
 
     Scenario files: {"name", "transport"?, "requires"?: [flags], "steps": [{"cmd", "args"?, "name"?,
     "group"?, "expect"?, "expectError"?, "requires"?: [flags], "delayMs"?, "continueOnFail"?}]}.

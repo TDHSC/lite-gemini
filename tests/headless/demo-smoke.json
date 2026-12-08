@@ -22,6 +22,7 @@
     {"cmd": "share", "args": {"scope": "turn", "turn": "last"}, "expect": {"result.url": {"matches": "^https://"}}},
     {"cmd": "share", "args": {"scope": "chat"}, "expect": {"result.url": {"matches": "^https://"}}},
     {"cmd": "branch", "expect": {"result.conversationId": {"matches": "^c_"}, "result.sourceConversationId": {"matches": "^c_"}}},
+    {"cmd": "render", "args": {"view": "timeline"}, "expectError": {"kind": "unsupported_in_demo"}},
     {"cmd": "wire_dump", "args": {"on": true}, "expect": {"result.enabled": true}},
     {"cmd": "wire_dump", "args": {"on": false}, "expect": {"result.enabled": false, "result.frameCount": {"gte": 0}}},
     {"cmd": "js", "args": {"expr": "1"}, "expectError": {"kind": "side_effect_not_allowed"}},

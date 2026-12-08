@@ -22,6 +22,7 @@ nonisolated struct HeadlessError: Error, Equatable, Sendable {
         case challenge
         case cancelled
         case notSupported = "not_supported"
+        case unsupportedInDemo = "unsupported_in_demo"
         case io
         case internalError = "internal"
     }
