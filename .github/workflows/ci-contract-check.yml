@@ -177,13 +177,17 @@ jobs:
             spm-${{ runner.os }}-${{ runner.arch }}-
 
       # Debug, not Release: this job checks that the app compiles and the
-      # CLI entry point exists. Release adds whole-module optimization
+      # CLI entry points exist. Release adds whole-module optimization
       # (about 3x slower) and is still built on every release tag by
       # build.yml before the draft release is created. The only
       # Release-only code is the #else branch of one constant in
       # ClassicWebScripts.swift. The index store is only for IDE features,
       # so it is turned off.
-      - name: Build Full App Target (Debug) & Verify Live-Smoke CLI Entrypoint
+      #
+      # This build compiles the test CLI in (-D LG_HEADLESS_CLI), the same
+      # way scripts/lg-headless.sh builds it. Shipped builds never set the
+      # flag; the next steps prove that.
+      - name: Build Full App Target (Debug, headless CLI) & Verify CLI Entrypoints
         run: |
           DERIVED_DIR="${RUNNER_TEMP}/lg-ci-build"
           trap 'rm -rf "$DERIVED_DIR"' EXIT
@@ -197,5 +201,47 @@ jobs:
             ONLY_ACTIVE_ARCH=YES \
             CODE_SIGNING_ALLOWED=NO \
             COMPILER_INDEX_STORE_ENABLE=NO \
+            'OTHER_SWIFT_FLAGS=$(inherited) -D LG_HEADLESS_CLI' \
             build
-          "$DERIVED_DIR/Build/Products/Debug/Lite Gemini.app/Contents/MacOS/Lite Gemini" --live-smoke --help
+          APP_BIN="$DERIVED_DIR/Build/Products/Debug/Lite Gemini.app/Contents/MacOS/Lite Gemini"
+          "$APP_BIN" --headless --help
+          "$APP_BIN" --live-smoke --help
+
+          # Offline scenario on the demo transport: boot, send, regenerate, edit, search, share,
+          # branch, guards and cleanup against in-memory data. The demo transport creates no
+          # WKWebView and, in this mode, no NSApplication, so it needs neither a Google login nor a
+          # WindowServer session. Live scenarios stay local (tests/headless/, docs/testing.md).
+          "$APP_BIN" --headless --transport demo --allow-history --allow-public \
+            --timeout 120 \
+            --scenario tests/headless/demo-smoke.json \
+            --report "$RUNNER_TEMP/demo-smoke-report.json"
+
+      # Shipped builds must not contain the test CLI. The Debug build above sets
+      # LG_HEADLESS_CLI; this one is a plain Release build, the configuration
+      # build.yml ships, and fails if either launch switch is compiled in.
+      - name: Verify Release Build Excludes the Test CLI
+        run: |
+          DERIVED_DIR="${RUNNER_TEMP}/lg-ci-release"
+          trap 'rm -rf "$DERIVED_DIR"' EXIT
+          xcodebuild \
+            -project LiteGemini.xcodeproj \
+            -scheme "Lite Gemini" \
+            -configuration Release \
+            -derivedDataPath "$DERIVED_DIR" \
+            -clonedSourcePackagesDirPath "$HOME/Library/Caches/lg-SourcePackages" \
+            -onlyUsePackageVersionsFromResolvedFile \
+            ONLY_ACTIVE_ARCH=YES \
+            CODE_SIGNING_ALLOWED=NO \
+            COMPILER_INDEX_STORE_ENABLE=NO \
+            build
+          MACOS_DIR="$DERIVED_DIR/Build/Products/Release/Lite Gemini.app/Contents/MacOS"
+          status=0
+          for binary in "$MACOS_DIR"/*; do
+            [ -f "$binary" ] || continue
+            if strings -a "$binary" | grep -n -e '--headless' -e '--live-smoke'; then
+              echo "::error::$(basename "$binary") contains a test CLI launch switch"
+              status=1
+            fi
+          done
+          [ "$status" -eq 0 ] && echo "Release binaries contain neither --headless nor --live-smoke."
+          exit "$status"
