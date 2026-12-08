@@ -294,6 +294,18 @@ demo screenshot script.
   checked by the run itself; and killing the process mid-run with SIGTERM still cleans up.
 - With the owner's go-ahead, use `--force-id` once to remove the six test chats and two share links
   left on 2026-12-07.
+- Implementation notes (deviations from the plan):
+  - `share` and `export_cloud` call the transport directly, not `createPublicShareLink` /
+    `exportToCloud` on the store, because those overwrite the clipboard and open the browser.
+    `branch` uses the store; its new ID is recorded from `onBranchedConversationCreated`.
+  - Delete commands check the ledger before the `--allow-*` flag, so an unknown ID reports
+    `not_in_ledger` even without the flag.
+  - `state.ui` surface (`surface`, `compactWidth`) is sticky for the rest of the run once set.
+  - Cleanup verification reads the first page of `recent` plus up to 200 public links.
+  - Sharing within a few seconds of the first reply can fail with "Internal error encountered";
+    waiting about 8 seconds avoided it. Cleanup itself is not affected.
+  - The demo transport now creates and deletes links, branches and exports in memory, so the
+    ledger and cleanup run offline.
 
 ### Phase 3: UI availability
 
