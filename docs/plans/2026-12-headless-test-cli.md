@@ -349,6 +349,23 @@ demo screenshot script.
 - `render` command: draw `ConversationTimelineView` or `MainTopBarView`, bound to the live headless
   stores, into a PNG offscreen (same technique as the existing render harness). Liquid Glass
   renders flat in a bare offscreen view, so this checks layout and content, not glass appearance.
+- Implementation notes (deviations from the plan):
+  - The timeline uses `NSHostingView` in a never-shown window plus `cacheDisplay`. The top bar uses
+    SwiftUI `ImageRenderer` instead: all of its controls are glass, and `cacheDisplay` returned a
+    fully transparent bitmap for it (so did `CALayer.render`, which produced black). `ImageRenderer`
+    draws the controls but shows the `NSViewRepresentable` drag area as a yellow placeholder. The
+    result reports the `technique`.
+  - `cacheDisplay` does not include SwiftUI backgrounds, and dynamic system colors resolve against
+    the process appearance, so a dark render came out as white text on white. Both techniques are
+    composited onto a fixed light or dark page color. The user prompt bubble (glass) is missing from
+    timeline renders.
+  - `--transport demo` returns `unsupported_in_demo`. The demo run has no `NSApplication`
+    (0e3eb26), and its MainActor jobs do not run on the process's main thread (`NSWindow` init
+    aborts: "should only be instantiated on the main thread"). Creating the application lazily
+    would also need a WindowServer session that CI runners may not have. `demo-smoke.json` asserts
+    the error, so the guard is covered in CI; rendering itself is covered by the live scenario
+    `tests/headless/render-timeline.json` (local only).
+  - Sizes are points; the PNG is 2x. Default 900x700 (top bar 900x80); width and height accept 40..4000.
 
 ## Risks and open points
 

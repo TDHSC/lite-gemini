@@ -71,6 +71,7 @@ bug it guards.
 | `temporary-chat-suite.json` | `--allow-js` for the last check | boot, send, regenerate, edit, settle waits in a temporary chat |
 | `saved-chat-first-send.json` | `--allow-history` | first send in a saved chat stays non-temporary (91393c9) |
 | `share-single-turn.json`, `share-entire-chat.json` | `--allow-history --allow-public` | share returns an https URL (d7de3d4, a73ac7e) |
+| `render-timeline.json` | nothing (live) | `render` draws the timeline and top bar into PNGs of plausible size |
 | `chat-search.json` | nothing | cloud search results and fields |
 | `side-effect-guards.json` | run **without** `--allow-*` | guard errors for share, export, delete, send, branch, js |
 
@@ -107,6 +108,32 @@ cleanup still runs.
   `group` labels steps for `--only`.
 - Reply text is never printed: use `inspect_turn` (`promptEquals`, `replyContains`, `replyMatches`)
   to assert on content, and `--show-text` only when you need to read it.
+
+### Offscreen rendering
+
+`render {view: "timeline"|"topbar", path?, width?, height?, appearance?: "light"|"dark"}` draws
+`ConversationTimelineView` or `MainTopBarView`, bound to the live stores of the run, into a PNG and
+returns `{path, width, height, bytes}` (pixels; the bitmap is 2x the point size). The default path is
+`/tmp/lg-headless/<run>/render-<n>.png`, the default size 900x700 points (top bar: 900x80). Send
+something first, or the timeline is empty. Open the PNG to check it:
+
+```bash
+printf '%s\n' '{"cmd":"boot"}' '{"cmd":"send","args":{"text":"[lg-test] Reply with ONLY a haiku."}}' \
+  '{"cmd":"render","args":{"view":"timeline","appearance":"dark"}}' | ./scripts/lg-headless.sh --auth-user 1
+```
+
+- It is offscreen only: the view lives in a borderless window that is never ordered front, never
+  made key and never activated; nothing is captured from the screen.
+- **Liquid Glass does not render.** Glass surfaces come out flat or missing (the user prompt bubble,
+  glass capsules), so a render checks layout, text, truncation and light/dark colors, not how the
+  glass looks. Judge the glass in the running app.
+- The timeline uses `NSHostingView` + `cacheDisplay`. The top bar uses SwiftUI `ImageRenderer`,
+  because `cacheDisplay` returns a fully transparent image for it (all of its controls are glass);
+  the window drag area shows up as SwiftUI's yellow "prohibited" placeholder, which is expected.
+  `technique` in the result says which was used.
+- Under `--transport demo`, `render` returns `unsupported_in_demo`: the demo run has no
+  `NSApplication` (so it works without a WindowServer session) and AppKit views cannot be created
+  there. Use the live transport.
 
 ### Diagnostics
 
