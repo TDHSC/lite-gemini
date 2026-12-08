@@ -258,6 +258,17 @@ final class InterfaceModeHandoffCoordinator: ObservableObject {
 @MainActor
 enum LiteGeminiMain {
     static func main() {
+        #if LG_HEADLESS_CLI
+        if HeadlessCLI.shouldInterceptLaunch(
+            arguments: CommandLine.arguments,
+            environment: ProcessInfo.processInfo.environment
+        ) {
+            HeadlessCLI.runAndExit(
+                arguments: CommandLine.arguments,
+                environment: ProcessInfo.processInfo.environment
+            )
+        }
+        #endif
         if LiveSmokeRunner.shouldInterceptLaunch(
             arguments: CommandLine.arguments,
             environment: ProcessInfo.processInfo.environment
