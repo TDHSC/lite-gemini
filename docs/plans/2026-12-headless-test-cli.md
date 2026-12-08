@@ -1,6 +1,6 @@
 # Headless test CLI for Lite Gemini
 
-Status: proposal (2026-12-07). Not started.
+Status: approved (2026-12-07). In progress.
 
 ## Why
 
@@ -331,12 +331,13 @@ demo screenshot script.
   but both clients act on the same server-side account. A test that lists `recent` can see chats
   the owner creates in the meantime, so assertions must use ledger IDs rather than list positions.
 
-## Decisions for the owner
+## Decisions (owner, 2026-12-07)
 
-1. Gating: keep the command channel out of Release builds with `LG_HEADLESS_CLI` (recommended), or
-   ship it like `--live-smoke`.
-2. Saved-chat and public commands: require `--allow-history` and `--allow-public` per run, with
-   cleanup always on (recommended), or allow them by default.
-3. Cloud exports (Docs, Gmail, Colab, Sheets): test only when explicitly asked, since they leave
-   objects the CLI cannot delete (recommended), or include them in regular scenarios.
-4. One-time cleanup of the 2026-12-07 leftovers with `--force-id` once Phase 2 lands: yes or no.
+All four recommendations were accepted:
+
+1. The command channel compiles only with `LG_HEADLESS_CLI`; Release builds from Xcode and
+   `build.yml` do not contain it.
+2. Saved-chat and public commands require `--allow-history` / `--allow-public` per run, and cleanup
+   always runs.
+3. Cloud exports (Docs, Gmail, Colab, Sheets) are tested only on explicit request.
+4. Once Phase 2 lands, `--force-id` is used once to delete the 2026-12-07 test leftovers.
