@@ -254,14 +254,14 @@ enum LiveSmokeRunner {
         case .success(let parsed):
             options = parsed
         case .failure(let error):
-            writeStderr("[LIVE SMOKE] Argument error: \(error.message)")
-            writeStderr(usageText)
+            HeadlessSupport.writeStderr("[LIVE SMOKE] Argument error: \(error.message)")
+            HeadlessSupport.writeStderr(usageText)
             Darwin.fflush(nil)
             Darwin.exit(2)
         }
 
         if options.showHelp {
-            writeStdout(usageText)
+            HeadlessSupport.writeStdout(usageText)
             Darwin.fflush(nil)
             Darwin.exit(0)
         }
@@ -347,13 +347,13 @@ enum LiveSmokeRunner {
             let resolvedAuthUser = options.authUserOverride ?? preferredAuthUser
             self.targetAuthUser = resolvedAuthUser
 
-            let (ephemeralStore, cookieCount) = await LiveSmokeRunner.makeEphemeralDataStoreCloningDefaultCookies()
+            let (ephemeralStore, cookieCount) = await HeadlessSupport.makeEphemeralDataStoreCloningDefaultCookies()
             guard !didFinalize, !Task.isCancelled else { return }
             self.clonedCookieCount = cookieCount
 
             let engine = GeminiSessionEngine(
                 websiteDataStore: ephemeralStore,
-                userAgent: LiveSmokeRunner.resolveReadOnlyUserAgent(),
+                userAgent: HeadlessSupport.resolveReadOnlyUserAgent(),
                 surfaceBackgroundColor: AppDelegate.geminiSurfaceNSColor,
                 defaultTemporaryChat: { false },
                 accountRegistry: nil,
@@ -365,7 +365,7 @@ enum LiveSmokeRunner {
                 initialTemporaryChat: false,
                 attachToTransportEvents: true
             )
-            let hostWindow = LiveSmokeRunner.makeOffscreenHostWindow(for: engine.webView)
+            let hostWindow = HeadlessSupport.makeOffscreenHostWindow(for: engine.webView)
 
             self.engine = engine
             self.store = store
@@ -376,7 +376,7 @@ enum LiveSmokeRunner {
             guard !didFinalize, !Task.isCancelled else { return }
 
             let authLabel = resolvedAuthUser.map(String.init) ?? "default"
-            LiveSmokeRunner.writeStdout(
+            HeadlessSupport.writeStdout(
                 "[LIVE SMOKE] Starting 7-step temporary-chat suite (authUser=\(authLabel), timeout=\(Int(options.timeoutSeconds))s, cookiesCloned=\(cookieCount))"
             )
 
@@ -407,7 +407,7 @@ enum LiveSmokeRunner {
                 do {
                     try await executeStep(step, engine: engine, store: store, targetAuthUser: resolvedAuthUser)
                     guard !didFinalize else { return }
-                    let elapsedMs = LiveSmokeRunner.durationMilliseconds(ContinuousClock.now - stepStart)
+                    let elapsedMs = HeadlessSupport.durationMilliseconds(ContinuousClock.now - stepStart)
                     activeStep = nil
                     let report = StepReport(
                         name: step.rawValue,
@@ -417,12 +417,12 @@ enum LiveSmokeRunner {
                         diagnostics: nil
                     )
                     completedSteps.append(report)
-                    LiveSmokeRunner.writeStdout("[LIVE SMOKE] [PASS] \(step.rawValue) (\(elapsedMs) ms)")
+                    HeadlessSupport.writeStdout("[LIVE SMOKE] [PASS] \(step.rawValue) (\(elapsedMs) ms)")
                 } catch {
                     if didFinalize || (error is CancellationError && Task.isCancelled) {
                         return
                     }
-                    let elapsedMs = LiveSmokeRunner.durationMilliseconds(ContinuousClock.now - stepStart)
+                    let elapsedMs = HeadlessSupport.durationMilliseconds(ContinuousClock.now - stepStart)
                     activeStep = nil
 
                     let rawMessage: String
@@ -434,7 +434,7 @@ enum LiveSmokeRunner {
                         rawMessage = error.localizedDescription
                     }
                     let sanitizedError = SmokeJSON.redactString(rawMessage)
-                    let diagnostics = await captureFailureDiagnostics(engine: engine, store: store)
+                    let diagnostics = await HeadlessSupport.captureFailureDiagnostics(engine: engine, store: store)
                     guard !didFinalize else { return }
 
                     let report = StepReport(
@@ -445,7 +445,7 @@ enum LiveSmokeRunner {
                         diagnostics: diagnostics
                     )
                     completedSteps.append(report)
-                    LiveSmokeRunner.writeStdout("[LIVE SMOKE] [FAIL] \(step.rawValue) (\(elapsedMs) ms) — \(sanitizedError)")
+                    HeadlessSupport.writeStdout("[LIVE SMOKE] [FAIL] \(step.rawValue) (\(elapsedMs) ms) — \(sanitizedError)")
 
                     if step == .bootAndTempChat {
                         bootFailed = true
@@ -473,11 +473,11 @@ enum LiveSmokeRunner {
 
             var diagnostics: [String: SmokeJSON]?
             if let engine, let store {
-                diagnostics = await captureFailureDiagnostics(engine: engine, store: store, timeout: .seconds(3))
+                diagnostics = await HeadlessSupport.captureFailureDiagnostics(engine: engine, store: store, timeout: .seconds(3))
             }
 
             if let active = activeStep {
-                let elapsedMs = LiveSmokeRunner.durationMilliseconds(ContinuousClock.now - active.startedAt)
+                let elapsedMs = HeadlessSupport.durationMilliseconds(ContinuousClock.now - active.startedAt)
                 activeStep = nil
                 completedSteps.append(StepReport(
                     name: active.id.rawValue,
@@ -486,9 +486,9 @@ enum LiveSmokeRunner {
                     error: timeoutMessage,
                     diagnostics: diagnostics
                 ))
-                LiveSmokeRunner.writeStdout("[LIVE SMOKE] [FAIL] \(active.id.rawValue) (\(elapsedMs) ms) — \(timeoutMessage)")
+                HeadlessSupport.writeStdout("[LIVE SMOKE] [FAIL] \(active.id.rawValue) (\(elapsedMs) ms) — \(timeoutMessage)")
             } else {
-                let elapsedMs = LiveSmokeRunner.durationMilliseconds(ContinuousClock.now - suiteStartedAt)
+                let elapsedMs = HeadlessSupport.durationMilliseconds(ContinuousClock.now - suiteStartedAt)
                 let fallbackStep = StepID.allCases.first { step in
                     !completedSteps.contains(where: { $0.name == step.rawValue })
                         && (options.onlySteps?.contains(step) ?? true)
@@ -500,7 +500,7 @@ enum LiveSmokeRunner {
                     error: timeoutMessage,
                     diagnostics: diagnostics
                 ))
-                LiveSmokeRunner.writeStdout("[LIVE SMOKE] [FAIL] \(fallbackStep.rawValue) (\(elapsedMs) ms) — \(timeoutMessage)")
+                HeadlessSupport.writeStdout("[LIVE SMOKE] [FAIL] \(fallbackStep.rawValue) (\(elapsedMs) ms) — \(timeoutMessage)")
             }
 
             let recordedNames = Set(completedSteps.map(\.name))
@@ -520,7 +520,7 @@ enum LiveSmokeRunner {
         }
 
         private func finishTeardownAndExit(exitCode: Int32, timedOut: Bool) async {
-            let totalDurationMs = LiveSmokeRunner.durationMilliseconds(ContinuousClock.now - suiteStartedAt)
+            let totalDurationMs = HeadlessSupport.durationMilliseconds(ContinuousClock.now - suiteStartedAt)
             let passedCount = completedSteps.filter { $0.status == .pass }.count
             let failedCount = completedSteps.filter { $0.status == .fail }.count
             let skippedCount = completedSteps.filter { $0.status == .skip }.count
@@ -537,7 +537,7 @@ enum LiveSmokeRunner {
                 )
             }
 
-            LiveSmokeRunner.writeStdout(
+            HeadlessSupport.writeStdout(
                 "[LIVE SMOKE] Summary: passed=\(passedCount) failed=\(failedCount) skipped=\(skippedCount) totalMs=\(totalDurationMs)"
             )
 
@@ -575,7 +575,7 @@ enum LiveSmokeRunner {
                 diagnostics: nil
             )
             completedSteps.append(report)
-            LiveSmokeRunner.writeStdout("[LIVE SMOKE] [SKIP] \(step.rawValue) (0 ms)")
+            HeadlessSupport.writeStdout("[LIVE SMOKE] [SKIP] \(step.rawValue) (0 ms)")
         }
 
         // MARK: - 7-Step Live Temporary-Chat Suite
@@ -817,38 +817,6 @@ enum LiveSmokeRunner {
 
         // MARK: - Diagnostics & JSON Output
 
-        private func captureFailureDiagnostics(
-            engine: GeminiSessionEngine,
-            store: ChatSessionStore,
-            timeout: Duration = .seconds(5)
-        ) async -> [String: SmokeJSON] {
-            let waiter = BoundedContinuation<SmokeJSON>()
-            let engineDiagnostics = await waiter.wait(
-                timeout: timeout,
-                timeoutValue: .object(["error": .string("captureDiagnostics timed out")])
-            ) { @MainActor in
-                let raw = await engine.captureDiagnostics()
-                return SmokeJSON.fromAny(raw)
-            }
-
-            let storeDiagnostics: [String: SmokeJSON] = [
-                "lastErrorMessage": store.lastErrorMessage.map { .string(SmokeJSON.redactString($0)) } ?? .null,
-                "challengeBannerKind": store.challengeBanner.map { .string($0.kind.rawValue) } ?? .null,
-                "challengeBannerMessage": store.challengeBanner.map { .string(SmokeJSON.redactString($0.message)) } ?? .null,
-                "turnsCount": .int(store.turns.count),
-                "isTemporaryChat": .bool(store.isTemporaryChat),
-                "isStreaming": .bool(store.isStreaming),
-                "draftIsEditing": .bool(store.draft.isEditing),
-                "coalescedFlushCount": .int(store.coalescedFlushCount),
-                "lastTurnAssistantCharCount": store.turns.last.map { .int($0.assistantMarkdown.count) } ?? .null
-            ]
-
-            return [
-                "engine": engineDiagnostics,
-                "store": .object(storeDiagnostics)
-            ]
-        }
-
         private func writeJSONReport(
             to path: String,
             exitCode: Int32,
@@ -879,7 +847,7 @@ enum LiveSmokeRunner {
 
             let foundationObject = report.toFoundationObject()
             guard JSONSerialization.isValidJSONObject(foundationObject) else {
-                LiveSmokeRunner.writeStderr("[LIVE SMOKE] Failed to serialize JSON report (invalid JSON object).")
+                HeadlessSupport.writeStderr("[LIVE SMOKE] Failed to serialize JSON report (invalid JSON object).")
                 return
             }
 
@@ -893,111 +861,9 @@ enum LiveSmokeRunner {
                 try FileManager.default.createDirectory(at: parentURL, withIntermediateDirectories: true)
                 try data.write(to: fileURL, options: .atomic)
             } catch {
-                LiveSmokeRunner.writeStderr("[LIVE SMOKE] Failed to write JSON report to \(path): \(error.localizedDescription)")
+                HeadlessSupport.writeStderr("[LIVE SMOKE] Failed to write JSON report to \(path): \(error.localizedDescription)")
             }
         }
-    }
-
-    // MARK: - Bounded Continuation Helper
-
-    @MainActor
-    private final class BoundedContinuation<Value: Sendable> {
-        private var continuation: CheckedContinuation<Value, Never>?
-        private var workTask: Task<Void, Never>?
-        private var timeoutTask: Task<Void, Never>?
-
-        func wait(
-            timeout: Duration,
-            timeoutValue: Value,
-            operation: @escaping @MainActor () async -> Value
-        ) async -> Value {
-            await withCheckedContinuation { continuation in
-                self.continuation = continuation
-                self.workTask = Task { @MainActor [weak self] in
-                    let value = await operation()
-                    self?.finish(with: value)
-                }
-                self.timeoutTask = Task { @MainActor [weak self] in
-                    do {
-                        try await Task.sleep(for: timeout)
-                    } catch {
-                        return
-                    }
-                    self?.finish(with: timeoutValue)
-                }
-            }
-        }
-
-        private func finish(with value: Value) {
-            guard let continuation else { return }
-            self.continuation = nil
-            workTask?.cancel()
-            workTask = nil
-            timeoutTask?.cancel()
-            timeoutTask = nil
-            continuation.resume(returning: value)
-        }
-    }
-
-    // MARK: - Ephemeral WebKit & Offscreen Host Helpers
-
-    private static func makeEphemeralDataStoreCloningDefaultCookies() async -> (store: WKWebsiteDataStore, clonedCount: Int) {
-        let defaultCookies = await WKWebsiteDataStore.default().httpCookieStore.allCookies()
-        let ephemeralStore = WKWebsiteDataStore.nonPersistent()
-        for cookie in defaultCookies {
-            await ephemeralStore.httpCookieStore.setCookie(cookie)
-        }
-        return (ephemeralStore, defaultCookies.count)
-    }
-
-    private static func makeOffscreenHostWindow(for webView: WKWebView) -> NSWindow {
-        // Mount a 1x1 imperceptible click-through anchor on screen (`alphaValue = 0.01`, matching
-        // `HiddenSessionWebViewHost`'s 1x1 container in Main Window and Quick Mode) so macOS
-        // WindowServer keeps `occlusionState` unoccluded while `webView` retains its 1280x800 frame.
-        let frame = NSRect(x: 2, y: 2, width: 1, height: 1)
-        let window = NSWindow(
-            contentRect: frame,
-            styleMask: [.borderless],
-            backing: .buffered,
-            defer: false
-        )
-        window.isReleasedWhenClosed = false
-        window.alphaValue = 0.01
-        window.level = .floating
-        window.ignoresMouseEvents = true
-        window.hasShadow = false
-        window.isExcludedFromWindowsMenu = true
-        window.collectionBehavior = [.ignoresCycle, .transient, .canJoinAllSpaces]
-        window.isOpaque = false
-        window.backgroundColor = .clear
-
-        let hostingView = NSHostingView(rootView: HiddenSessionWebViewHost(webView: webView))
-        hostingView.frame = NSRect(origin: .zero, size: NSSize(width: 1, height: 1))
-        hostingView.autoresizingMask = [.width, .height]
-        window.contentView = hostingView
-
-        window.orderFrontRegardless()
-        window.layoutIfNeeded()
-        hostingView.layoutSubtreeIfNeeded()
-        return window
-    }
-
-    /// Reads the configured User-Agent strictly read-only without initializing `SettingsManager.shared`
-    /// (whose initializer can perform legacy `UserDefaults` migrations).
-    private static func resolveReadOnlyUserAgent() -> String {
-        let legacyUserAgents: Set<String> = [
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.3 Safari/605.1.15"
-        ]
-        if let stored = UserDefaults.standard.string(forKey: "customUserAgent"),
-           !stored.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-           !legacyUserAgents.contains(stored) {
-            return stored
-        }
-        let shortVersion = Bundle(path: "/Applications/Safari.app")?
-            .infoDictionary?["CFBundleShortVersionString"] as? String
-        let components = shortVersion?.split(separator: ".").prefix(2) ?? []
-        let safariVersion = components.count == 2 ? components.joined(separator: ".") : "26.0"
-        return "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/\(safariVersion) Safari/605.1.15"
     }
 
     // MARK: - Logging & Formatting Helpers
@@ -1018,215 +884,4 @@ enum LiveSmokeRunner {
           \(steps)
         """
     }()
-
-    private nonisolated static func durationMilliseconds(_ duration: Duration) -> Int {
-        let (seconds, attoseconds) = duration.components
-        let millisFromSeconds = seconds * 1_000
-        let millisFromAtto = attoseconds / 1_000_000_000_000_000
-        return max(0, Int(millisFromSeconds + millisFromAtto))
-    }
-
-    private static func writeStdout(_ line: String) {
-        if let data = "\(line)\n".data(using: .utf8) {
-            try? FileHandle.standardOutput.write(contentsOf: data)
-        }
-    }
-
-    private static func writeStderr(_ line: String) {
-        if let data = "\(line)\n".data(using: .utf8) {
-            try? FileHandle.standardError.write(contentsOf: data)
-        }
-    }
-}
-
-// MARK: - SmokeJSON (Sendable Redacting JSON Tree)
-
-/// Strict-concurrency-safe JSON representation that recursively redacts personal identifiers,
-/// emails, cookies, and tokens before writing `--json-out` reports.
-private nonisolated enum SmokeJSON: Sendable {
-    case null
-    case bool(Bool)
-    case int(Int)
-    case double(Double)
-    case string(String)
-    case array([SmokeJSON])
-    case object([String: SmokeJSON])
-
-    private static let boolNumberType: AnyClass = type(of: NSNumber(value: true))
-    private static let maxDepth = 24
-    private static let maxStringLength = 2000
-
-    private static let emailPattern = try! NSRegularExpression(
-        pattern: #"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}"#,
-        options: []
-    )
-
-    private static let sensitiveQueryPattern = try! NSRegularExpression(
-        pattern: #"([?&](?:at|token|xsrf|key|email|sid|auth)=)[^&\s"'<>]+"#,
-        options: [.caseInsensitive]
-    )
-
-    private static let sensitiveExactKeys: Set<String> = [
-        "email",
-        "useremail",
-        "displayname",
-        "shortname",
-        "fullname",
-        "avatarurl",
-        "cookie",
-        "cookies",
-        "xsrf",
-        "xsrftoken",
-        "token",
-        "authorization",
-        "gaiaid",
-        "gaiauserid",
-        "obfuscatedid",
-        "snlm0e",
-        "opep7c",
-        "s06grb",
-        "fdrfje",
-        "userprompt",
-        "assistantmarkdown",
-        "thinkingtext",
-        "prompt",
-        "body"
-    ]
-
-    private static let sensitiveKeySubstrings: [String] = [
-        "email",
-        "cookie",
-        "xsrf",
-        "authorization",
-        "password",
-        "secret",
-        "displayname"
-    ]
-
-    static func fromAny(_ raw: Any, depth: Int = 0) -> SmokeJSON {
-        guard depth <= maxDepth else {
-            return .string("[MAX_DEPTH]")
-        }
-        let mirror = Mirror(reflecting: raw)
-        if mirror.displayStyle == .optional {
-            guard let child = mirror.children.first else {
-                return .null
-            }
-            return fromAny(child.value, depth: depth + 1)
-        }
-        if raw is NSNull {
-            return .null
-        }
-        if let string = raw as? String {
-            return .string(redactString(string))
-        }
-        if let url = raw as? URL {
-            return .string(redactString(url.absoluteString))
-        }
-        if let date = raw as? Date {
-            return .string(date.formatted(.iso8601))
-        }
-        if let number = raw as? NSNumber {
-            if type(of: number) == boolNumberType {
-                return .bool(number.boolValue)
-            }
-            let typeChar = UInt8(bitPattern: number.objCType.pointee)
-            if typeChar == UInt8(ascii: "f") || typeChar == UInt8(ascii: "d") {
-                let value = number.doubleValue
-                guard value.isFinite else {
-                    return .null
-                }
-                if value.rounded(.towardZero) == value, let exactInt = Int(exactly: value) {
-                    return .int(exactInt)
-                }
-                return .double(value)
-            }
-            if let exactInt = Int(exactly: number.int64Value) {
-                return .int(exactInt)
-            }
-            let fallback = number.doubleValue
-            return fallback.isFinite ? .double(fallback) : .null
-        }
-        if let array = raw as? [Any] {
-            return .array(array.map { fromAny($0, depth: depth + 1) })
-        }
-        if let dict = raw as? [String: Any] {
-            var sanitized: [String: SmokeJSON] = [:]
-            sanitized.reserveCapacity(dict.count)
-            for (key, value) in dict {
-                if shouldRedactKey(key, value: value) {
-                    sanitized[key] = .string("[REDACTED]")
-                } else {
-                    sanitized[key] = fromAny(value, depth: depth + 1)
-                }
-            }
-            return .object(sanitized)
-        }
-        return .string(redactString(String(describing: raw)))
-    }
-
-    static func redactString(_ raw: String) -> String {
-        var result = raw
-        let emailRange = NSRange(result.startIndex..<result.endIndex, in: result)
-        result = emailPattern.stringByReplacingMatches(
-            in: result,
-            options: [],
-            range: emailRange,
-            withTemplate: "[REDACTED_EMAIL]"
-        )
-        let queryRange = NSRange(result.startIndex..<result.endIndex, in: result)
-        result = sensitiveQueryPattern.stringByReplacingMatches(
-            in: result,
-            options: [],
-            range: queryRange,
-            withTemplate: "$1[REDACTED]"
-        )
-        if result.count > maxStringLength {
-            result = String(result.prefix(maxStringLength)) + "…[truncated]"
-        }
-        return result
-    }
-
-    func toFoundationObject() -> Any {
-        switch self {
-        case .null:
-            return NSNull()
-        case .bool(let value):
-            return value
-        case .int(let value):
-            return value
-        case .double(let value):
-            return value.isFinite ? value : NSNull()
-        case .string(let value):
-            return value
-        case .array(let items):
-            return items.map { $0.toFoundationObject() }
-        case .object(let map):
-            var result: [String: Any] = [:]
-            result.reserveCapacity(map.count)
-            for (key, value) in map {
-                result[key] = value.toFoundationObject()
-            }
-            return result
-        }
-    }
-
-    private static func shouldRedactKey(_ key: String, value: Any) -> Bool {
-        let lower = key.lowercased()
-        if sensitiveExactKeys.contains(lower) {
-            return true
-        }
-        guard sensitiveKeySubstrings.contains(where: { lower.contains($0) }) else {
-            return false
-        }
-        if let number = value as? NSNumber {
-            if type(of: number) == boolNumberType {
-                return false
-            }
-            if lower.hasSuffix("count") || lower.hasPrefix("has") || lower.hasPrefix("is") {
-                return false
-            }
-        }
-        return true
-    }
 }
