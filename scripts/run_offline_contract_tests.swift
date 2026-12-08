@@ -600,6 +600,26 @@ struct OfflineContractTestRunner {
             }
             try expect(caught1218, "Error 1218 must throw .targetNotPersisted")
 
+            // 2b. Transient share errors (turn not persisted yet) are retried; everything else is not
+            try expect(GeminiGraphQLClient.isTransientShareError(.targetNotPersisted), "1218 is transient")
+            try expect(
+                GeminiGraphQLClient.isTransientShareError(.graphQLError(code: nil, message: "Internal error encountered.")),
+                "Internal error encountered is transient"
+            )
+            try expect(
+                GeminiGraphQLClient.isTransientShareError(.graphQLError(code: nil, message: "Requested entity was not found.")),
+                "Requested entity was not found is transient"
+            )
+            try expect(
+                !GeminiGraphQLClient.isTransientShareError(.graphQLError(code: nil, message: "Resource has been exhausted (e.g. check quota).")),
+                "Quota errors are not retried"
+            )
+            try expect(
+                !GeminiGraphQLClient.isTransientShareError(.graphQLError(code: 3, message: "Request contains an invalid argument.")),
+                "Invalid argument is not retried"
+            )
+            try expect(!GeminiGraphQLClient.isTransientShareError(.authenticationUnavailable), "Auth errors are not retried")
+
             // 3. exportMessage host allowlist validation + Gmail draft synthesis
             let docsOK = GeminiGraphQLClient.parseResponse(
                 .object([

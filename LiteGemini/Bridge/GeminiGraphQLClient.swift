@@ -492,6 +492,22 @@ struct GeminiGraphQLClient {
             ?? branch["conversationId"]?.nonEmptyStringValue
     }
 
+    /// `true` for the errors the share mutation returns while the server has not yet persisted a
+    /// just-finished turn: `1218` (`.targetNotPersisted`), and the code-less gRPC statuses "Internal
+    /// error encountered" and "Requested entity was not found." Quota ("Resource has been
+    /// exhausted"), invalid-argument and auth errors are not transient and never match.
+    nonisolated static func isTransientShareError(_ error: GeminiTransportActionError) -> Bool {
+        switch error {
+        case .targetNotPersisted:
+            return true
+        case .graphQLError(_, let message):
+            let lower = message.lowercased()
+            return lower.contains("internal error encountered") || lower.contains("requested entity was not found")
+        default:
+            return false
+        }
+    }
+
     /// Decodes `ShareLinkResult` from `useCreatePublicShareLinkMutation`, surfacing `1218` as `.targetNotPersisted`.
     nonisolated static func decodeShareLinkResult(from response: GeminiGraphQLResponse) throws -> ShareLinkResult {
         if response.hasErrorCode(GeminiBridgeSelectors.GraphQLGateway.shareTargetNotPersistedErrorCode) {

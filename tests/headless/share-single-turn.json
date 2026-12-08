@@ -1,5 +1,5 @@
 {
-  "name": "share a single turn returns an https link (guards d7de3d4: share variables shape; a73ac7e: GraphQL over Boq HTTP)",
+  "name": "share a single turn returns an https link (guards d7de3d4: share variables shape; a73ac7e: GraphQL over Boq HTTP; sharing right after a reply)",
   "transport": "live",
   "requires": [
     "--allow-history",
@@ -41,8 +41,7 @@
         "scope": "turn",
         "turn": "last"
       },
-      "name": "share (turn) after the first reply settled",
-      "delayMs": 8000,
+      "name": "share (turn) immediately after the reply finishes (the driver retries the not-persisted-yet errors)",
       "expect": {
         "ok": true,
         "result.scope": "turn",

@@ -30,8 +30,14 @@ final class GeminiActionDriver {
     /// Brief wait window after clicking Regenerate to detect an optional `.cdk-overlay-container` menu
     static let defaultRegenerateMenuWait: Duration = .milliseconds(250)
 
-    /// Automatic retry delay when `useCreatePublicShareLinkMutation` returns transient error `1218`
-    static let defaultShareRetryDelay: Duration = .milliseconds(2000)
+    /// Backoff before each retry of `useCreatePublicShareLinkMutation` while the server has not yet
+    /// persisted the just-finished turn (about 9.5 s in total, then the error surfaces). A reply that
+    /// has just finished can be shared only after the backend has stored it; before that the mutation
+    /// fails with `1218`, "Internal error encountered" or "Requested entity was not found." (observed
+    /// 2026-12-08: gone within about a second in most runs, rarely later).
+    static let defaultShareRetrySchedule: [Duration] = [
+        .milliseconds(1500), .milliseconds(3000), .milliseconds(5000)
+    ]
 
     private static let logger = Logger(subsystem: "io.github.tdhsc.LiteGemini", category: "GeminiBridge")
 
@@ -42,7 +48,7 @@ final class GeminiActionDriver {
     let pollInterval: Duration
     let maxAttachmentBytes: Int
     let regenerateMenuWait: Duration
-    let shareRetryDelay: Duration
+    let shareRetrySchedule: [Duration]
     let graphQLClient: GeminiGraphQLClient
 
     // MARK: - Initialization
@@ -53,7 +59,7 @@ final class GeminiActionDriver {
         pollInterval: Duration = GeminiActionDriver.defaultPollInterval,
         maxAttachmentBytes: Int = GeminiActionDriver.defaultMaxAttachmentBytes,
         regenerateMenuWait: Duration = GeminiActionDriver.defaultRegenerateMenuWait,
-        shareRetryDelay: Duration = GeminiActionDriver.defaultShareRetryDelay,
+        shareRetrySchedule: [Duration] = GeminiActionDriver.defaultShareRetrySchedule,
         graphQLClient: GeminiGraphQLClient? = nil
     ) {
         self.timeout = timeout
@@ -61,7 +67,7 @@ final class GeminiActionDriver {
         self.pollInterval = pollInterval
         self.maxAttachmentBytes = maxAttachmentBytes
         self.regenerateMenuWait = regenerateMenuWait
-        self.shareRetryDelay = shareRetryDelay
+        self.shareRetrySchedule = shareRetrySchedule
         self.graphQLClient = graphQLClient ?? GeminiGraphQLClient(timeout: timeout)
     }
 
@@ -859,9 +865,11 @@ final class GeminiActionDriver {
 
     /// Creates a public `gemini.google.com/share/<id>` link via `useCreatePublicShareLinkMutation`.
     ///
-    /// Automatically retries once after `shareRetryDelay` (`2000ms`) on transient `BardErrorInfo`
-    /// error `1218` (`SHARE_ERROR_TARGET_NOT_PERSISTED`), and falls back to the DOM share dialog
-    /// if the GraphQL transport itself is unreachable.
+    /// Retries with bounded backoff (`shareRetrySchedule`) only on the transient "turn not persisted
+    /// yet" errors (`1218` `SHARE_ERROR_TARGET_NOT_PERSISTED`, "Internal error encountered",
+    /// "Requested entity was not found."; see `GeminiGraphQLClient.isTransientShareError`). Every
+    /// other error (invalid argument, quota, auth) surfaces at once. Falls back to the DOM share
+    /// dialog if the GraphQL transport itself is unreachable.
     func createPublicShareLink(
         conversationId: String,
         scope: ShareLinkScope,
@@ -919,20 +927,26 @@ final class GeminiActionDriver {
             return try GeminiGraphQLClient.decodeShareLinkResult(from: response)
         }
 
-        do {
-            return try await runMutation()
-        } catch GeminiTransportActionError.targetNotPersisted {
-            Self.logger.notice("createPublicShareLink: received error 1218 (target not persisted); retrying once after 2000ms")
-            try await Task.sleep(for: shareRetryDelay)
-            return try await runMutation()
-        } catch let error as GeminiTransportActionError {
-            if case .fallbackUnavailable = error,
-               scope == .entireConversation,
-               let fallback = await attemptDOMShareLinkFallback(in: webView) {
-                Self.logger.notice("createPublicShareLink: succeeded via DOM share dialog fallback")
-                return fallback
+        var attempt = 0
+        while true {
+            do {
+                return try await runMutation()
+            } catch let error as GeminiTransportActionError {
+                if GeminiGraphQLClient.isTransientShareError(error), attempt < shareRetrySchedule.count {
+                    let delay = shareRetrySchedule[attempt]
+                    attempt += 1
+                    Self.logger.notice("createPublicShareLink: turn not persisted yet; retry \(attempt, privacy: .public)/\(self.shareRetrySchedule.count, privacy: .public) after \(delay.components.seconds, privacy: .public)s+")
+                    try await Task.sleep(for: delay)
+                    continue
+                }
+                if case .fallbackUnavailable = error,
+                   scope == .entireConversation,
+                   let fallback = await attemptDOMShareLinkFallback(in: webView) {
+                    Self.logger.notice("createPublicShareLink: succeeded via DOM share dialog fallback")
+                    return fallback
+                }
+                throw error
             }
-            throw error
         }
     }
 

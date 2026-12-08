@@ -1,5 +1,5 @@
 {
-  "name": "share the entire chat returns an https link (guards d7de3d4 and a73ac7e)",
+  "name": "share the entire chat returns an https link (guards d7de3d4, a73ac7e, and sharing right after a reply)",
   "transport": "live",
   "requires": [
     "--allow-history",
@@ -40,8 +40,7 @@
       "args": {
         "scope": "chat"
       },
-      "name": "share (chat) after the first reply settled",
-      "delayMs": 8000,
+      "name": "share (chat) immediately after the reply finishes (the driver retries the not-persisted-yet errors)",
       "expect": {
         "ok": true,
         "result.scope": "chat",
