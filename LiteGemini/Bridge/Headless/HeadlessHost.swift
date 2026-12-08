@@ -215,6 +215,15 @@ final class HeadlessHost {
         var result: SmokeJSON?
         var failure: HeadlessError?
         do {
+            // A one-shot `-c` run is a session with one command, so there is no earlier `boot`.
+            // Boot implicitly (temporary chat, default account) for commands that need a booted world.
+            if options.oneShotCommand != nil, !dispatcher.isBooted,
+               !["boot", "state", "wait", "diagnose", "models"].contains(request.cmd) {
+                HeadlessSupport.writeStderr("[HEADLESS] one-shot: running an implicit boot (temporary chat) first.")
+                _ = try await dispatcher.execute(
+                    HeadlessRequest(id: .string("implicit-boot"), cmd: "boot", args: HeadlessArgs())
+                )
+            }
             result = try await dispatcher.execute(request)
         } catch let error as HeadlessError {
             failure = error

@@ -337,14 +337,22 @@ final class HeadlessCommandDispatcher {
     private func recent(_ args: HeadlessArgs) async throws -> SmokeJSON {
         try requireBooted()
         let limit = try args.int("limit") ?? 20
+        let wasTemporary = session.isTemporaryChat
         session.lastErrorMessage = nil
         await workspace.refreshRecentConversations()
         try throwIfSurfacedError()
         let items = workspace.recentConversations
-        return .object([
+        var result: [String: SmokeJSON] = [
             "count": .int(items.count),
             "items": .array(items.prefix(max(0, limit)).map(projector.projectSummary))
-        ])
+        ]
+        if wasTemporary {
+            // The engine refreshes the recent list by reloading the page, which ends a temporary chat
+            // in the page; the store flag follows a moment later (observed 2026-12-07). Check `state`
+            // afterwards, and run `recent` before the chat you want to keep temporary.
+            result["note"] = .string("recent reloads the page; temporary mode may drop shortly after this returns.")
+        }
+        return .object(result)
     }
 
     private func open(_ args: HeadlessArgs) async throws -> SmokeJSON {

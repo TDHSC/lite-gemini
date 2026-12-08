@@ -164,7 +164,9 @@ nonisolated struct HeadlessOptions: Equatable, Sendable {
       edit {text?, wait, timeoutMs}      Edit the last prompt (omit text to resubmit unchanged)
       edit_cancel                        Cancel the pending edit
       stop                               Stop the active generation
-      recent {limit?}                    Refresh and list recent conversations
+      recent {limit?}                    Refresh and list recent conversations. The refresh reloads
+                                         the page, which ends temporary mode in a live temporary chat;
+                                         run it before the chat you want to keep temporary.
       open {conversationId}              Open a conversation
       search {query, limit?}             Local + cloud hybrid search
       wait {until, timeoutMs}            Poll until every dotted-path predicate on state holds

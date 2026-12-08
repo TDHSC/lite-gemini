@@ -100,7 +100,10 @@ for pair in pairs:
     elif value.lstrip("-").isdigit():
         args[key] = int(value)
     elif value[:1] in ("{", "["):
-        args[key] = json.loads(value)
+        try:
+            args[key] = json.loads(value)
+        except ValueError:
+            args[key] = value  # for example "[lg-test] hello" is plain text, not JSON
     else:
         args[key] = value
 print(json.dumps({"id": "1", "cmd": cmd, "args": args}, separators=(",", ":")))
