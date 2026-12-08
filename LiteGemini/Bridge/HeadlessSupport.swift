@@ -6,10 +6,10 @@ import WebKit
 
 // MARK: - HeadlessSupport
 
-/// Helpers shared by `LiveSmokeRunner` and the headless test CLI (`LG_HEADLESS_CLI`): both run the
+/// Helpers for the headless test CLI (`LG_HEADLESS_CLI`, including the `--live-smoke` alias): it runs the
 /// real Gemini session engine without activating any window, touching the owner's `UserDefaults`,
-/// or writing to the conversation cache. This file is compiled in every build because
-/// `LiveSmokeRunner` ships in Release builds too.
+/// or writing to the conversation cache. The file itself compiles in every build (`SmokeJSON` and
+/// `BoundedContinuation` are plain value helpers); nothing here starts the CLI.
 @MainActor
 enum HeadlessSupport {
 

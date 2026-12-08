@@ -259,6 +259,8 @@ final class InterfaceModeHandoffCoordinator: ObservableObject {
 enum LiteGeminiMain {
     static func main() {
         #if LG_HEADLESS_CLI
+        // Test-only entry points. They compile only with -D LG_HEADLESS_CLI (scripts/lg-headless.sh,
+        // the Debug CI job), so shipped builds contain neither switch.
         if HeadlessCLI.shouldInterceptLaunch(
             arguments: CommandLine.arguments,
             environment: ProcessInfo.processInfo.environment
@@ -268,7 +270,6 @@ enum LiteGeminiMain {
                 environment: ProcessInfo.processInfo.environment
             )
         }
-        #endif
         if LiveSmokeRunner.shouldInterceptLaunch(
             arguments: CommandLine.arguments,
             environment: ProcessInfo.processInfo.environment
@@ -277,9 +278,9 @@ enum LiteGeminiMain {
                 arguments: CommandLine.arguments,
                 environment: ProcessInfo.processInfo.environment
             )
-        } else {
-            LiteGeminiApp.main()
         }
+        #endif
+        LiteGeminiApp.main()
     }
 }
 
