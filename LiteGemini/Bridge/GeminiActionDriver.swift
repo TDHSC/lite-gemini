@@ -873,32 +873,39 @@ final class GeminiActionDriver {
             throw GeminiTransportActionError.invalidArguments("Cannot share a conversation without an ID.")
         }
 
-        let target: Any
-        let fallbackDraftId: String?
-        switch scope {
-        case .entireConversation:
-            target = NSNull()
-            fallbackDraftId = nil
-        case .singleTurn(let requestId, let responseId):
-            let trimmedRequest = requestId.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmedRequest.isEmpty else {
-                throw GeminiTransportActionError.invalidArguments("Single-turn share requires a request ID.")
+        func trimmedNonEmpty(_ value: String?) -> String? {
+            guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+                return nil
             }
-            target = ["requestId": trimmedRequest]
-            fallbackDraftId = responseId
+            return trimmed
         }
 
-        let resolvedDraftId = [selectedDraftId, fallbackDraftId]
-            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .first(where: { !$0.isEmpty })
-
-        let variables: [String: Any] = [
+        // Mirrors the web client's response action bar: every share names `PUBLIC_LINK` as its
+        // destination, and the server rejects a bare `target: {requestId}` (or a null destination)
+        // with "Request contains an invalid argument."
+        var variables: [String: Any] = [
             "conversationId": GeminiGraphQLClient.canonicalConversationId(trimmedConversationId),
-            "target": target,
-            "lastTurnSelectedDraftId": resolvedDraftId ?? NSNull(),
-            "shareDestination": NSNull(),
-            "landingPageMetadata": NSNull()
+            "shareDestination": "PUBLIC_LINK"
         ]
+        switch scope {
+        case .entireConversation:
+            if let draftId = trimmedNonEmpty(selectedDraftId) {
+                variables["lastTurnSelectedDraftId"] = draftId
+            }
+            variables["landingPageMetadata"] = ["isFullConversation": true]
+        case .singleTurn(let requestId, let responseId):
+            guard let trimmedRequest = trimmedNonEmpty(requestId) else {
+                throw GeminiTransportActionError.invalidArguments("Single-turn share requires a request ID.")
+            }
+            guard let trimmedResponse = trimmedNonEmpty(responseId) ?? trimmedNonEmpty(selectedDraftId) else {
+                throw GeminiTransportActionError.invalidArguments("Single-turn share requires a response ID.")
+            }
+            variables["target"] = [
+                "singleResponse": [
+                    "response": ["requestId": trimmedRequest, "responseId": trimmedResponse]
+                ]
+            ]
+        }
 
         typealias Gateway = GeminiBridgeSelectors.GraphQLGateway
 
