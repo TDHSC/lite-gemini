@@ -1,0 +1,31 @@
+{
+  "name": "demo transport smoke: the CLI plumbing works offline (boot, send, regenerate, edit, search, share, branch, guards, cleanup)",
+  "transport": "demo",
+  "requires": ["--allow-history", "--allow-public"],
+  "steps": [
+    {"cmd": "boot", "expect": {"ok": true, "result.transport": "demo", "result.temporary": true, "state.authState": "signedIn"}},
+    {"cmd": "send", "args": {"text": "[lg-test] Reply with ONLY the word PINEAPPLE."},
+     "expect": {"result.deltaFlushes": {"gte": 1}, "state.turnCount": 1, "state.isTemporaryChat": true, "state.lastErrorMessage": null}},
+    {"cmd": "regenerate", "expect": {"result.deltaFlushes": {"gte": 1}, "state.turnCount": 1}},
+    {"cmd": "edit_begin", "expect": {"state.isEditing": true}},
+    {"cmd": "edit_cancel", "expect": {"result.wasEditing": true, "state.isEditing": false}},
+    {"cmd": "edit", "args": {"text": "[lg-test] Reply with ONLY the digits 42."},
+     "expect": {"state.turnCount": 1, "state.isEditing": false}},
+    {"cmd": "inspect_turn", "args": {"promptEquals": "[lg-test] Reply with ONLY the digits 42."},
+     "expect": {"result.promptEquals": true, "result.replyChars": {"gte": 1}}},
+    {"cmd": "search", "args": {"query": "a"},
+     "expect": {"result.count": {"gte": 1}, "result.items.0.conversationId": {"exists": true}}},
+    {"cmd": "new_chat", "args": {"temporary": false}, "expect": {"state.isTemporaryChat": false}},
+    {"cmd": "send", "args": {"text": "[lg-test] Reply with ONLY the word KIWI."},
+     "expect": {"state.isTemporaryChat": false, "state.conversationId": {"matches": "^c_"},
+                "state.ui.serverTurnActions": true, "state.ui.turns.0.shareThisTurn": true, "state.ui.turns.0.branch": true}},
+    {"cmd": "share", "args": {"scope": "turn", "turn": "last"}, "expect": {"result.url": {"matches": "^https://"}}},
+    {"cmd": "share", "args": {"scope": "chat"}, "expect": {"result.url": {"matches": "^https://"}}},
+    {"cmd": "branch", "expect": {"result.conversationId": {"matches": "^c_"}, "result.sourceConversationId": {"matches": "^c_"}}},
+    {"cmd": "wire_dump", "args": {"on": true}, "expect": {"result.enabled": true}},
+    {"cmd": "wire_dump", "args": {"on": false}, "expect": {"result.enabled": false, "result.frameCount": {"gte": 0}}},
+    {"cmd": "js", "args": {"expr": "1"}, "expectError": {"kind": "side_effect_not_allowed"}},
+    {"cmd": "delete_conversation", "args": {"conversationId": "c_not_created_by_this_run"}, "expectError": {"kind": "not_in_ledger"}},
+    {"cmd": "cleanup", "expect": {"result.deleted.0": {"exists": true}, "result.failed.0": {"exists": false}}}
+  ]
+}

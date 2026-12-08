@@ -1,0 +1,247 @@
+{
+  "name": "temporary chat suite: boot, send + post-final settle, regenerate twice, edit cancel + unchanged auto-regenerate, modified edit, post-edit regenerate (port of the old --live-smoke steps)",
+  "transport": "live",
+  "steps": [
+    {
+      "cmd": "boot",
+      "args": {
+        "temporary": true
+      },
+      "expect": {
+        "state.lastErrorMessage": null,
+        "state.challengeBanner": null,
+        "ok": true,
+        "result.temporary": true,
+        "result.domTemporaryChat": true,
+        "state.isTemporaryChat": true
+      },
+      "group": "boot_and_temp_chat"
+    },
+    {
+      "cmd": "send",
+      "args": {
+        "text": "[lg-test] Reply with ONLY the word PINEAPPLE."
+      },
+      "expect": {
+        "state.lastErrorMessage": null,
+        "state.challengeBanner": null,
+        "result.deltaFlushes": {
+          "gte": 1
+        },
+        "result.turn.markdownChars": {
+          "gte": 1
+        },
+        "state.turnCount": 1,
+        "state.isTemporaryChat": true
+      },
+      "group": "send_and_post_final_settle"
+    },
+    {
+      "cmd": "state",
+      "name": "post_final_settle (600 ms later)",
+      "delayMs": 600,
+      "expect": {
+        "state.lastErrorMessage": null,
+        "state.challengeBanner": null,
+        "state.turnCount": 1,
+        "state.turns.0.markdownChars": {
+          "gte": 1
+        },
+        "state.isTemporaryChat": true
+      },
+      "group": "send_and_post_final_settle"
+    },
+    {
+      "cmd": "regenerate",
+      "expect": {
+        "state.lastErrorMessage": null,
+        "state.challengeBanner": null,
+        "result.deltaFlushes": {
+          "gte": 1
+        },
+        "result.turn.markdownChars": {
+          "gte": 1
+        },
+        "state.turnCount": 1
+      },
+      "group": "regenerate_first"
+    },
+    {
+      "cmd": "state",
+      "name": "settle (400 ms later)",
+      "delayMs": 400,
+      "expect": {
+        "state.lastErrorMessage": null,
+        "state.challengeBanner": null,
+        "state.turnCount": 1,
+        "state.turns.0.markdownChars": {
+          "gte": 1
+        }
+      },
+      "group": "regenerate_first"
+    },
+    {
+      "cmd": "regenerate",
+      "expect": {
+        "state.lastErrorMessage": null,
+        "state.challengeBanner": null,
+        "result.deltaFlushes": {
+          "gte": 1
+        },
+        "result.turn.markdownChars": {
+          "gte": 1
+        },
+        "state.turnCount": 1
+      },
+      "group": "regenerate_second_consecutive"
+    },
+    {
+      "cmd": "state",
+      "name": "settle (400 ms later)",
+      "delayMs": 400,
+      "expect": {
+        "state.lastErrorMessage": null,
+        "state.challengeBanner": null,
+        "state.turnCount": 1,
+        "state.turns.0.markdownChars": {
+          "gte": 1
+        }
+      },
+      "group": "regenerate_second_consecutive"
+    },
+    {
+      "cmd": "edit_begin",
+      "expect": {
+        "state.isEditing": true
+      },
+      "group": "edit_cancel_and_unchanged_auto_regenerate"
+    },
+    {
+      "cmd": "edit_cancel",
+      "expect": {
+        "result.wasEditing": true,
+        "state.isEditing": false
+      },
+      "group": "edit_cancel_and_unchanged_auto_regenerate"
+    },
+    {
+      "cmd": "edit_begin",
+      "expect": {
+        "state.isEditing": true
+      },
+      "group": "edit_cancel_and_unchanged_auto_regenerate"
+    },
+    {
+      "cmd": "edit",
+      "name": "edit (unchanged text, auto-regenerate)",
+      "expect": {
+        "state.lastErrorMessage": null,
+        "state.challengeBanner": null,
+        "result.deltaFlushes": {
+          "gte": 1
+        },
+        "state.isEditing": false,
+        "state.turnCount": 1
+      },
+      "group": "edit_cancel_and_unchanged_auto_regenerate"
+    },
+    {
+      "cmd": "state",
+      "name": "settle (400 ms later)",
+      "delayMs": 400,
+      "expect": {
+        "state.lastErrorMessage": null,
+        "state.challengeBanner": null,
+        "state.isEditing": false,
+        "state.turnCount": 1,
+        "state.turns.0.markdownChars": {
+          "gte": 1
+        }
+      },
+      "group": "edit_cancel_and_unchanged_auto_regenerate"
+    },
+    {
+      "cmd": "edit",
+      "args": {
+        "text": "[lg-test] Reply with ONLY the digits 42."
+      },
+      "name": "edit (modified prompt)",
+      "expect": {
+        "state.lastErrorMessage": null,
+        "state.challengeBanner": null,
+        "result.deltaFlushes": {
+          "gte": 1
+        },
+        "state.isEditing": false,
+        "state.turnCount": 1
+      },
+      "group": "edit_modified_prompt"
+    },
+    {
+      "cmd": "state",
+      "name": "settle (400 ms later)",
+      "delayMs": 400,
+      "expect": {
+        "state.lastErrorMessage": null,
+        "state.challengeBanner": null,
+        "state.isEditing": false,
+        "state.turnCount": 1
+      },
+      "group": "edit_modified_prompt"
+    },
+    {
+      "cmd": "inspect_turn",
+      "args": {
+        "turn": "0",
+        "promptEquals": "[lg-test] Reply with ONLY the digits 42.",
+        "replyContains": "42"
+      },
+      "expect": {
+        "result.promptEquals": true,
+        "result.replyContains": true
+      },
+      "group": "edit_modified_prompt"
+    },
+    {
+      "cmd": "regenerate",
+      "expect": {
+        "state.lastErrorMessage": null,
+        "state.challengeBanner": null,
+        "result.deltaFlushes": {
+          "gte": 1
+        },
+        "state.turnCount": 1
+      },
+      "group": "post_edit_regenerate"
+    },
+    {
+      "cmd": "state",
+      "name": "settle (400 ms later)",
+      "delayMs": 400,
+      "expect": {
+        "state.lastErrorMessage": null,
+        "state.challengeBanner": null,
+        "state.isEditing": false,
+        "state.turnCount": 1,
+        "state.turns.0.markdownChars": {
+          "gte": 1
+        }
+      },
+      "group": "post_edit_regenerate"
+    },
+    {
+      "cmd": "js",
+      "args": {
+        "expr": "Boolean(document.querySelector('user-query .query-content.edit-mode'))"
+      },
+      "name": "no leftover inline edit-mode in the page",
+      "requires": [
+        "--allow-js"
+      ],
+      "expect": {
+        "result.value": false
+      },
+      "group": "post_edit_regenerate"
+    }
+  ]
+}
