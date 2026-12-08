@@ -43,6 +43,7 @@ def build_synthetic_passing_corpus(contract: agc.SourceContract) -> dict[str, An
         "cfb2h": contract.verified_build_label,
         "FdrFJe": "-123456789",
         "Im6cmf": "/_/BardChatUi",
+        "eptZe": "/_/BardChatUi/",
         "GK6dn": "https://geminiweb-pa.clients6.google.com",
         "d2zJAe": "AIzaSySyntheticTestKey",
         "h1eoVe": "https://push.clients6.google.com/upload/",
@@ -64,7 +65,8 @@ def build_synthetic_passing_corpus(contract: agc.SourceContract) -> dict[str, An
         '"/v1/processSession","/$rpc/assistant.lamda.bard.GeminiWebService/ProcessSession",'
         '"/v1/conversations:streamGenerate","/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate",'
         '"/_/BardChatUi/data/batchexecute","/upload/",'
-        '"/$rpc/gdm.geminiapp.hydrofoil.omakase.OmakaseGateway/ExecuteGraphqlHttp","/_/BardChatUi/graphql"];',
+        '"/$rpc/gdm.geminiapp.hydrofoil.omakase.OmakaseGateway/ExecuteGraphqlHttp","/_/BardChatUi/graphql",'
+        '"/schemas/GEMINI_WEB_GRAPHQL/executeQuery","/xsrfToken"];',
     ]
 
     # Add gRPC descriptors for every BatchExecuteRPC + GetArtifactVersion

@@ -55,8 +55,9 @@ nonisolated struct GeminiGraphQLResponse: Equatable, Sendable {
 ///
 /// Computes `SAPISIDHASH` in-page using `crypto.subtle.digest("SHA-1", ...)` from `SAPISID` /
 /// `__Secure-1PAPISID`, forwards `WIZ_global_data` headers (`X-Goog-Api-Key`, `X-Goog-AuthUser`,
-/// `X-Server-Token`, `Accept-Language`), falls back cleanly to same-origin `/_/BardChatUi/graphql`,
-/// and dynamically discovers unhardcoded `persistedQueryId` tokens from loaded Islands bundles.
+/// `X-Server-Token`, `Accept-Language`) when the account is on Oxygen (`oxygenGraphqlUrl` set), otherwise
+/// uses the same-origin Boq transport (`<account prefix>/_/BardChatUi/graphql`, XSRF token + `executeQuery`)
+/// like the web client, and dynamically discovers unhardcoded `persistedQueryId` tokens from loaded Islands bundles.
 @MainActor
 struct GeminiGraphQLClient {
 
@@ -174,11 +175,15 @@ struct GeminiGraphQLClient {
                     "variablesJson": variablesJson,
                     "executePath": Gateway.executePath,
                     "fallbackPath": Gateway.sameOriginFallbackPath,
+                    "boqExecuteSuffix": Gateway.sameOriginExecuteSuffix,
+                    "boqXsrfSuffix": Gateway.sameOriginXsrfSuffix,
                     "defaultOrigin": Gateway.defaultOrigin,
                     "defaultApiOrigin": Gateway.defaultApiOrigin,
                     "timeoutMs": timeoutMs,
                     "wizKeys": [
                         "apiHost": WizKeys.apiHost,
+                        "oxygenGraphqlUrl": WizKeys.oxygenGraphqlUrl,
+                        "rpcPathPrefix": WizKeys.rpcPathPrefix,
                         "apiKey": WizKeys.apiKey,
                         "authUserIndex": WizKeys.authUserIndex,
                         "serverToken": WizKeys.serverToken,
@@ -369,6 +374,21 @@ struct GeminiGraphQLClient {
     /// Parses an Omakase GraphQL JSON root (or wrapped `responseJson` / `graphqlResponse` / gRPC
     /// `error` object) into a `GeminiGraphQLResponse` with extracted `BardErrorInfo` codes.
     nonisolated static func parseResponse(_ root: JSONValue, httpStatus: Int = 200) -> GeminiGraphQLResponse {
+        // Boq `executeQuery` streams a JSON array of execution results (one for plain operations, more
+        // for incremental delivery). Decode the first result carrying `data` and keep every error.
+        if let items = root.arrayValue {
+            let results = items.filter { $0.objectValue != nil }
+            guard let primary = results.first(where: { !($0["data"]?.isNull ?? true) }) ?? results.first else {
+                return GeminiGraphQLResponse(httpStatus: httpStatus, data: nil, errors: [], rawJSON: root)
+            }
+            let parsed = parseResponse(primary, httpStatus: httpStatus)
+            var errors = parsed.errors
+            for result in results where result != primary {
+                errors.append(contentsOf: (result["errors"]?.arrayValue ?? []).map(parseGraphQLErrorEntry))
+            }
+            return GeminiGraphQLResponse(httpStatus: httpStatus, data: parsed.data, errors: errors, rawJSON: root)
+        }
+
         let unwrapped: JSONValue
         if let responseJsonString = root["responseJson"]?.nonEmptyStringValue,
            let decoded = JSONValue.parse(GeminiWireFraming.stripXSSIPrefix(responseJsonString)) {
@@ -800,10 +820,29 @@ struct GeminiGraphQLClient {
         ? window.WIZ_global_data
         : {};
 
-    const apiOriginRaw = typeof wiz[wizKeys.apiHost] === 'string' ? wiz[wizKeys.apiHost].trim() : '';
-    const apiOrigin = (apiOriginRaw && /^https?:/i.test(apiOriginRaw))
-        ? apiOriginRaw.replace(/\/+$/, '')
-        : defaultApiOrigin;
+    // Mirror the web client: Oxygen `ExecuteGraphqlHttp` only when `oxygenGraphqlUrl` is set. An empty
+    // value means this account is served over same-origin Boq HTTP, and the clients6 endpoint rejects
+    // it (CORS "Load failed"). If the key disappears entirely, fall back to the legacy apiHost origin.
+    const originOf = (raw) => {
+        if (typeof raw !== 'string' || !raw.trim()) return '';
+        try {
+            const parsed = new URL(raw.trim());
+            return /^https?:$/i.test(parsed.protocol) ? parsed.origin : '';
+        } catch (_) {
+            return '';
+        }
+    };
+    const oxygenRaw = wiz[wizKeys.oxygenGraphqlUrl];
+    const apiOrigin = typeof oxygenRaw === 'string'
+        ? originOf(oxygenRaw)
+        : (originOf(wiz[wizKeys.apiHost]) || defaultApiOrigin);
+
+    const rpcPathPrefix = typeof wiz[wizKeys.rpcPathPrefix] === 'string' ? wiz[wizKeys.rpcPathPrefix].trim() : '';
+    const bardMarkerIndex = rpcPathPrefix.indexOf('/_/BardChatUi/');
+    const accountPathPrefix = (rpcPathPrefix.startsWith('/') && bardMarkerIndex > 0)
+        ? rpcPathPrefix.slice(0, bardMarkerIndex)
+        : '';
+    const boqRoot = pageOrigin + accountPathPrefix + fallbackPath;
 
     const apiKey = typeof wiz[wizKeys.apiKey] === 'string' ? wiz[wizKeys.apiKey].trim() : '';
     const rawAuthUser = wiz[wizKeys.authUserIndex];
@@ -867,20 +906,16 @@ struct GeminiGraphQLClient {
         variablesJson: variablesJson
     });
 
-    const primaryUrl = apiOrigin + executePath;
-    const fallbackUrl = pageOrigin + fallbackPath;
-
-    const runFetch = async (url, label) => {
+    const runFetch = async (url, label, init) => {
         const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
         const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
         try {
-            const response = await fetch(url, {
+            const response = await fetch(url, Object.assign({
                 method: 'POST',
                 credentials: 'include',
                 headers: headers,
                 body: body,
-                signal: controller ? controller.signal : undefined
-            });
+            }, init || {}, { signal: controller ? controller.signal : undefined }));
             const text = await response.text();
             return { ok: response.ok, status: response.status, text: text, transport: label };
         } catch (err) {
@@ -896,21 +931,61 @@ struct GeminiGraphQLClient {
         }
     };
 
-    const attempts = authTokens.length > 0
-        ? [
-            { url: primaryUrl, label: 'omakase' },
-            { url: fallbackUrl, label: 'same-origin-fallback' }
-        ]
-        : [
-            { url: fallbackUrl, label: 'same-origin-fallback' },
-            { url: primaryUrl, label: 'omakase-cookie' }
-        ];
+    // Same-origin Boq GraphQL, as the web client's HTTP transport: fetch a plain-text XSRF token, then
+    // POST `{querySignature, variables}`. A 400 XsrfException means the cached token went stale.
+    const runOxygen = () => runFetch(apiOrigin + executePath, 'omakase');
+    const runBoq = async () => {
+        let variables = {};
+        try {
+            const parsed = JSON.parse(variablesJson);
+            if (parsed && typeof parsed === 'object') variables = parsed;
+        } catch (_) {}
+        const boqBody = JSON.stringify({ querySignature: persistedQueryId, variables: variables });
+        const xsrfUrl = boqRoot + boqXsrfSuffix;
+        const xsrfCache = window.__lgGraphqlXsrf || (window.__lgGraphqlXsrf = {});
+        let result = null;
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+            let token = (attempt === 0 && xsrfCache.url === xsrfUrl) ? xsrfCache.token : '';
+            if (!token) {
+                const tokenRes = await runFetch(xsrfUrl, 'boq-xsrf', {
+                    method: 'GET',
+                    credentials: 'same-origin',
+                    headers: { 'Accept': 'text/plain' },
+                    body: undefined
+                });
+                token = tokenRes.ok ? String(tokenRes.text || '').trim() : '';
+                if (!token) {
+                    return Object.assign({}, tokenRes, { ok: false, text: '' });
+                }
+                xsrfCache.url = xsrfUrl;
+                xsrfCache.token = token;
+            }
+            result = await runFetch(boqRoot + boqExecuteSuffix, 'boq-graphql', {
+                credentials: 'same-origin',
+                headers: {
+                    'Accept': 'application/json',
+                    'Content-Type': 'application/json',
+                    'X-Framework-XSRF-Token': token
+                },
+                body: boqBody
+            });
+            const staleToken = result.status === 400 && /XsrfException|XSRF token/i.test(result.text || '');
+            if (!staleToken) break;
+            xsrfCache.token = '';
+        }
+        return result;
+    };
+
+    const attempts = [];
+    if (apiOrigin && authTokens.length > 0) attempts.push(runOxygen);
+    attempts.push(runBoq);
+    if (apiOrigin && authTokens.length === 0) attempts.push(runOxygen);
 
     let lastAuthFailure = null;
     let lastResult = { ok: false, status: 0, text: '', transport: 'none', error: 'No transport attempted' };
     var authFailureResult = lastAuthFailure;
     for (let i = 0; i < attempts.length; i += 1) {
-        const res = await runFetch(attempts[i].url, attempts[i].label);
+        const res = await attempts[i]();
         if (res.status === 401 || res.status === 403) {
             authFailureResult = res;
         }

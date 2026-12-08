@@ -103,6 +103,9 @@ nonisolated enum GeminiBridgeSelectors: Sendable {
         static let sessionId = "FdrFJe"
         /// Boq RPC prefix (`"/_/BardChatUi"`)
         static let rpcPrefix = "Im6cmf"
+        /// Account-scoped Boq RPC path prefix (`wizRpcPathPrefix`): `"/_/BardChatUi/"`, or
+        /// `"/u/<n>/_/BardChatUi/"` for a secondary account; roots the same-origin GraphQL endpoints
+        static let rpcPathPrefix = "eptZe"
         /// Streaming API host (`"https://geminiweb-pa.clients6.google.com"`)
         static let apiHost = "GK6dn"
         /// Client API key header (`X-Goog-Api-Key`) for `geminiweb-pa.clients6.google.com`
@@ -119,7 +122,8 @@ nonisolated enum GeminiBridgeSelectors: Sendable {
         static let isViewerLoggedIn = "Lz8rbb"
         /// Server token sent as `X-Server-Token` on streaming & GraphQL requests
         static let serverToken = "PI9WOb"
-        /// Omakase GraphQL origin (`oxygenGraphqlUrl`): `"https://geminiweb-pa.clients6.google.com"` when signed in, `""` when signed out
+        /// Omakase GraphQL origin (`oxygenGraphqlUrl`): `"https://geminiweb-pa.clients6.google.com"` for accounts
+        /// on the Oxygen rollout; `""` when signed out and for signed-in accounts the web serves over Boq HTTP
         static let oxygenGraphqlUrl = "M9l3o"
         /// Oxygen WebChannel origin (`oxygenWebchannelUrl`): `"https://geminiweb-pa.clients6.google.com"` when signed in, `""` when signed out
         static let oxygenWebchannelUrl = "dSupif"
@@ -170,8 +174,14 @@ nonisolated enum GeminiBridgeSelectors: Sendable {
     nonisolated enum GraphQLGateway: Sendable {
         /// Primary Omakase GraphQL RPC path on `geminiweb-pa.clients6.google.com`
         static let executePath = "/$rpc/gdm.geminiapp.hydrofoil.omakase.OmakaseGateway/ExecuteGraphqlHttp"
-        /// Same-origin fallback GraphQL endpoint path on `gemini.google.com`
+        /// Same-origin Boq GraphQL root on `gemini.google.com`, prefixed with the account path from
+        /// `WIZ_global_data["eptZe"]`; the web client calls `<root>/xsrfToken` (GET, plain-text token) and
+        /// `<root>/schemas/GEMINI_WEB_GRAPHQL/executeQuery` (POST `{querySignature, variables}`)
         static let sameOriginFallbackPath = "/_/BardChatUi/graphql"
+        /// Same-origin Boq GraphQL execute path, relative to `sameOriginFallbackPath`
+        static let sameOriginExecuteSuffix = "/schemas/GEMINI_WEB_GRAPHQL/executeQuery"
+        /// Same-origin Boq GraphQL XSRF token path, relative to `sameOriginFallbackPath`
+        static let sameOriginXsrfSuffix = "/xsrfToken"
         /// Canonical Gemini web origin used in `SAPISIDHASH` digest calculation
         static let defaultOrigin = "https://gemini.google.com"
         /// Default clients6 API origin hosting OmakaseGateway
