@@ -184,6 +184,13 @@ nonisolated enum GeminiBridgeSelectors: Sendable {
         static let probeQuery = "_lg_probe=1"
     }
 
+    /// The `hNvQHb` (`ListConversationTurns`) args the page sends when it opens `/app/<id>` (captured
+    /// 2026-12-08): `["<c_id>", 10, null, 1, [1], [4, 12], null, 1]`. Used to check that an ID exists.
+    nonisolated enum ListConversationTurnsRequest: Sendable {
+        /// Everything after the conversation ID in the args array, including the closing bracket
+        static let argsAfterId = ",10,null,1,[1],[4,12],null,1]"
+    }
+
     // MARK: - Omakase GraphQL HTTP Gateway
 
     /// Verified Omakase GraphQL HTTP Gateway (`oxygen-http`) endpoint paths, origins,

@@ -675,45 +675,11 @@ final class GeminiSessionEngine: NSObject, ChatTransport, WKNavigationDelegate, 
     }
 
     private func fetchRecentConversationsInPage() async throws -> [ConversationSummary] {
-        typealias WizKeys = GeminiBridgeSelectors.WizGlobalDataKeys
-        typealias Request = GeminiBridgeSelectors.ListConversationsRequest
         let rpcId = GeminiBridgeSelectors.BatchExecuteRPC.listConversations
-        let timeoutMs = max(1000, Int(requestTimeout.components.seconds) * 1000)
-
-        let raw = try await webView.callAsyncJavaScript(
-            Self.fetchListConversationsScript,
-            arguments: [
-                "rpcId": rpcId,
-                "argsJSON": Request.argsJSON,
-                "callKind": Request.callKind,
-                "probeQuery": Request.probeQuery,
-                "batchExecutePath": GeminiBridgeSelectors.Endpoints.batchExecutePath,
-                "timeoutMs": timeoutMs,
-                "wizKeys": [
-                    "xsrfToken": WizKeys.xsrfToken,
-                    "buildLabel": WizKeys.buildLabel,
-                    "sessionId": WizKeys.sessionId,
-                    "rpcPathPrefix": WizKeys.rpcPathPrefix,
-                    "locale": WizKeys.locale
-                ]
-            ],
-            in: nil,
-            contentWorld: .page
+        let frames = try await batchExecuteInPage(
+            rpcId: rpcId,
+            argsJSON: GeminiBridgeSelectors.ListConversationsRequest.argsJSON
         )
-        try Task.checkCancellation()
-
-        guard let payload = raw.flatMap({ JSONValue.from($0) }) else {
-            throw ChatTransportError.networkError(message: "Recent refresh returned an empty bridge response.")
-        }
-        let status = payload["status"]?.intValue ?? 0
-        if let jsError = payload["error"]?.nonEmptyStringValue {
-            throw ChatTransportError.networkError(message: "Recent refresh failed in page: \(jsError)")
-        }
-        guard (200..<300).contains(status), let body = payload["text"]?.stringValue, !body.isEmpty else {
-            throw ChatTransportError.networkError(message: "Recent refresh failed (HTTP \(status)).")
-        }
-
-        let frames = GeminiPayloadParser.parseBatchExecuteEnvelope(body)
         guard let frame = frames.first(where: { ($0.rpcId ?? rpcId) == rpcId }) else {
             throw ChatTransportError.networkError(message: "Recent refresh response had no \(rpcId) frame.")
         }
@@ -730,9 +696,77 @@ final class GeminiSessionEngine: NSObject, ChatTransport, WKNavigationDelegate, 
         return summaries
     }
 
-    /// Same-origin `MaZiqc` batchexecute call with the page's own `at`, `bl`, `f.sid` and account prefix.
+    /// Throws `ChatTransportError.conversationNotFound` unless `id` resolves with the page's own
+    /// `ListConversationTurns` (`hNvQHb`) read, issued in the page without navigating. The delete
+    /// mutation answers `{deleteConversation: {_isPresent: true}}` for any ID, real or not, so this
+    /// read is the only existence signal.
+    private func requireConversationExists(id: String) async throws {
+        let rpcId = GeminiBridgeSelectors.BatchExecuteRPC.listConversationTurns
+        let canonical = GeminiGraphQLClient.canonicalConversationId(id)
+        guard let idJSON = try? JSONSerialization.data(withJSONObject: [canonical], options: [.fragmentsAllowed]),
+              let idArray = String(data: idJSON, encoding: .utf8) else {
+            throw ChatTransportError.conversationNotFound(id: id)
+        }
+        let argsJSON = "[" + String(idArray.dropFirst().dropLast())
+            + GeminiBridgeSelectors.ListConversationTurnsRequest.argsAfterId
+        let frames = try await batchExecuteInPage(rpcId: rpcId, argsJSON: argsJSON)
+        guard let frame = frames.first(where: { ($0.rpcId ?? rpcId) == rpcId }) else {
+            throw ChatTransportError.conversationNotFound(id: id)
+        }
+        if let errorKind = frame.errorKind {
+            if case .conversationNotFound = errorKind {
+                throw ChatTransportError.conversationNotFound(id: id)
+            }
+            throw GeminiPayloadParser.transportError(for: errorKind, conversationId: id)
+        }
+        guard frame.innerJSON != nil else {
+            throw ChatTransportError.conversationNotFound(id: id)
+        }
+    }
+
+    /// Runs one `batchexecute` RPC from inside the page and returns its parsed `wrb.fr` frames.
+    private func batchExecuteInPage(rpcId: String, argsJSON: String) async throws -> [BatchExecuteEnvelopeFrame] {
+        typealias WizKeys = GeminiBridgeSelectors.WizGlobalDataKeys
+        let timeoutMs = max(1000, Int(requestTimeout.components.seconds) * 1000)
+
+        let raw = try await webView.callAsyncJavaScript(
+            Self.batchExecuteInPageScript,
+            arguments: [
+                "rpcId": rpcId,
+                "argsJSON": argsJSON,
+                "callKind": GeminiBridgeSelectors.ListConversationsRequest.callKind,
+                "probeQuery": GeminiBridgeSelectors.ListConversationsRequest.probeQuery,
+                "batchExecutePath": GeminiBridgeSelectors.Endpoints.batchExecutePath,
+                "timeoutMs": timeoutMs,
+                "wizKeys": [
+                    "xsrfToken": WizKeys.xsrfToken,
+                    "buildLabel": WizKeys.buildLabel,
+                    "sessionId": WizKeys.sessionId,
+                    "rpcPathPrefix": WizKeys.rpcPathPrefix,
+                    "locale": WizKeys.locale
+                ]
+            ],
+            in: nil,
+            contentWorld: .page
+        )
+        try Task.checkCancellation()
+
+        guard let payload = raw.flatMap({ JSONValue.from($0) }) else {
+            throw ChatTransportError.networkError(message: "In-page \(rpcId) call returned an empty bridge response.")
+        }
+        let status = payload["status"]?.intValue ?? 0
+        if let jsError = payload["error"]?.nonEmptyStringValue {
+            throw ChatTransportError.networkError(message: "In-page \(rpcId) call failed: \(jsError)")
+        }
+        guard (200..<300).contains(status), let body = payload["text"]?.stringValue, !body.isEmpty else {
+            throw ChatTransportError.networkError(message: "In-page \(rpcId) call failed (HTTP \(status)).")
+        }
+        return GeminiPayloadParser.parseBatchExecuteEnvelope(body)
+    }
+
+    /// Same-origin batchexecute call (`MaZiqc`, `hNvQHb`) with the page's own `at`, `bl`, `f.sid` and account prefix.
     /// Returns `{status, text}` or `{error}`; never throws into Swift for expected failures.
-    private nonisolated static let fetchListConversationsScript = #"""
+    private nonisolated static let batchExecuteInPageScript = #"""
     const wiz = (window.WIZ_global_data && typeof window.WIZ_global_data === 'object') ? window.WIZ_global_data : {};
     const str = (key) => (typeof wiz[key] === 'string' ? wiz[key].trim() : '');
     const at = str(wizKeys.xsrfToken);
@@ -1008,6 +1042,8 @@ final class GeminiSessionEngine: NSObject, ChatTransport, WKNavigationDelegate, 
         guard let driver = writeDriver else {
             throw GeminiTransportActionError.unsupported
         }
+        // The delete mutation reports success for unknown IDs, so resolve the ID first.
+        try await requireConversationExists(id: id)
         try await driver.deleteConversation(in: webView, conversationId: id)
     }
 

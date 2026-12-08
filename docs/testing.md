@@ -44,7 +44,7 @@ Runs are read-only and temporary by default. Anything that creates data must be 
 | `--allow-public` | `share` (creates a public link) |
 | `--allow-external` | `export_cloud` (Docs, Gmail draft, Colab, Sheets; cannot be undone, use only deliberately) |
 | `--allow-js` | the `js` command (read-only page expressions) |
-| `--force-id <id>` | delete one pre-existing ID; never use this casually |
+| `--force-id <id>` | delete one pre-existing ID; never use this casually (the bogus `c_0000000000000000` is fine) |
 
 Everything a run creates is recorded in `/tmp/lg-headless/<run>/ledger.json` and deleted again when
 the run ends (normal exit, timeout, SIGINT/SIGTERM). After a SIGKILL or crash:
@@ -74,6 +74,7 @@ bug it guards.
 | `share-single-turn.json`, `share-entire-chat.json` | `--allow-history --allow-public` | share returns an https URL (d7de3d4, a73ac7e) |
 | `render-timeline.json` | nothing (live) | `render` draws the timeline and top bar into PNGs of plausible size |
 | `chat-search.json` | nothing | cloud search results and fields |
+| `delete-unknown-id.json` | `--allow-history --force-id c_0000000000000000` | deleting an unknown conversation ID returns `not_found` and deletes nothing |
 | `side-effect-guards.json` | run **without** `--allow-*` | guard errors for share, export, delete, send, branch, js |
 
 Output is a PASS/FAIL/SKIP line per step on stderr; the exit code is 0 only if no step failed and
@@ -148,9 +149,18 @@ printf '%s\n' '{"cmd":"boot"}' '{"cmd":"send","args":{"text":"[lg-test] Reply wi
 
 ### Known quirks
 
-- Sharing within a few seconds of the first reply can fail with "Internal error encountered"; wait
-  about 8 seconds (the share scenarios do).
-- `delete_conversation` reports success even for an ID that does not exist; cleanup verifies by
-  listing recent conversations and public links.
+- Sharing right after a reply can hit a server-side persistence race ("Internal error encountered",
+  "Requested entity was not found."). The driver retries only those errors with a 1.5 s / 3 s / 5 s
+  backoff, so scenarios share immediately. Quota errors ("Resource has been exhausted") are not
+  retried: do not hammer `share` in a loop, the mutation is rate limited per account.
+- The delete-conversation mutation reports success for any ID. The engine therefore resolves the ID
+  with an in-page `ListConversationTurns` read first, and an unknown ID fails with `not_found`.
+  Cleanup treats `not_found` as already gone (a send that ended with an empty reply may never have
+  created the chat) and still verifies against the recent list and public links. `delete_share_link`
+  with an unknown ID already fails on the server ("Internal error encountered").
+- `--force-id <id>` also works as a scenario requirement (`"--force-id c_0000000000000000"`), so a
+  scenario that needs it is skipped instead of failing when the flag is absent.
+- Sends occasionally end with "Generation finished with an empty reply" after about 60 s; that is the
+  server not answering, not the CLI. Rerun.
 - `--live-smoke` and `run_live_smoke.sh --use-installed`: the installed app cannot run the suite
   anymore (Release builds do not contain it), so that option is gone.

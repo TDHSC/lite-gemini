@@ -174,6 +174,10 @@ nonisolated struct HeadlessOptions: Equatable, Sendable {
         if requirement.hasPrefix("!") {
             return satisfies(requirement: String(requirement.dropFirst())).map { !$0 }
         }
+        if requirement.hasPrefix("--force-id ") {
+            // `--force-id <id>`: met only when the run was started with that exact --force-id.
+            return forceIds.contains(String(requirement.dropFirst("--force-id ".count)))
+        }
         switch requirement.replacingOccurrences(of: "=", with: " ") {
         case "--allow-history": return allowHistory
         case "--allow-public": return allowPublic

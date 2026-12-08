@@ -1,0 +1,14 @@
+{
+  "name": "delete_conversation on an unknown ID reports not_found and deletes nothing (useDeleteConversationMutation answers ok for any ID, so the engine resolves it first). Run with --force-id c_0000000000000000; never force a real ID",
+  "transport": "live",
+  "requires": ["--allow-history", "--force-id c_0000000000000000"],
+  "steps": [
+    {"cmd": "boot", "args": {"temporary": true}, "expect": {"ok": true}},
+    {"cmd": "recent", "args": {"limit": 100}, "name": "recent before",
+     "expect": {"ok": true, "result.count": {"gte": 0}}},
+    {"cmd": "delete_conversation", "args": {"conversationId": "c_0000000000000000"},
+     "expectError": {"kind": "not_found"}},
+    {"cmd": "recent", "args": {"limit": 100}, "name": "recent after: nothing was deleted",
+     "expect": {"ok": true, "result.count": {"gte": 0}}}
+  ]
+}

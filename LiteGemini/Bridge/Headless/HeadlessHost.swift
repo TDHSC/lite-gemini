@@ -331,7 +331,11 @@ final class HeadlessHost {
         } catch let error as HeadlessError {
             failure = error
         } catch let error as ChatTransportError {
-            failure = HeadlessError(.session, error.errorDescription ?? String(describing: error))
+            if case .conversationNotFound = error {
+                failure = HeadlessError(.notFound, error.errorDescription ?? String(describing: error))
+            } else {
+                failure = HeadlessError(.session, error.errorDescription ?? String(describing: error))
+            }
         } catch let error as GeminiTransportActionError {
             if case .graphQLError(let code, _) = error {
                 failure = HeadlessError(.session, error.errorDescription ?? String(describing: error), code: code)

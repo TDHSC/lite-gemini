@@ -14,6 +14,8 @@ nonisolated struct HeadlessError: Error, Equatable, Sendable {
         case invalidState = "invalid_state"
         case sideEffectNotAllowed = "side_effect_not_allowed"
         case notInLedger = "not_in_ledger"
+        /// The server has no such conversation (delete_conversation on an unknown ID).
+        case notFound = "not_found"
         case cleanupIncomplete = "cleanup_incomplete"
         case timeout
         case notSignedIn = "not_signed_in"

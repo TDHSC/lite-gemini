@@ -309,6 +309,10 @@ extension HeadlessCommandDispatcher {
             do {
                 try await world.transport.deleteConversation(id: entry.id)
                 deletedConversations.append(entry.id)
+            } catch ChatTransportError.conversationNotFound {
+                // The server never stored it (for example a send that ended with an empty reply) or it is
+                // already gone. The recent-list check below still has to confirm it is not listed.
+                deletedConversations.append(entry.id)
             } catch {
                 fail(&report, entry, "delete failed: \(error.localizedDescription)")
             }
