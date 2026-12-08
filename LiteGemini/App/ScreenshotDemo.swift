@@ -93,6 +93,44 @@ final class DemoChatTransport: ChatTransport {
         ModelOption(id: "pro", displayName: "Pro", subtitle: "Thinks longer for advanced math & code", isThinkingCapable: true),
     ]
 
+    // In-memory side-effect state so the headless CLI's ledger and cleanup run offline end to end.
+    private var deletedConversationIds: Set<String> = []
+    private var demoShareLinks: [PublicShareLinkSummary] = []
+    private var demoSideEffectCounter = 0
+
+    func branchConversation(conversationId: String, requestId: String?, responseId: String?) async -> String? {
+        demoSideEffectCounter += 1
+        return "c_demo_branch_\(demoSideEffectCounter)"
+    }
+
+    func createPublicShareLink(
+        conversationId: String,
+        scope: ShareLinkScope,
+        selectedDraftId: String?
+    ) async throws -> ShareLinkResult {
+        demoSideEffectCounter += 1
+        let id = "demo-share-\(demoSideEffectCounter)"
+        demoShareLinks.insert(PublicShareLinkSummary(externalUrlId: id, title: "Demo link", createdAt: Date()), at: 0)
+        return ShareLinkResult(url: URL(string: "https://gemini.google.com/share/\(id)")!, externalUrlId: id)
+    }
+
+    func exportToCloudService(service: CloudExportService, title: String, markdownText: String) async throws -> URL {
+        demoSideEffectCounter += 1
+        return URL(string: "https://docs.google.com/document/d/demo-\(demoSideEffectCounter)/edit")!
+    }
+
+    func deleteConversation(id: String) async throws {
+        deletedConversationIds.insert(id)
+    }
+
+    func deletePublicShareLink(externalUrlId: String) async throws {
+        demoShareLinks.removeAll { $0.externalUrlId == externalUrlId }
+    }
+
+    func listPublicShareLinks(limit: Int) async throws -> [PublicShareLinkSummary] {
+        Array(demoShareLinks.prefix(limit))
+    }
+
     private var recent: [ConversationSummary] {
         let now = Date()
         return [
@@ -100,7 +138,7 @@ final class DemoChatTransport: ChatTransport {
             ConversationSummary(id: "c_demo_2", title: "Weekend trip ideas near Kyoto", updatedAt: now.addingTimeInterval(-3_600)),
             ConversationSummary(id: "c_demo_3", title: "SwiftUI list performance tips", updatedAt: now.addingTimeInterval(-86_400)),
             ConversationSummary(id: "c_demo_4", title: "Explain the CAP theorem simply", updatedAt: now.addingTimeInterval(-172_800)),
-        ]
+        ].filter { !deletedConversationIds.contains($0.id) }
     }
 
     func loadHome(authUser: Int?, temporaryChat: Bool) async throws -> HomeLoadResult {

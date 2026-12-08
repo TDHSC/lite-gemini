@@ -714,7 +714,7 @@ final class ChatSessionStore: ObservableObject {
         return "Gemini Chat"
     }
 
-    private nonisolated static func serverRequestId(for turn: ChatTurn) -> String? {
+    nonisolated static func serverRequestId(for turn: ChatTurn) -> String? {
         if let responseId = turn.metadata.responseId?.trimmingCharacters(in: .whitespacesAndNewlines),
            !responseId.isEmpty {
             return responseId
@@ -726,7 +726,7 @@ final class ChatSessionStore: ObservableObject {
         return trimmedId
     }
 
-    private nonisolated static func serverDraftResponseId(for turn: ChatTurn) -> String? {
+    nonisolated static func serverDraftResponseId(for turn: ChatTurn) -> String? {
         if let choiceId = turn.metadata.choiceId?.trimmingCharacters(in: .whitespacesAndNewlines),
            !choiceId.isEmpty {
             return choiceId
