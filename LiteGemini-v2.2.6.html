@@ -1,0 +1,14 @@
+<html><body><h2>What's Changed</h2>
+<ul>
+<li><strong>Sharing works again.</strong> Gemini changed how share links are requested, so creating a public link for a single reply or a whole chat failed. Both work again, and sharing right after a reply finishes no longer fails: if Gemini hasn't saved the new reply yet, the app waits briefly and tries again.</li>
+<li><strong>Chat search and other newer features work on more accounts.</strong> Gemini renamed and rotated several of its internal operations, and some accounts use a different API route. The app now follows both, so search, sharing and related actions stop failing on those accounts.</li>
+<li><strong>Saved chats are no longer mistaken for temporary chats.</strong> After sending a message in a saved chat, the app could decide it was a temporary chat and hide actions such as Share and Branch. It no longer does.</li>
+<li><strong>Opening Recent chats no longer ends a temporary chat.</strong> Refreshing the Recent list used to reload the page behind the scenes, which quietly dropped the temporary chat you were in. The list now refreshes without a reload.</li>
+</ul>
+<h2>Notes</h2>
+<ul>
+<li>The app is not notarized, so macOS blocks it on first launch. Open <strong>System Settings → Privacy &amp; Security</strong> and click <strong>Open Anyway</strong>, or run:
+<div class="highlight highlight-source-shell"><pre class="notranslate">xattr -dr com.apple.quarantine <span class="pl-s"><span class="pl-pds">"</span>/Applications/Lite Gemini.app<span class="pl-pds">"</span></span></pre></div>
+</li>
+</ul>
+<p><strong>Full Changelog</strong>: <a class="commit-link" href="https://github.com/TDHSC/lite-gemini/compare/v2.2.5...v2.2.6">TDHSC/lite-gemini@<tt>v2.2.5...v2.2.6</tt></a></p></body></html>
