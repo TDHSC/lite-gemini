@@ -353,7 +353,10 @@ final class HeadlessHost {
             flock(lockDescriptor, LOCK_UN)
             close(lockDescriptor)
         }
-        Darwin.fflush(nil)
+        // Flush only our output streams: `fflush(nil)` also locks stdin, which the reader thread holds
+        // while blocked in `readLine`, so an idle session killed by SIGTERM would hang here forever.
+        Darwin.fflush(stdout)
+        Darwin.fflush(stderr)
         Darwin.exit(exitCode)
     }
 
