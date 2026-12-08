@@ -23,16 +23,53 @@ final class HeadlessCommandDispatcher {
     var emitEvent: (SmokeJSON) -> Void = { _ in }
 
     private(set) var isBooted = false
-    /// Saved conversations this run created. Commands that change a saved chat only act on these,
-    /// never on the owner's existing conversations (Phase 2 replaces this with the ledger).
-    private var ownedConversationIds: Set<String> = []
+    /// Everything this run created on the account. Commands that change a saved chat only act on
+    /// conversations recorded here, never on the owner's existing conversations.
+    let ledger: SideEffectLedger
 
-    private var session: ChatSessionStore { world.session }
-    private var workspace: MainWorkspaceStore { world.workspace }
+    var session: ChatSessionStore { world.session }
+    var workspace: MainWorkspaceStore { world.workspace }
 
-    init(world: HeadlessWorld) {
+    init(world: HeadlessWorld, ledger: SideEffectLedger) {
         self.world = world
+        self.ledger = ledger
         self.projector = HeadlessStateProjector(world: world)
+        HeadlessStateProjector.chatActionAvailabilityHook = { world in
+            Self.encodeAvailability(world.session.actionAvailability(surface: world.uiSurface))
+        }
+        // A branch creates a saved conversation on the account the moment the transport returns its
+        // ID. Record it before the store navigates there, so even a failed navigation leaves a trace.
+        let original = session.onBranchedConversationCreated
+        session.onBranchedConversationCreated = { [weak self] newConversationId in
+            if let self {
+                self.ledger.recordConversation(newConversationId, parentId: self.session.conversationId, source: "branch")
+            }
+            await original?(newConversationId)
+        }
+    }
+
+    private static func encodeAvailability(_ availability: ChatActionAvailability) -> SmokeJSON {
+        guard let data = try? JSONEncoder().encode(availability),
+              let object = try? JSONSerialization.jsonObject(with: data) else {
+            return .null
+        }
+        return SmokeJSON.fromAny(object)
+    }
+
+    private func applySurface(_ args: HeadlessArgs) throws {
+        guard args.has("surface") || args.has("compactWidth") else { return }
+        var surface = world.uiSurface
+        if let name = try args.string("surface") {
+            switch name {
+            case "main": surface = .main
+            case "quick": surface = .quick
+            default: throw HeadlessError(.invalidArgs, "'surface' must be \"main\" or \"quick\".")
+            }
+        }
+        if let compact = try args.bool("compactWidth") {
+            surface.isCompactWidth = compact
+        }
+        world.uiSurface = surface
     }
 
     // MARK: Dispatch
@@ -41,7 +78,9 @@ final class HeadlessCommandDispatcher {
         let args = request.args
         switch request.cmd {
         case "boot": return try await boot(args)
-        case "state": return .object([:])  // the response's `state` field is the payload
+        case "state":
+            try applySurface(args)
+            return .object([:])  // the response's `state` field is the payload
         case "new_chat": return try await newChat(args)
         case "set_temporary": return try await setTemporary(args)
         case "models": return try models()
@@ -58,6 +97,13 @@ final class HeadlessCommandDispatcher {
         case "diagnose": return try await diagnose()
         case "tts": return try await tts(args)
         case "export": return try await export(args)
+        case "branch": return try await branch(args)
+        case "share": return try await share(args)
+        case "export_cloud": return try await exportCloud(args)
+        case "public_links": return try await publicLinks(args)
+        case "delete_conversation": return try await deleteConversation(args)
+        case "delete_share_link": return try await deleteShareLink(args)
+        case "cleanup": return try await cleanupCommand()
         default:
             throw HeadlessError(.unknownCommand, "Unknown command '\(request.cmd)'. Run with --headless --help for the list.")
         }
@@ -72,7 +118,8 @@ final class HeadlessCommandDispatcher {
 
     private func boot(_ args: HeadlessArgs) async throws -> SmokeJSON {
         let temporary = try args.bool("temporary") ?? true
-        let authUser = try args.int("authUser") ?? world.defaultAuthUser
+        let authUser = try args.int("authUser") ?? world.options.authUser ?? ledger.recoveredAuthUser ?? world.defaultAuthUser
+        try applySurface(args)
 
         world.temporaryDefault.value = temporary
         session.lastErrorMessage = nil
@@ -100,6 +147,7 @@ final class HeadlessCommandDispatcher {
         try await world.verifyTemporaryMode(expected: temporary, reason: "headlessBoot", correct: true)
 
         isBooted = true
+        ledger.setAuthUser(workspace.activeAuthUserIndex)
         return .object([
             "transport": .string(world.options.transport.rawValue),
             "authUser": workspace.activeAuthUserIndex.map { .int($0) } ?? .null,
@@ -108,7 +156,8 @@ final class HeadlessCommandDispatcher {
             "modelCount": .int(session.availableModels.count),
             "selectedModelId": session.selectedModelId.map { .string($0) } ?? .null,
             "recentCount": .int(workspace.recentConversations.count),
-            "runDirectory": .string(world.runDirectory.path)
+            "runDirectory": .string(world.runDirectory.path),
+            "ledger": .string(ledger.path.path)
         ])
     }
 
@@ -280,6 +329,17 @@ final class HeadlessCommandDispatcher {
                 .store(in: &subscriptions)
         }
 
+        // Record a newly created saved conversation the moment the store learns its ID (the value
+        // is delivered before the property changes, so read `isTemporaryChat` here, not after).
+        if conversationIdBefore == nil {
+            session.$conversationId
+                .sink { [weak self] id in
+                    guard let self, let id, !self.session.isTemporaryChat else { return }
+                    self.ledger.recordConversation(id, source: "send")
+                }
+                .store(in: &subscriptions)
+        }
+
         let work = Task { @MainActor in await start() }
         let watchdog = Task { @MainActor [session] in
             do {
@@ -294,9 +354,9 @@ final class HeadlessCommandDispatcher {
         watchdog.cancel()
         subscriptions.removeAll()
 
-        // A new saved conversation now exists on the account; remember it as ours.
+        // Fallback for a conversation ID that arrived without the sink seeing a non-temporary store.
         if !session.isTemporaryChat, conversationIdBefore == nil, let created = session.conversationId {
-            ownedConversationIds.insert(created)
+            ledger.recordConversation(created, source: "send")
         }
 
         if probe.timedOut {
@@ -537,7 +597,7 @@ final class HeadlessCommandDispatcher {
         return .object(result)
     }
 
-    private func resolvedExportTitle() -> String {
+    func resolvedExportTitle() -> String {
         let trimmed = session.title.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty { return trimmed }
         if let prompt = session.turns.first?.userPrompt {
@@ -551,20 +611,20 @@ final class HeadlessCommandDispatcher {
 
     // MARK: Guards
 
-    private func requireBooted() throws {
+    func requireBooted() throws {
         guard isBooted else {
             throw HeadlessError(.invalidState, "Run 'boot' first.")
         }
     }
 
-    private func requireTurns(_ command: String) throws {
+    func requireTurns(_ command: String) throws {
         try requireBooted()
         guard !session.turns.isEmpty else {
             throw HeadlessError(.invalidState, "'\(command)' needs at least one turn; send a prompt first.")
         }
     }
 
-    private func resolveTurn(_ spec: String?) throws -> ChatTurn {
+    func resolveTurn(_ spec: String?) throws -> ChatTurn {
         guard !session.turns.isEmpty else {
             throw HeadlessError(.invalidState, "There are no turns.")
         }
@@ -599,7 +659,7 @@ final class HeadlessCommandDispatcher {
                 "'\(command)' in a saved chat creates or changes conversation history. Start the run with --allow-history, or use a temporary chat."
             )
         }
-        if let id = session.conversationId, !ownedConversationIds.contains(id) {
+        if let id = session.conversationId, !ledger.hasConversation(id) {
             throw HeadlessError(
                 .sideEffectNotAllowed,
                 "'\(command)' would change a saved conversation this run did not create (\(id)). Only chats created by this run can be changed."
@@ -607,7 +667,7 @@ final class HeadlessCommandDispatcher {
         }
     }
 
-    private func throwIfSurfacedError() throws {
+    func throwIfSurfacedError() throws {
         if let banner = session.challengeBanner {
             throw HeadlessError(.challenge, banner.message)
         }

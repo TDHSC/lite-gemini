@@ -19,6 +19,13 @@ nonisolated struct HeadlessOptions: Equatable, Sendable {
     var authUser: Int?
     var showText = false
     var allowHistory = false
+    var allowPublic = false
+    var allowExternal = false
+    /// Exact IDs `delete_conversation` / `delete_share_link` may remove although this run did not
+    /// create them. Never deleted automatically.
+    var forceIds: Set<String> = []
+    /// `cleanup --ledger <path>`: boot, delete the remaining entries of that ledger, exit.
+    var recoveryLedgerPath: String?
     var timeoutSeconds: Double = HeadlessOptions.defaultTimeoutSeconds
     /// JSON for `--command` one-shot mode (a session with exactly one command).
     var oneShotCommand: String?
@@ -43,8 +50,8 @@ nonisolated struct HeadlessOptions: Equatable, Sendable {
 
     /// Flags that take a value. New flags (for example `--allow-public`) only need a case here and
     /// in `apply`, so the parser stays a single table.
-    private static let valueFlags: Set<String> = ["--transport", "--auth-user", "--timeout", "--command", "-c"]
-    private static let switchFlags: Set<String> = ["--headless", "--help", "-h", "--show-text", "--allow-history"]
+    private static let valueFlags: Set<String> = ["--transport", "--auth-user", "--timeout", "--command", "-c", "--force-id", "--ledger"]
+    private static let switchFlags: Set<String> = ["--headless", "--help", "-h", "--show-text", "--allow-history", "--allow-public", "--allow-external"]
 
     static func parse(arguments: [String]) -> Result<HeadlessOptions, ParseError> {
         var options = HeadlessOptions()
@@ -98,6 +105,8 @@ nonisolated struct HeadlessOptions: Equatable, Sendable {
         case "--help", "-h": options.showHelp = true
         case "--show-text": options.showText = true
         case "--allow-history": options.allowHistory = true
+        case "--allow-public": options.allowPublic = true
+        case "--allow-external": options.allowExternal = true
         default: break
         }
         return nil
@@ -123,6 +132,12 @@ nonisolated struct HeadlessOptions: Equatable, Sendable {
         case "--command", "-c":
             guard !value.isEmpty else { return .invalid("Empty value for \(flag).") }
             options.oneShotCommand = value
+        case "--force-id":
+            guard !value.isEmpty else { return .invalid("Empty value for --force-id.") }
+            options.forceIds.insert(value)
+        case "--ledger":
+            guard !value.isEmpty else { return .invalid("Empty value for --ledger.") }
+            options.recoveryLedgerPath = value
         default:
             break
         }
@@ -143,7 +158,13 @@ nonisolated struct HeadlessOptions: Equatable, Sendable {
       --transport live|demo    live (default): real Gemini session with cloned cookies;
                                demo: canned offline transport, no network or login (Debug builds)
       --auth-user <N>          Google multi-login index (default: the app's last active account)
-      --allow-history          Allow send/regenerate/edit in saved (non-temporary) chats
+      --allow-history          Allow send/regenerate/edit/branch/delete_conversation in saved chats
+      --allow-public           Allow share and delete_share_link (creates/revokes public links)
+      --allow-external         Allow export_cloud (Docs, Gmail draft, Colab, Sheets; cannot be undone)
+      --force-id <id>          Let delete_conversation/delete_share_link remove this exact ID although
+                               this run did not create it (repeatable; never deleted automatically)
+      --ledger <path>          With the cleanup command: boot, delete the remaining entries of that
+                               ledger (/tmp/lg-headless/<run>/ledger.json), and exit
       --show-text              Include reply text (first 80 chars per turn) in state and results
       --timeout <seconds>      Overall run timeout (default: 900)
       --help, -h               Show this help
@@ -155,7 +176,11 @@ nonisolated struct HeadlessOptions: Equatable, Sendable {
 
     Commands:
       boot {authUser?, temporary=true}   Load home for the account and verify the chat mode
-      state {full?}                      Store state projection (full adds recent, search, models)
+      state {full?, surface?, compactWidth?}
+                                         Store state projection (full adds recent, search, models).
+                                         state.ui is the ChatActionAvailability the views would show;
+                                         surface=main|quick and compactWidth=true pick the host surface
+                                         (sticky for the rest of the run; boot accepts them too).
       new_chat {temporary?}              Start a fresh chat
       set_temporary {on}                 Toggle temporary chat on the current chat
       models                             List models; select_model {id} switches
@@ -174,8 +199,26 @@ nonisolated struct HeadlessOptions: Equatable, Sendable {
       tts {turn=last|index, locale?}     Synthesize speech, report byte count and MP3 header check
       export {service=markdown|pdf, turn?}  Write into the run directory
 
+    Side effects (each recorded in the ledger before the command returns):
+      branch {turn=last|index}           Branch into a new conversation        [--allow-history]
+      share {scope=turn|chat, turn?}     Create a public link; the chat must be saved and created by
+                                         this run                              [--allow-public]
+      export_cloud {service=docs|gmail|colab|sheets, turn?}
+                                         Export to a Google service; cannot be deleted
+                                         through Gemini, so it is listed as a manual follow-up
+                                                                               [--allow-external]
+      public_links {limit?}              List the account's public links (read-only)
+      delete_conversation {conversationId}   Only ledger IDs or --force-id IDs [--allow-history]
+      delete_share_link {externalUrlId}      Only ledger IDs or --force-id IDs [--allow-public]
+      cleanup                            Delete every ledger entry (links first, then conversations,
+                                         branches before parents) and verify via public_links/recent
+
     Safety: boot defaults to a temporary chat. send, regenerate and edit in a saved chat fail with
-    error kind side_effect_not_allowed unless the run was started with --allow-history.
+    error kind side_effect_not_allowed unless the run was started with --allow-history; share needs
+    --allow-public and export_cloud needs --allow-external. Delete commands refuse IDs outside this
+    run's ledger (error kind not_in_ledger) unless named by --force-id; isDeleteAll is never sent.
+    Cleanup runs automatically on EOF / one-shot end, on the overall timeout, and on SIGINT/SIGTERM.
+    A SIGKILL or crash leaves the ledger on disk; finish it with: lg-headless.sh cleanup --ledger <path>
     """
 }
 #endif

@@ -27,6 +27,15 @@ enum HeadlessCLI {
             Darwin.exit(2)
         }
 
+        if options.recoveryLedgerPath != nil {
+            // `--ledger` only makes sense with the cleanup command.
+            if let command = options.oneShotCommand,
+               let object = (try? JSONSerialization.jsonObject(with: Data(command.utf8))) as? [String: Any],
+               (object["cmd"] as? String) != "cleanup" {
+                HeadlessSupport.writeStderr("[HEADLESS] Argument error: --ledger can only be combined with the cleanup command.")
+                Darwin.exit(2)
+            }
+        }
         if options.showHelp {
             HeadlessSupport.writeStdout(HeadlessOptions.usageText)
             Darwin.exit(0)
@@ -149,7 +158,16 @@ final class HeadlessHost {
             try FileManager.default.createDirectory(at: runDirectory, withIntermediateDirectories: true)
             let world = try await HeadlessWorld.make(options: options, runId: runId, runDirectory: runDirectory)
             self.world = world
-            let dispatcher = HeadlessCommandDispatcher(world: world)
+            let ledger: SideEffectLedger
+            if let recovery = options.recoveryLedgerPath {
+                ledger = try SideEffectLedger(loading: URL(fileURLWithPath: recovery))
+            } else {
+                ledger = try SideEffectLedger(
+                    path: runDirectory.appendingPathComponent("ledger.json"),
+                    runId: runId
+                )
+            }
+            let dispatcher = HeadlessCommandDispatcher(world: world, ledger: ledger)
             dispatcher.emitEvent = { event in
                 HeadlessSupport.writeStdout(HeadlessWire.serialize(event))
             }
@@ -161,7 +179,7 @@ final class HeadlessHost {
         }
 
         HeadlessSupport.writeStderr(
-            "[HEADLESS] run=\(runId) transport=\(options.transport.rawValue) allowHistory=\(options.allowHistory) dir=\(runDirectory.path)"
+            "[HEADLESS] run=\(runId) transport=\(options.transport.rawValue) allowHistory=\(options.allowHistory) allowPublic=\(options.allowPublic) allowExternal=\(options.allowExternal) ledger=\(dispatcher?.ledger.path.path ?? "-")"
         )
 
         var inflight: Task<Void, Never>?
@@ -201,7 +219,8 @@ final class HeadlessHost {
         for task in extras {
             await task.value
         }
-        await finish(exitCode: options.oneShotCommand != nil && anyFailure ? 1 : 0)
+        let isSingleShot = options.oneShotCommand != nil || options.recoveryLedgerPath != nil
+        await finish(exitCode: isSingleShot && anyFailure ? 1 : 0)
     }
 
     private static func startsDetachedGeneration(_ request: HeadlessRequest) -> Bool {
@@ -229,6 +248,12 @@ final class HeadlessHost {
             failure = error
         } catch let error as ChatTransportError {
             failure = HeadlessError(.session, error.errorDescription ?? String(describing: error))
+        } catch let error as GeminiTransportActionError {
+            if case .graphQLError(let code, _) = error {
+                failure = HeadlessError(.session, error.errorDescription ?? String(describing: error), code: code)
+            } else {
+                failure = HeadlessError(.session, error.errorDescription ?? String(describing: error))
+            }
         } catch {
             failure = HeadlessError(.internalError, error.localizedDescription)
         }
@@ -257,7 +282,7 @@ final class HeadlessHost {
     /// One-shot mode yields the single `--command` JSON; otherwise stdin lines on a helper thread so
     /// the main actor never blocks in `readLine`.
     private func makeLineStream() -> AsyncStream<String> {
-        if let command = options.oneShotCommand {
+        if let command = options.oneShotCommand ?? (options.recoveryLedgerPath != nil ? #"{"id":"cleanup","cmd":"cleanup"}"# : nil) {
             return AsyncStream { continuation in
                 continuation.yield(command)
                 continuation.finish()
@@ -294,6 +319,35 @@ final class HeadlessHost {
         guard !didFinish else { return }
         didFinish = true
         watchdogTask?.cancel()
+        var exitCode = exitCode
+
+        // Cleanup runs on every way out except a crash or SIGKILL (those leave the ledger on disk for
+        // `cleanup --ledger`). The run loop stays alive until it finishes, bounded by its own
+        // deadline; a watchdog on a non-main queue force-exits if the main actor ever wedges.
+        if let dispatcher, dispatcher.ledger.hasPendingDeletions || !dispatcher.ledger.manualFollowUps.isEmpty {
+            let budget = Self.cleanupBudgetSeconds
+            DispatchQueue.global().asyncAfter(deadline: .now() + budget + 30) {
+                HeadlessSupport.writeStderr("[HEADLESS] Cleanup did not finish in time; leaving the ledger for 'cleanup --ledger'.")
+                Darwin._exit(1)
+            }
+            let report = await dispatcher.cleanupAll(deadline: ContinuousClock.now.advanced(by: .seconds(budget)))
+            var event = report.toJSON(ledgerPath: dispatcher.ledger.path.path)
+            if case .object(var fields) = event {
+                fields["event"] = .string("cleanup")
+                event = .object(fields)
+            }
+            HeadlessSupport.writeStdout(HeadlessWire.serialize(event))
+            for failure in report.failed {
+                HeadlessSupport.writeStderr("[HEADLESS] LEFTOVER \(failure.id): \(failure.error)")
+            }
+            for export in report.manual {
+                HeadlessSupport.writeStderr("[HEADLESS] MANUAL FOLLOW-UP: \(export.service ?? "export") \(export.url ?? "")")
+            }
+            if !report.failed.isEmpty {
+                HeadlessSupport.writeStderr("[HEADLESS] Retry with: lg-headless.sh cleanup --ledger \(dispatcher.ledger.path.path)")
+                exitCode = exitCode == 0 ? 1 : exitCode
+            }
+        }
         await world?.tearDown()
         if lockDescriptor >= 0 {
             flock(lockDescriptor, LOCK_UN)
@@ -302,6 +356,8 @@ final class HeadlessHost {
         Darwin.fflush(nil)
         Darwin.exit(exitCode)
     }
+
+    private static let cleanupBudgetSeconds: Double = 180
 
     private static func makeRunId() -> String {
         let formatter = DateFormatter()

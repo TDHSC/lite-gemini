@@ -35,6 +35,8 @@ final class HeadlessWorld {
     let clonedCookieCount: Int
     /// Resolved `?authuser=N` for `boot`, from `--auth-user` or the app's last active account.
     let defaultAuthUser: Int?
+    /// Host surface `state.ui` is computed for; changed by `state`/`boot` `surface` and `compactWidth`.
+    var uiSurface = ChatActionSurface.main
 
     private var hostWindow: NSWindow?
     private let defaultsSuiteName: String

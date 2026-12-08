@@ -13,6 +13,8 @@ nonisolated struct HeadlessError: Error, Equatable, Sendable {
         case unknownCommand = "unknown_command"
         case invalidState = "invalid_state"
         case sideEffectNotAllowed = "side_effect_not_allowed"
+        case notInLedger = "not_in_ledger"
+        case cleanupIncomplete = "cleanup_incomplete"
         case timeout
         case notSignedIn = "not_signed_in"
         /// The store surfaced `lastErrorMessage` while running the command.

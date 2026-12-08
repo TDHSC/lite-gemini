@@ -20,10 +20,18 @@
 # Options (forwarded to `Lite Gemini --headless`; see --help for the command list):
 #   --transport live|demo    live: real session with cloned cookies (default); demo: offline canned replies
 #   --auth-user <N>          Google multi-login index (default: the app's last active account)
-#   --allow-history          Allow send/regenerate/edit in saved (non-temporary) chats
+#   --allow-history          Allow send/regenerate/edit/branch/delete_conversation in saved chats
+#   --allow-public           Allow share and delete_share_link (public links)
+#   --allow-external         Allow export_cloud (Docs/Gmail/Colab/Sheets; cannot be deleted)
+#   --force-id <id>          Let a delete command remove this exact pre-existing ID (repeatable)
+#   --ledger <path>          Recovery: `cleanup --ledger <path>` deletes the leftovers of a killed run
 #   --show-text              Include reply text previews in output
 #   --timeout <seconds>      Overall run timeout (default 900)
 #   --help, -h               Show the CLI help
+#
+# Everything a run creates on the account is recorded in /tmp/lg-headless/<run>/ledger.json and
+# deleted again when the run ends (EOF, timeout, SIGINT/SIGTERM). After SIGKILL or a crash:
+#   ./scripts/lg-headless.sh cleanup --ledger /tmp/lg-headless/<run>/ledger.json
 #
 # Short form: `key=value` values become JSON booleans, integers, or (when they start with { or [)
 # raw JSON; everything else is a string. Quote values containing spaces.
@@ -59,7 +67,7 @@ SHORT_CMD=""
 SHORT_ARGS=()
 while [ $# -gt 0 ]; do
     case "$1" in
-        --transport|--auth-user|--timeout|--command|-c)
+        --transport|--auth-user|--timeout|--command|-c|--force-id|--ledger)
             if [ $# -lt 2 ]; then
                 echo "[LG-HEADLESS] Error: Missing value for $1." >&2
                 exit 2
@@ -67,7 +75,7 @@ while [ $# -gt 0 ]; do
             LAUNCH_ARGS+=("$1" "$2")
             shift 2
             ;;
-        --transport=*|--auth-user=*|--timeout=*|--command=*|--allow-history|--show-text|--help|-h)
+        --transport=*|--auth-user=*|--timeout=*|--command=*|--force-id=*|--ledger=*|--allow-history|--allow-public|--allow-external|--show-text|--help|-h)
             LAUNCH_ARGS+=("$1")
             shift
             ;;
@@ -76,10 +84,14 @@ while [ $# -gt 0 ]; do
             exit 2
             ;;
         *)
-            SHORT_CMD="$1"
+            # First positional is the command; later positionals are key=value pairs. Options may
+            # appear anywhere (for example `cleanup --ledger <path>`).
+            if [ -z "$SHORT_CMD" ]; then
+                SHORT_CMD="$1"
+            else
+                SHORT_ARGS+=("$1")
+            fi
             shift
-            SHORT_ARGS=("$@")
-            break
             ;;
     esac
 done
