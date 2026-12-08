@@ -89,7 +89,11 @@ final class HeadlessCommandDispatcher {
         case "stop": return await stop()
         case "regenerate": return try await regenerate(request)
         case "edit": return try await edit(request)
+        case "edit_begin": return try editBegin()
         case "edit_cancel": return try await editCancel()
+        case "inspect_turn": return try inspectTurn(args)
+        case "wire_dump": return try wireDump(args)
+        case "js": return try await javaScript(args)
         case "recent": return try await recent(args)
         case "open": return try await open(args)
         case "search": return try await search(args)
@@ -147,12 +151,14 @@ final class HeadlessCommandDispatcher {
         try await world.verifyTemporaryMode(expected: temporary, reason: "headlessBoot", correct: true)
 
         isBooted = true
+        let domTemporary = await world.engine?.temporaryChatController.readState()
         ledger.setAuthUser(workspace.activeAuthUserIndex)
         return .object([
             "transport": .string(world.options.transport.rawValue),
             "authUser": workspace.activeAuthUserIndex.map { .int($0) } ?? .null,
             "cookiesCloned": .int(world.clonedCookieCount),
             "temporary": .bool(session.isTemporaryChat),
+            "domTemporaryChat": domTemporary.map { .bool($0) } ?? .null,
             "modelCount": .int(session.availableModels.count),
             "selectedModelId": session.selectedModelId.map { .string($0) } ?? .null,
             "recentCount": .int(workspace.recentConversations.count),
@@ -235,12 +241,15 @@ final class HeadlessCommandDispatcher {
         try requireTurns("edit")
         try await requireSideEffectAllowed("edit")
         let newText = try request.args.string("text")
-        guard session.canEditLastTurn else {
-            throw HeadlessError(.invalidState, "The last turn cannot be edited right now (streaming or no turns).")
-        }
-        session.beginEditingLastTurn()
-        guard session.draft.isEditing else {
-            throw HeadlessError(.invalidState, "beginEditingLastTurn did not enter edit mode.")
+        // `edit_begin` may already have entered edit mode (the smoke suite's cancel-then-resubmit flow).
+        if !session.draft.isEditing {
+            guard session.canEditLastTurn else {
+                throw HeadlessError(.invalidState, "The last turn cannot be edited right now (streaming or no turns).")
+            }
+            session.beginEditingLastTurn()
+            guard session.draft.isEditing else {
+                throw HeadlessError(.invalidState, "beginEditingLastTurn did not enter edit mode.")
+            }
         }
         return try await runGeneration(request, expectsNewTurn: false) { [session] in
             if let newText {
@@ -248,6 +257,16 @@ final class HeadlessCommandDispatcher {
             }
             await session.send()
         }
+    }
+
+    /// Enters edit mode for the last turn without sending (the first half of `edit`).
+    private func editBegin() throws -> SmokeJSON {
+        try requireTurns("edit_begin")
+        guard session.canEditLastTurn else {
+            throw HeadlessError(.invalidState, "The last turn cannot be edited right now (streaming or no turns).")
+        }
+        session.beginEditingLastTurn()
+        return .object(["isEditing": .bool(session.draft.isEditing)])
     }
 
     private func editCancel() async throws -> SmokeJSON {

@@ -1270,6 +1270,16 @@ nonisolated enum GeminiPayloadParser {
     ) -> ParsedStreamFrame? {
         typealias Field = GeminiBridgeSelectors.WireFormat.StreamResponseField
 
+        #if LG_HEADLESS_CLI
+        // `wire_dump` (headless CLI diagnostics): a redacted field-layout dump of every frame.
+        if HeadlessWireDump.shared.isEnabled {
+            switch node {
+            case .proto(let message): HeadlessWireDump.shared.record(proto: message)
+            case .jspb(let json): HeadlessWireDump.shared.record(jspb: json)
+            }
+        }
+        #endif
+
         let idsNode = node.submessage(Field.conversationIds.rawValue)
         let conversationId = idsNode?.trimmedString(1)
         let responseId = idsNode?.trimmedString(2)
