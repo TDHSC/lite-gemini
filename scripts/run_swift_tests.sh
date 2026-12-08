@@ -119,6 +119,7 @@ LOGIC_SOURCES=(
     LiteGemini/Store/BtwPromptBuilder.swift
     LiteGemini/Store/ComposerDraftState.swift
     LiteGemini/Store/ChatSessionStore.swift
+    LiteGemini/Store/ChatActionAvailability.swift
     LiteGemini/Store/BtwSessionStore.swift
     LiteGemini/Store/IdleReleasingTransportSlot.swift
     LiteGemini/QuickMode/QuickWorkspaceController.swift

@@ -1157,6 +1157,200 @@ struct LogicTestRunner {
             try expectEqual(fresh.draft.text, "unsent question")
         }
 
+        // MARK: ChatActionAvailability
+
+        let plainContent = TurnContentFlags(hasCopyableMarkdown: true, hasAssistantMarkdown: true)
+
+        func availability(
+            conversationId: String? = "c_1",
+            temporary: Bool = false,
+            streaming: Bool = false,
+            activeTurnId: String? = nil,
+            turnContents: [TurnContentFlags]? = nil,
+            share: Bool = false,
+            export: Bool = false,
+            branching: String? = nil,
+            draftCanSubmit: Bool = false,
+            surface: ChatActionSurface = .main
+        ) -> ChatActionAvailability {
+            let contents = turnContents ?? [plainContent, plainContent]
+            let inputs = ChatActionInputs(
+                conversationId: conversationId,
+                isTemporaryChat: temporary,
+                isStreaming: streaming,
+                canEditLastTurn: !streaming && !contents.isEmpty,
+                canRegenerateLastTurn: !streaming && !contents.isEmpty,
+                isCreatingShareLink: share,
+                isExportingDocument: export,
+                branchingTurnId: branching,
+                activeStreamingTurnId: activeTurnId,
+                turnCount: contents.count,
+                turns: contents.enumerated().map { .init(id: "t\($0.offset + 1)", content: $0.element) },
+                draftCanSubmit: draftCanSubmit
+            )
+            return .make(inputs: inputs, surface: surface)
+        }
+
+        await runTest("Action availability: saved chat offers share, branch, export, regenerate and edit on the latest turn only") {
+            let a = availability()
+            try expect(a.serverTurnActions && a.topBarShareExport && a.topBarShareLink && a.topBarShareExportEnabled, "chat level")
+            let older = a.turns[0]
+            let latest = a.turns[1]
+            try expect(older.branch && older.shareThisTurn && older.shareEntireChat && older.shareExportMenuEnabled, "older turn keeps server actions")
+            try expect(older.copy && older.listen && older.exportMarkdown && older.exportPDF && older.exportGoogleDocs && older.draftGmail, "older turn copy and export")
+            try expect(!older.edit && !older.regenerate, "older turn cannot edit or regenerate")
+            try expect(latest.branch && latest.shareThisTurn && latest.shareEntireChat, "latest turn server actions")
+            try expect(latest.edit && latest.regenerate && latest.isLatest, "latest turn edit and regenerate")
+            try expect(!older.openGoogleColab && !latest.openGoogleColab, "no Colab without Python")
+        }
+
+        await runTest("Action availability: temporary chat hides share and branch but keeps copy, edit and the toggle") {
+            let a = availability(conversationId: nil, temporary: true)
+            try expect(!a.serverTurnActions && !a.topBarShareExport && !a.topBarShareLink, "chat level")
+            try expect(a.temporaryToggle && a.temporaryToggleActive, "toggle active")
+            for turn in a.turns {
+                try expect(!turn.branch && !turn.shareThisTurn && !turn.shareEntireChat && !turn.shareExportMenu, "\(turn.turnId) hidden")
+                try expect(turn.copy && turn.footerVisible, "\(turn.turnId) copy")
+            }
+            try expect(a.turns[1].edit && a.turns[1].regenerate, "latest edit and regenerate")
+            // The 2026-12-07 regression: a saved chat wrongly flagged temporary lost Share and Branch.
+            let wronglyTemporary = availability(conversationId: "c_1", temporary: true)
+            try expect(!wronglyTemporary.turns[1].branch && !wronglyTemporary.topBarShareExport, "temporary flag alone hides them")
+            let saved = availability(conversationId: "c_1", temporary: false)
+            try expect(saved.turns[1].branch && saved.topBarShareExport, "saved chat shows them")
+        }
+
+        await runTest("Action availability: Quick Mode never offers share, branch, export or top-bar share") {
+            let a = availability(surface: .quick)
+            try expect(!a.serverTurnActions && !a.topBarShareExport, "chat level")
+            for turn in a.turns {
+                try expect(!turn.branch && !turn.shareExportMenu && !turn.shareThisTurn, "\(turn.turnId) no server or export actions")
+                try expect(turn.copy && turn.listen, "\(turn.turnId) copy and listen remain")
+            }
+            try expect(a.turns[1].edit && a.turns[1].regenerate, "latest edit and regenerate remain")
+        }
+
+        await runTest("Action availability: compact width hides only the top-bar share button") {
+            let compact = availability(surface: ChatActionSurface(isCompactWidth: true))
+            try expect(!compact.topBarShareExport && !compact.topBarShareLink && !compact.topBarShareExportEnabled, "top bar")
+            try expect(compact.turns[1].branch && compact.turns[1].shareExportMenu, "turn footers unaffected")
+            let wide = availability(surface: ChatActionSurface(isCompactWidth: false))
+            try expect(wide.topBarShareExport, "wide width shows it")
+        }
+
+        await runTest("Action availability: a saved chat without a conversation id exports but cannot branch or share") {
+            let a = availability(conversationId: nil)
+            try expect(a.topBarShareExport && !a.topBarShareLink && !a.hasConversationId, "top bar exports only")
+            let latest = a.turns[1]
+            try expect(!latest.branch && !latest.shareThisTurn && !latest.shareEntireChat, "no server actions")
+            try expect(latest.shareExportMenu && latest.exportMarkdown && latest.exportPDF, "export menu stays")
+        }
+
+        await runTest("Action availability: empty chat shows no top-bar share and no turn rows") {
+            let a = availability(turnContents: [])
+            try expect(!a.topBarShareExport && !a.hasTurns && a.turns.isEmpty, "empty")
+            try expect(!a.composer.editLastTurn, "nothing to edit")
+        }
+
+        await runTest("Action availability: streaming hides the streaming turn's footer and disables edit and regenerate") {
+            let a = availability(streaming: true, activeTurnId: "t2", draftCanSubmit: true)
+            try expect(a.turns[1].isStreaming && !a.turns[1].footerVisible, "latest footer hidden")
+            try expect(!a.turns[1].branch && !a.turns[1].copy && !a.turns[1].edit && !a.turns[1].regenerate, "latest actions hidden")
+            try expect(!a.turns[0].isStreaming && a.turns[0].footerVisible && a.turns[0].branch, "older turn footer remains")
+            try expect(a.composer.stop && !a.composer.send && a.composer.primaryEnabled && !a.composer.editLastTurn, "composer shows Stop")
+            try expect(a.topBarShareExport, "top bar share is not gated on streaming")
+        }
+
+        await runTest("Action availability: composer send needs a submittable draft and an idle chat") {
+            let idleEmpty = availability(draftCanSubmit: false).composer
+            try expect(!idleEmpty.send && !idleEmpty.stop && !idleEmpty.primaryEnabled, "empty draft")
+            let idleDraft = availability(draftCanSubmit: true).composer
+            try expect(idleDraft.send && !idleDraft.stop && idleDraft.primaryEnabled && idleDraft.editLastTurn, "draft ready")
+            let streamingEmpty = availability(streaming: true, activeTurnId: "t2").composer
+            try expect(!streamingEmpty.send && streamingEmpty.stop && streamingEmpty.primaryEnabled, "stop while streaming")
+        }
+
+        await runTest("Action availability: share or export in flight disables menus but keeps them visible; branching marks one turn busy") {
+            for (share, export) in [(true, false), (false, true), (true, true)] {
+                let a = availability(share: share, export: export)
+                try expect(a.shareExportBusy && a.topBarShareExport && !a.topBarShareExportEnabled, "top bar disabled")
+                for turn in a.turns {
+                    try expect(turn.shareExportMenu && !turn.shareExportMenuEnabled, "\(turn.turnId) menu disabled")
+                }
+            }
+            let branching = availability(branching: "t1")
+            try expect(branching.turns[0].branchBusy && !branching.turns[1].branchBusy, "only t1 busy")
+        }
+
+        await runTest("Action availability: footer and menu depend on turn content") {
+            let empty = TurnContentFlags()
+            let artifactOnly = TurnContentFlags(hasArtifacts: true)
+            let citationOnly = TurnContentFlags(hasCitations: true)
+            let python = TurnContentFlags(hasCopyableMarkdown: true, hasAssistantMarkdown: true, hasPythonCode: true)
+            let a = availability(
+                conversationId: nil,
+                temporary: true,
+                turnContents: [empty, artifactOnly, citationOnly, python, empty]
+            )
+            try expect(!a.turns[0].footerVisible, "empty older turn has no footer")
+            try expect(a.turns[4].footerVisible && !a.turns[4].copy && a.turns[4].edit, "empty latest turn keeps edit and regenerate")
+            try expect(a.turns[1].footerVisible && !a.turns[1].copy, "artifact turn shows a footer without copy")
+            try expect(a.turns[2].footerVisible, "citation turn shows a footer")
+            try expect(!a.turns[3].openGoogleColab, "temporary chat hides the export menu, Colab included")
+
+            let saved = availability(turnContents: [artifactOnly, python])
+            try expect(saved.turns[0].shareExportMenu && !saved.turns[0].copy, "artifact turn can export without copy")
+            try expect(saved.turns[1].openGoogleColab, "Python adds Colab")
+        }
+
+        await runTest("Action availability: no speech playback hides Listen only") {
+            let inputs = ChatActionInputs(
+                conversationId: "c_1",
+                canEditLastTurn: true,
+                canRegenerateLastTurn: true,
+                turnCount: 1,
+                turns: [.init(id: "t1", content: plainContent)]
+            )
+            let silent = ChatActionAvailability.make(inputs: inputs, surface: ChatActionSurface(hasSpeechPlayback: false))
+            try expect(silent.turns[0].copy && !silent.turns[0].listen, "copy without listen")
+        }
+
+        await runTest("Action availability: TurnContentFlags(turn:) matches the render plan's clean Markdown rules") {
+            let text = TurnContentFlags(turn: ChatTurn(id: "a", userPrompt: "q", assistantParts: [.markdown("hello")]))
+            try expect(text.hasCopyableMarkdown && text.hasAssistantMarkdown && !text.hasArtifacts && !text.hasPythonCode, "text")
+            let python = TurnContentFlags(turn: ChatTurn(id: "b", userPrompt: "q", assistantParts: [.markdown("```python\nprint(1)\n```")]))
+            try expect(python.hasCopyableMarkdown && python.hasPythonCode, "python")
+            let empty = TurnContentFlags(turn: ChatTurn(id: "c", userPrompt: "q"))
+            try expect(!empty.hasCopyableMarkdown && !empty.hasAssistantMarkdown, "empty")
+        }
+
+        await runTest("Action availability: live store reports saved, temporary and quick states and encodes stable keys") {
+            let (store, transport) = makeStore()
+            let fresh = store.actionAvailability()
+            try expect(!fresh.hasTurns && !fresh.topBarShareExport && fresh.temporaryToggle && !fresh.temporaryToggleActive, "fresh chat")
+            try await sendCompletedTurn(store, transport, prompt: "Q", reply: "Answer", responseId: "r_1", conversationId: "c_live")
+            let saved = store.actionAvailability()
+            try expect(saved.topBarShareExport && saved.turns.count == 1, "saved chat after a send")
+            let turn = saved.turns[0]
+            try expect(turn.branch && turn.shareThisTurn && turn.shareEntireChat && turn.copy && turn.edit && turn.regenerate, "saved turn actions")
+            try expect(store.actionAvailability(surface: .quick).turns[0].shareExportMenu == false, "quick surface")
+            try expect(store.actionAvailability(includeTurns: false).turns.isEmpty, "chat-level only skips turns")
+
+            let json = try JSONEncoder().encode(saved)
+            let object = try unwrap(try JSONSerialization.jsonObject(with: json) as? [String: Any], "json object")
+            for key in ["hasTurns", "hasConversationId", "isTemporaryChat", "serverTurnActions", "topBarShareExport", "topBarShareLink", "temporaryToggle", "composer", "turns"] {
+                try expect(object[key] != nil, "missing key \(key)")
+            }
+            let turns = try unwrap(object["turns"] as? [[String: Any]], "turns array")
+            for key in ["turnId", "branch", "shareThisTurn", "shareEntireChat", "edit", "regenerate", "listen", "exportMarkdown", "openGoogleColab"] {
+                try expect(turns[0][key] != nil, "missing turn key \(key)")
+            }
+
+            let (temporary, _) = makeStore(temporary: true)
+            let temp = temporary.actionAvailability()
+            try expect(temp.isTemporaryChat && temp.temporaryToggleActive && !temp.serverTurnActions, "temporary store")
+        }
+
         print("Logic Tests Summary: \(passedTests) passed, \(failedTests) failed.")
         if failedTests > 0 {
             exit(1)
