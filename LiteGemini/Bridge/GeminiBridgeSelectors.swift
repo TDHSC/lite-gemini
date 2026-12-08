@@ -263,7 +263,9 @@ nonisolated enum GeminiBridgeSelectors: Sendable {
             case modelAttributionName = 43
             /// Follow-up regenerate options (`1001` Try again, `1004` Longer, `1005` Shorter) — JSPB `[44]`
             case regenerateOptions = 45
-            /// Temporary chat state enum (`1` = off, `2` = on) — JSPB `[46]`
+            /// Formerly the temporary chat state enum (`1` = off, `2` = on) — JSPB `[46]`. Since build
+            /// `boq_gemini-web-uiserver_20261207` it is `2` for saved and temporary chats alike, so the
+            /// parser no longer reads it; temporary state comes from the DOM toggle and explicit requests.
             case temporaryChatState = 47
         }
 

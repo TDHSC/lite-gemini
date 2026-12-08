@@ -269,7 +269,6 @@ struct OfflineContractTestRunner {
                 try expectEqual(frames[0].generatedTitle, "Protobuf Smoke Test")
                 try expectEqual(frames[0].modeId, "cf41b0e0dd7d53e5")
                 try expectEqual(frames[0].modelAttributionName, "4 Hydrogen")
-                try expectEqual(frames[0].isTemporaryChat, true)
             }
 
             // Cumulative XHR snapshot ingestion resilience

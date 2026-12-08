@@ -1187,6 +1187,9 @@ final class GeminiSessionEngine: NSObject, ChatTransport, WKNavigationDelegate, 
 
         latestBootSnapshot = snapshot
         if let domTemp = snapshot.isTemporaryChat, domTemp != isTemporaryChat {
+            Self.logger.notice(
+                "temporaryChat state \(self.isTemporaryChat, privacy: .public) → \(domTemp, privacy: .public) from boot snapshot reason=\(payload["reason"]?.stringValue ?? "?", privacy: .public) path=\(url?.path ?? "?", privacy: .public)"
+            )
             isTemporaryChat = domTemp
             onEvent?(.temporaryChatStateChanged(domTemp))
         }
@@ -1585,10 +1588,6 @@ final class GeminiSessionEngine: NSObject, ChatTransport, WKNavigationDelegate, 
                 return
 
             case .frame(let parsedFrame):
-                if let tempState = parsedFrame.isTemporaryChat, tempState != isTemporaryChat {
-                    isTemporaryChat = tempState
-                    onEvent?(.temporaryChatStateChanged(tempState))
-                }
                 if let modeId = parsedFrame.modeId {
                     selectedModelId = modeId
                 }

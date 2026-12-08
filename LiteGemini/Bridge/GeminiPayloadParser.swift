@@ -369,20 +369,17 @@ nonisolated struct ParsedStreamFrame: Equatable, Sendable {
     let generatedTitle: String?
     let modeId: String?
     let modelAttributionName: String?
-    let isTemporaryChat: Bool?
 
     init(
         delta: StreamingDelta,
         generatedTitle: String? = nil,
         modeId: String? = nil,
-        modelAttributionName: String? = nil,
-        isTemporaryChat: Bool? = nil
+        modelAttributionName: String? = nil
     ) {
         self.delta = delta
         self.generatedTitle = generatedTitle
         self.modeId = modeId
         self.modelAttributionName = modelAttributionName
-        self.isTemporaryChat = isTemporaryChat
     }
 }
 
@@ -1290,13 +1287,6 @@ nonisolated enum GeminiPayloadParser {
 
         let modeId = node.trimmedString(Field.modeId.rawValue)
         let modelAttributionName = node.trimmedString(Field.modelAttributionName.rawValue)
-        let tempStateRaw = node.int(Field.temporaryChatState.rawValue)
-        let isTemporaryChat: Bool? = switch tempStateRaw {
-        case 1: false
-        case 2: true
-        default: nil
-        }
-
         let markdown = firstNonEmpty(primaryCandidate?.markdown, structuredResult.fallbackMarkdown) ?? ""
         let thinkingText = firstNonEmpty(primaryCandidate?.thinkingText, liveThinkingHeader)
         let isFinal = forceFinal || responseIsFinal || (primaryCandidate?.isComplete == true)
@@ -1325,7 +1315,9 @@ nonisolated enum GeminiPayloadParser {
             || generatedTitle != nil
             || isFinal
             || modeId != nil
-            || isTemporaryChat != nil
+            // Field 47 no longer carries temporary state, but its presence still marks a real response
+            // frame; keep counting it so frame emission (and stream completion) is unchanged.
+            || node.int(Field.temporaryChatState.rawValue) != nil
 
         guard hasSignal else {
             return nil
@@ -1349,8 +1341,7 @@ nonisolated enum GeminiPayloadParser {
             delta: delta,
             generatedTitle: generatedTitle,
             modeId: modeId,
-            modelAttributionName: modelAttributionName,
-            isTemporaryChat: isTemporaryChat
+            modelAttributionName: modelAttributionName
         )
     }
 
