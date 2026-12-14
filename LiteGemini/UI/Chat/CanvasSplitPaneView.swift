@@ -451,7 +451,20 @@ struct SandboxedHTMLPreviewView: NSViewRepresentable {
               document.body.classList.toggle("light-theme", theme === "light");
             }
           }
+          // Gemini's template widgets (`<TemplateWidget>`) style `html{height:100%}` and
+          // `body{min-height:100%}`, so the body always measures at least the viewport. Feeding that
+          // back into the frame height grows the frame on every resize, up to the native cap, and
+          // leaves a large empty area under the widget. Those widgets post their own content height as
+          // `{type: "widget-resize", height}` to `window.parent` (which is this window here); once one
+          // arrives it is the only height reported.
+          var widgetReportsOwnHeight = false;
+          function postHeight(h) {
+            if (h > 40 && window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.lgSizeReporter) {
+              window.webkit.messageHandlers.lgSizeReporter.postMessage(h);
+            }
+          }
           function reportHeight() {
+            if (widgetReportsOwnHeight) return;
             try {
               var b = document.body;
               var d = document.documentElement;
@@ -460,9 +473,7 @@ struct SandboxedHTMLPreviewView: NSViewRepresentable {
                 b ? b.offsetHeight : 0,
                 d ? d.offsetHeight : 0
               ));
-              if (h > 40 && window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.lgSizeReporter) {
-                window.webkit.messageHandlers.lgSizeReporter.postMessage(h);
-              }
+              postHeight(h);
             } catch (_) {}
           }
           applyTheme(\(initialTheme));
@@ -483,6 +494,12 @@ struct SandboxedHTMLPreviewView: NSViewRepresentable {
             var data = event.data;
             if (typeof data === "string" && (data === "dark" || data === "light")) {
               applyTheme(data);
+              return;
+            }
+            if (data && typeof data === "object" && data.type === "widget-resize"
+                && typeof data.height === "number" && isFinite(data.height)) {
+              widgetReportsOwnHeight = true;
+              postHeight(Math.ceil(data.height));
               return;
             }
             if (data && typeof data === "object" && (data.type === "APPLY_THEME" || data.type === "theme-change" || data.type === "theme")) {
