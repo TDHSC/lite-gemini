@@ -11,10 +11,10 @@ nonisolated enum GeminiBridgeSelectors: Sendable {
     // MARK: - Schema Metadata
 
     /// Monotonic selector contract version bumped whenever Google shifts endpoints or DOM structure
-    static let schemaVersion = "2026-12-07.1"
+    static let schemaVersion = "2026-12-14.1"
 
     /// Live `WIZ_global_data["cfb2h"]` build label verified during contract audit
-    static let verifiedBuildLabel = "boq_gemini-web-uiserver_20261207.02_p0"
+    static let verifiedBuildLabel = "boq_gemini-web-uiserver_20261214.04_p0"
 
     /// A primary CSS selector paired with ordered resilient fallbacks for DOM lookups
     struct SelectorGroup: Sendable, Equatable {
@@ -217,9 +217,9 @@ nonisolated enum GeminiBridgeSelectors: Sendable {
         /// Verified `persistedQueryId` tokens for Omakase GraphQL operations
         nonisolated enum PersistedQuery: Sendable {
             static let branchConversation = "2/iIKgZFhrxe2bivtIWkMqmOvaQ8Axh2JzjZBEmBf6WNU="
-            static let createPublicShareLink = "2/H71+2EYb/Uk+ewObEe89vB2vnLrwmHukDaQAqbqGEpQ="
+            static let createPublicShareLink = "2/qBqVrrlUwyrPpqKFE7FQWJ8nbwvfnGMfgPbbNwhV7ns="
             static let exportMessage = "2/5VQOYy/e314m5sPqgdiBi2I/yACWnQk4VqP+bTgFhX8="
-            static let searchChats = "2/FP2Q9Z3oF2Q8590D3DE1vbLGsr+g1YHINDk+NAb8NIQ="
+            static let searchChats = "2/MIECQ6SlNZNhfN+n5cTwdc0Aj6xzh9zqiQJrIKXk5mQ="
             static let responseTts = "2/i2ESStt4r3Nwo85E4d+Q8lck/NU0GjpsL3932A+t+zM="
             /// `useDeleteConversationMutation` (Islands chunk `shared-61a9caaf-*.js`)
             static let deleteConversation = "2/tdJ4zFa8opZfTfpdLPEa9x9Vwqp+aFSZ7H8xsdLhj84="
