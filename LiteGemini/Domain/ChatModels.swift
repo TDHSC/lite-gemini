@@ -688,7 +688,7 @@ nonisolated enum LmdxParser {
     private static let codeMaskEnd = "\u{E003}"
 
     private static let quickCheckPattern = try! NSRegularExpression(
-        pattern: #"</?(?:lmdx|Sequence|Steps|Step|Timeline|TimelineEvent|ElicitationsGroup|Elicitations|Elicitation|FollowUp|Questionnaire|Carousel|Image|GenerateWidget)\b"#,
+        pattern: #"</?(?:lmdx|Sequence|Steps|Step|Timeline|TimelineEvent|ElicitationsGroup|Elicitations|Elicitation|FollowUp|Questionnaire|Carousel|Image|GenerateWidget|TemplateWidget)\b"#,
         options: [.caseInsensitive]
     )
 
@@ -743,7 +743,7 @@ nonisolated enum LmdxParser {
     )
 
     private static let richSegmentTokenPattern = try! NSRegularExpression(
-        pattern: #"[ \t]*<Image\b((?:[^>"']|"[^"]*"|'[^']*')*)(?:/>|>([\s\S]*?)</Image\s*>)[ \t]*|<GenerateWidget\b((?:[^>"']|"[^"]*"|'[^']*')*)(?:/>|>([\s\S]*?)</GenerateWidget\s*>)|<GenerateWidget\b([\s\S]*)$|<Image\b([^>]*)$"#,
+        pattern: #"[ \t]*<Image\b((?:[^>"']|"[^"]*"|'[^']*')*)(?:/>|>([\s\S]*?)</Image\s*>)[ \t]*|<GenerateWidget\b((?:[^>"']|"[^"]*"|'[^']*')*)(?:/>|>([\s\S]*?)</GenerateWidget\s*>)|<GenerateWidget\b([\s\S]*)$|<Image\b([^>]*)$|<TemplateWidget\b((?:[^>"']|"[^"]*"|'[^']*')*)(?:/>|>[\s\S]*?</TemplateWidget\s*>)|<TemplateWidget\b([\s\S]*)$"#,
         options: []
     )
 
@@ -907,6 +907,18 @@ nonisolated enum LmdxParser {
                     caption: nonEmpty(attrs["caption"]),
                     isComplete: false
                 )))
+            } else if match.range(at: 7).location != NSNotFound {
+                // Closed `<TemplateWidget ...>```json {...}```</TemplateWidget>`. The body is the JSON
+                // the server fills its template with; the rendered HTML arrives as the matching
+                // `im_` artifact, so the body itself is never shown.
+                let attrs = parseAttributes(in: substring(working, range: match.range(at: 7)))
+                segments.append(.widgetTag(buildTemplateWidgetTag(attrs: attrs, isComplete: true)))
+            } else if match.range(at: 8).location != NSNotFound {
+                // Unclosed trailing `<TemplateWidget ...` during streaming
+                let tail = substring(working, range: match.range(at: 8))
+                let attrSlice = tail.firstIndex(of: ">").map { String(tail[..<$0]) } ?? tail
+                let attrs = parseAttributes(in: attrSlice)
+                segments.append(.widgetTag(buildTemplateWidgetTag(attrs: attrs, isComplete: false)))
             }
 
             cursor = fullMatchRange.upperBound
@@ -990,6 +1002,21 @@ nonisolated enum LmdxParser {
             heightPx: heightPx,
             title: title,
             summary: summary,
+            isComplete: isComplete
+        )
+    }
+
+    /// `<TemplateWidget header_title="…" templateName="budget" component_placeholder_id="im_…">`:
+    /// a server-side template (for example `budget`) filled with the JSON in the tag body. Unlike
+    /// `<GenerateWidget>` there is no prose spec to summarize, so the title comes from `header_title`.
+    private static func buildTemplateWidgetTag(attrs: [String: String], isComplete: Bool) -> LmdxWidgetTag {
+        let templateName = nonEmpty(attrs["templatename"]) ?? nonEmpty(attrs["template_name"])  // parseAttributes lowercases keys
+        return LmdxWidgetTag(
+            placeholderId: nonEmpty(attrs["component_placeholder_id"]) ?? nonEmpty(attrs["id"]),
+            widgetType: templateName.map { "template:\($0)" } ?? "template",
+            heightPx: nil,
+            title: nonEmpty(attrs["header_title"]) ?? nonEmpty(attrs["title"]) ?? String(localized: "Interactive Widget"),
+            summary: nil,
             isComplete: isComplete
         )
     }

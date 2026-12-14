@@ -1083,6 +1083,70 @@ struct OfflineContractTestRunner {
             try expect(!speechSanitized.contains("image_agent_tag"), "TTS must strip Image tag")
         }
 
+        runTest("lmdx <TemplateWidget> (templated widget with a JSON body) parses as a widget, closed and streaming") {
+            // Shape captured from a live reply on 2026-12-14 (budget template, trimmed). Before this
+            // tag was known, the JSON body was rendered as prose and the widget fell to the turn's end.
+            let sample = """
+            下方交互式预算规划器已为您预设了均衡的初始支出方案：
+
+            <TemplateWidget header_title="月度预算规划器" templateName="budget" component_placeholder_id="im_b5b9d570c3baa61a">
+            ```json
+            {
+              "income": 12000,
+              "labels": { "currencySymbol": "¥", "title": "月度预算规划器", "inputPlaceholder": "输入月收入金额" },
+              "categories": [
+                { "key": "housing", "label": "居住与水电网络", "open": true,
+                  "fields": [ { "key": "rent", "label": "房租或房贷", "value": 3600, "min": 0, "max": 8000, "step": 100 } ] }
+              ]
+            }
+            ```
+            </TemplateWidget>
+
+            ### 预算执行建议
+            * **发薪日优先储蓄**
+            """
+
+            let parsed = LmdxParser.parse(sample)
+            try expectEqual(parsed.segments.count, 3)
+            if case .widgetTag(let widget) = parsed.segments[1] {
+                try expectEqual(widget.placeholderId, "im_b5b9d570c3baa61a")
+                try expectEqual(widget.title, "月度预算规划器")
+                try expectEqual(widget.widgetType, "template:budget")
+                try expectEqual(widget.heightPx, nil)
+                try expectEqual(widget.isComplete, true)
+            } else {
+                throw TestFailure(message: "Expected segment[1] to be .widgetTag for <TemplateWidget>")
+            }
+            if case .markdown(let after) = parsed.segments[2] {
+                try expect(after.contains("预算执行建议"), "Prose after the widget must stay after it")
+            } else {
+                throw TestFailure(message: "Expected segment[2] to be .markdown")
+            }
+
+            let clean = LmdxParser.stripToCleanMarkdown(sample)
+            for leaked in ["TemplateWidget", "\"income\"", "currencySymbol", "```"] {
+                try expect(!clean.contains(leaked), "Clean Markdown must not contain \(leaked)")
+            }
+
+            // While streaming, the unclosed tag (with its half-written JSON fence) must not leak either.
+            let partial = "前言\n\n<TemplateWidget header_title=\"月度预算规划器\" templateName=\"budget\" component_placeholder_id=\"im_live\">\n```json\n{\n  \"income\": 12000,\n  \"labels\": {"
+            let partialParsed = LmdxParser.parse(partial)
+            try expectEqual(partialParsed.segments.count, 2)
+            if case .widgetTag(let live) = partialParsed.segments[1] {
+                try expectEqual(live.placeholderId, "im_live")
+                try expectEqual(live.title, "月度预算规划器")
+                try expectEqual(live.isComplete, false)
+            } else {
+                throw TestFailure(message: "Expected unclosed streaming <TemplateWidget> to parse as .widgetTag")
+            }
+
+            // A tag inside a code fence is an example, not a widget.
+            let fenced = "示例：\n\n```xml\n<TemplateWidget templateName=\"budget\"></TemplateWidget>\n```"
+            let fencedParsed = LmdxParser.parse(fenced)
+            try expect(fencedParsed.segments.allSatisfy { if case .markdown = $0 { return true } else { return false } },
+                       "Fenced <TemplateWidget> must stay Markdown")
+        }
+
         runTest("StructuredContent retrievedImages (field 3), MiniApp (field 49), Elicitations (field 69) & vCj0tc RPC") {
             // Build JSPB StreamGenerateResponse with StructuredContent (JSPB [26]):
             // - Node 0: retrievedImages at JSPB [2] (field 3) -> [null, [dhItem]]
