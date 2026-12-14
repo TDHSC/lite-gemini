@@ -1,0 +1,12 @@
+<html><body><h2>What's Changed</h2>
+<ul>
+<li><strong>Interactive widgets no longer show their raw setup.</strong> Gemini now builds some interactive answers, such as a budget planner, from a new kind of template. The app printed the template's tag and its JSON data as plain text and placed the widget at the very end of the reply. The widget now appears where it belongs, and Copy, export and Read Aloud skip the JSON.</li>
+<li><strong>No more empty space under those widgets.</strong> The same widgets kept growing taller until they hit the size limit, leaving a large blank area below them. They now take exactly the height of their content.</li>
+</ul>
+<h2>Notes</h2>
+<ul>
+<li>The app is not notarized, so macOS blocks it on first launch. Open <strong>System Settings → Privacy &amp; Security</strong> and click <strong>Open Anyway</strong>, or run:
+<div class="highlight highlight-source-shell"><pre class="notranslate">xattr -dr com.apple.quarantine <span class="pl-s"><span class="pl-pds">"</span>/Applications/Lite Gemini.app<span class="pl-pds">"</span></span></pre></div>
+</li>
+</ul>
+<p><strong>Full Changelog</strong>: <a class="commit-link" href="https://github.com/TDHSC/lite-gemini/compare/v2.2.7...v2.2.8">TDHSC/lite-gemini@<tt>v2.2.7...v2.2.8</tt></a></p></body></html>

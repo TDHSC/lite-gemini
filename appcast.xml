@@ -1,0 +1,36 @@
+<?xml version="1.0" standalone="yes"?>
+<rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
+    <channel>
+        <title>Lite Gemini</title>
+        <item>
+            <title>2.2.8</title>
+            <pubDate>Mon, 14 Dec 2026 22:07:33 +0000</pubDate>
+            <link>https://github.com/TDHSC/lite-gemini/releases/tag/v2.2.8</link>
+            <sparkle:version>29</sparkle:version>
+            <sparkle:shortVersionString>2.2.8</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <sparkle:releaseNotesLink>https://tdhsc.github.io/lite-gemini/LiteGemini-v2.2.8.html</sparkle:releaseNotesLink>
+            <enclosure url="https://github.com/TDHSC/lite-gemini/releases/download/v2.2.8/LiteGemini-v2.2.8.dmg" length="16315098" type="application/octet-stream" sparkle:edSignature="BYfvrYpsqvJDuBM54IqAyAH4z9aj+lp957so2bNxDd7G2g1KKGFW3Hg8XIzegSav+1JCnfaLEj262Iw/cHecAQ=="/>
+        </item>
+        <item>
+            <title>2.2.7</title>
+            <pubDate>Mon, 14 Dec 2026 21:01:54 +0000</pubDate>
+            <link>https://github.com/TDHSC/lite-gemini/releases/tag/v2.2.7</link>
+            <sparkle:version>28</sparkle:version>
+            <sparkle:shortVersionString>2.2.7</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <sparkle:releaseNotesLink>https://tdhsc.github.io/lite-gemini/LiteGemini-v2.2.7.html</sparkle:releaseNotesLink>
+            <enclosure url="https://github.com/TDHSC/lite-gemini/releases/download/v2.2.7/LiteGemini-v2.2.7.dmg" length="16312051" type="application/octet-stream" sparkle:edSignature="9nWXTsZna5dGV9LHms5r+WnMZDQhuimGXAYyud6aKXKK35EF9QKMcgW+cmQ3Pu05kw9J3QPhWzNOGU0De1inBw=="/>
+        </item>
+        <item>
+            <title>2.2.6</title>
+            <pubDate>Tue, 08 Dec 2026 22:25:45 +0000</pubDate>
+            <link>https://github.com/TDHSC/lite-gemini/releases/tag/v2.2.6</link>
+            <sparkle:version>27</sparkle:version>
+            <sparkle:shortVersionString>2.2.6</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <sparkle:releaseNotesLink>https://tdhsc.github.io/lite-gemini/LiteGemini-v2.2.6.html</sparkle:releaseNotesLink>
+            <enclosure url="https://github.com/TDHSC/lite-gemini/releases/download/v2.2.6/LiteGemini-v2.2.6.dmg" length="16312179" type="application/octet-stream" sparkle:edSignature="xW0tEXvTSBN4Y/hVgBtZQW943/9pJVUoin6L1cCJdHetkmY/Rn7cwkSt/5BcF39snYevs/KwrE9VmkKQM2nQCg=="/>
+        </item>
+    </channel>
+</rss>
