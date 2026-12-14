@@ -425,6 +425,57 @@ class ContractAuditUnitTests(unittest.TestCase):
             msg=f"Expected disjoint chunk diagnostic, got {disjoint_check.missing_atoms}",
         )
 
+    def test_relay_selection_hoisted_far_from_params_is_resolved(self) -> None:
+        # Relay hoists shared selection arrays to module scope. When the definition sits more
+        # than the extractor's window away from `params:{...}`, the fields must still count.
+        hoisted = (
+            "var he=[{alias:null,args:null,kind:`LinkedField`,name:`historySnippets`,plural:!0,"
+            "selections:[{alias:null,args:null,kind:`ScalarField`,name:`title`,storageKey:null}]}];"
+        )
+        filler = "var pad=`" + ("x" * 9000) + "`;"
+        # A later, unrelated `he` in another scope must not shadow the nearest prior definition.
+        query = (
+            "(function(){return{kind:`Request`,operation:{selections:[{alias:null,args:null,"
+            "kind:`LinkedField`,name:`searchHistory`,plural:!1,selections:he,storageKey:null}]},"
+            "params:{cacheID:`c`,id:`2/NEWSEARCHIDxxxxxxxxxxxxxxxx=`,metadata:{},name:`SearchChatsPageQuery`,"
+            "operationKind:`query`,text:null}}})();"
+        )
+        decoy = filler + "function z(){var he=[{kind:`ScalarField`,name:`unrelatedField`}];return he}"
+        corpus = {
+            "html": "",
+            "closure_chunks": {},
+            "islands_chunks": {"SearchChatsModalSurface-x.js": hoisted + filler + query + decoy},
+        }
+        ops = agc.extract_live_relay_operations(agc.CorpusIndex(corpus))
+        op = ops["SearchChatsPageQuery"]
+        self.assertEqual(op.persisted_query_id, "2/NEWSEARCHIDxxxxxxxxxxxxxxxx=")
+        self.assertIn("searchHistory", op.selection_fields)
+        self.assertIn("historySnippets", op.selection_fields)
+        self.assertIn("title", op.selection_fields)
+        self.assertNotIn("unrelatedField", op.selection_fields)
+
+    def test_getter_owner_follows_plain_and_oneof_getters(self) -> None:
+        # Some closure builds decode StreamGenerate through getters instead of an inline chain.
+        closure = (
+            "_.$Re=class extends _.m{constructor(a){super(a)}Lm(){return _.ic(this,_.a0d,2)}"
+            "Ha(){return _.ic(this,_.qz,4)}};_.$Re.prototype.Ea=_.l(1451);"
+            "_.bSe=class extends _.m{constructor(a){super(a)}Aa(){return _.Kf(this,_.$Re,4,_.aSe)}};"
+            "_.zz=class extends _.m{constructor(a){super(a)}Ba(){return _.ic(this,_.qz,41)}};"
+        )
+        self.assertEqual(agc._find_getter_owner(closure, "_.qz", 4), "_.$Re")
+        self.assertEqual(agc._find_getter_owner(closure, "_.$Re", 4), "_.bSe")
+        self.assertIsNone(agc._find_getter_owner(closure, "_.qz", 1))
+
+    def test_corpus_index_orders_chunks_by_name(self) -> None:
+        corpus = {
+            "html": "",
+            "closure_chunks": {"b": "second", "a": "first"},
+            "islands_chunks": {"z.js": "2", "y.js": "1"},
+        }
+        idx = agc.CorpusIndex(corpus)
+        self.assertEqual(idx.closure_joined, "first\nsecond")
+        self.assertEqual(list(idx.islands_chunks), ["y.js", "z.js"])
+
 
 class ContractIssueSyncTests(unittest.TestCase):
     def _make_report(

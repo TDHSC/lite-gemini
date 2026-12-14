@@ -1068,12 +1068,23 @@ def fetch_live_corpus(
             for bname, burl in lazy_batch_urls:
                 pending_futs[pool.submit(client.fetch_text, burl)] = ("closure_lazy", bname)
 
-            # BFS loop for remaining Islands relative imports alongside lazy Closure batches
-            max_islands_bfs = 600
+            # BFS loop for remaining Islands relative imports alongside lazy Closure batches.
+            # The cap counts fetches actually submitted, not URLs discovered: capping on
+            # discovered URLs stopped the crawl at an arbitrary, order-dependent subset once the
+            # bundle graph outgrew it (~980 chunks in Dec 2026), so CI and local runs saw
+            # different chunk sets and Relay operations randomly went "not found".
+            max_islands_fetches = 4000
+            islands_submitted = len(islands_seed_urls)
             while pending_futs or islands_queue:
-                while islands_queue and len(islands_seen) <= max_islands_bfs + len(islands_seed_urls):
+                while islands_queue and islands_submitted < max_islands_fetches:
                     next_u = islands_queue.popleft()
+                    islands_submitted += 1
                     pending_futs[pool.submit(client.fetch_text, next_u)] = ("islands", next_u)
+                if islands_queue and islands_submitted >= max_islands_fetches:
+                    failed_optional_urls.append(
+                        f"islands crawl cap {max_islands_fetches} reached; {len(islands_queue)} chunk(s) not fetched"
+                    )
+                    islands_queue.clear()
                 if not pending_futs:
                     break
                 done_batch = list(as_completed(list(pending_futs.keys())))
@@ -1164,8 +1175,10 @@ class CorpusIndex:
         self.live_build_label: str = str(
             corpus.get("live_build_label") or self.wiz.get("cfb2h") or "unknown"
         )
-        self.closure_chunks: dict[str, str] = dict(corpus.get("closure_chunks") or {})
-        self.islands_chunks: dict[str, str] = dict(corpus.get("islands_chunks") or {})
+        # Sorted by name so joined text and "first match" lookups do not depend on the order in
+        # which parallel fetches happened to complete.
+        self.closure_chunks: dict[str, str] = dict(sorted((corpus.get("closure_chunks") or {}).items()))
+        self.islands_chunks: dict[str, str] = dict(sorted((corpus.get("islands_chunks") or {}).items()))
 
         self.all_sources: list[tuple[str, str]] = [("html", self.html)]
         for k, v in self.closure_chunks.items():
@@ -1760,6 +1773,64 @@ def _iter_relay_params_blocks(text: str):
             pos = text.find(needle, pos + len(needle))
 
 
+_RELAY_SELECTION_REF_RE = re.compile(r"selections\s*:\s*([A-Za-z_$][\w$]*)\s*[,}]")
+
+
+def _balanced_slice(text: str, open_pos: int, max_len: int = 40000) -> str | None:
+    """Return text[open_pos : matching close + 1] for a `[` or `{` at open_pos, or None."""
+    pairs = {"[": "]", "{": "}"}
+    opener = text[open_pos] if open_pos < len(text) else ""
+    if opener not in pairs:
+        return None
+    depth = 0
+    limit = min(len(text), open_pos + max_len)
+    for i in range(open_pos, limit):
+        ch = text[i]
+        if ch in "[{":
+            depth += 1
+        elif ch in "]}":
+            depth -= 1
+            if depth == 0:
+                return text[open_pos : i + 1]
+    return None
+
+
+def _resolve_relay_selection_refs(text: str, window: str, anchor: int, max_depth: int = 3) -> set[str]:
+    """Collect fields from `selections:<ident>` references whose definitions live outside the window.
+
+    Relay's compiler hoists shared selection arrays into module-level variables
+    (`,he=[{...kind:"LinkedField",name:"historySnippets"...}]`). When the module is large the
+    definition can sit far from the `params:{...}` block, and a fixed window around it misses
+    those fields even though the query still selects them. Resolve references inside the
+    module text, a few levels deep, and only collect field names from the resolved arrays.
+    """
+    fields: set[str] = set()
+    seen: set[str] = set()
+    pending = [(window, 0)]
+    while pending:
+        snippet, depth = pending.pop()
+        if depth >= max_depth:
+            continue
+        for ident in set(_RELAY_SELECTION_REF_RE.findall(snippet)):
+            if ident in seen or ident in {"null", "void", "undefined"}:
+                continue
+            seen.add(ident)
+            # Definition forms: `var he=[`, `,he=[`, `;he=[` (not `.he=[` or `xhe=[`). Minifiers
+            # reuse short names across scopes, so take the nearest definition before the
+            # operation's params block rather than the first one in the module.
+            m = None
+            for cand in re.finditer(rf"(?<![\w$.]){re.escape(ident)}\s*=\s*\[", text[:anchor]):
+                m = cand
+            if not m:
+                continue
+            body = _balanced_slice(text, m.end() - 1)
+            if not body:
+                continue
+            fields.update(_RELAY_FIELD_RE.findall(body))
+            pending.append((body, depth + 1))
+    return fields
+
+
 def extract_live_relay_operations(idx: CorpusIndex) -> dict[str, LiveRelayOperation]:
     """Extract all Relay ConcreteRequest & PreloadableConcreteRequest ops from Islands chunks."""
     ops: dict[str, LiveRelayOperation] = {}
@@ -1789,7 +1860,9 @@ def extract_live_relay_operations(idx: CorpusIndex) -> dict[str, LiveRelayOperat
 
             is_preloadable = "PreloadableConcreteRequest" in text[max(0, start_pos - 80) : start_pos]
             args = sorted(set(_RELAY_ARG_RE.findall(window)))
-            fields = sorted(set(_RELAY_FIELD_RE.findall(window)))
+            fields_set = set(_RELAY_FIELD_RE.findall(window))
+            fields_set.update(_resolve_relay_selection_refs(text, window, start_pos))
+            fields = sorted(fields_set)
 
             existing = ops.get(op_name)
             if existing is None or (len(fields) > len(existing.selection_fields)):
@@ -2005,6 +2078,22 @@ def _extract_enclosing_class_symbol(prefix_window: str) -> str | None:
     return m.group(1) if m else None
 
 
+def _find_getter_owner(closure_text: str, cls_symbol: str, field_num: int) -> str | None:
+    """Return the class whose getter decodes `cls_symbol` at `field_num`.
+
+    Matches plain getters `_.xx(this,CLS,N)` and oneof getters `_.xx(this,CLS,N,ONEOF_CASES)`.
+    """
+    needle = f"(this,{cls_symbol},{field_num}"
+    for pos, _ in _iter_literal_windows(closure_text, needle, before=0, after=1, max_hits=32):
+        follow = closure_text[pos + len(needle) : pos + len(needle) + 1]
+        if follow not in (")", ","):
+            continue  # e.g. field 4 vs 41
+        owner = _extract_enclosing_class_symbol(closure_text[max(0, pos - 1500) : pos])
+        if owner:
+            return owner
+    return None
+
+
 def _extract_field_numbers_in_code(snippet: str) -> set[int]:
     """Extract proto field numbers passed to Closure JSPB accessor helpers like _.m(this,3), _.l(a,Cls,5)."""
     nums: set[int] = set()
@@ -2042,14 +2131,42 @@ def analyze_proto_wire_format(
         needle_sg4 = f",{sg_cls},{ps_path[-1]})"
         found_pos = closure.find(needle_sg4)
         if found_pos != -1:
-            ctx = closure[max(0, found_pos - 700) : min(len(closure), found_pos + 220)]
-            m_tp = re.search(
-                rf"_\.[A-Za-z_$][\w$]*\([^,]+,\s*((?:_\.)?[A-Za-z_$][\w$]*),\s*{ps_path[2]}\b",
-                ctx,
-            )
-            tp_cls = m_tp.group(1) if m_tp else None
-            tp_body = _find_class_definition_body(closure, tp_cls) if tp_cls else None
-            tp_has_4 = bool(tp_body and f",{ps_path[3]}," in tp_body or (tp_body and f",{ps_path[3]})" in tp_body))
+            # The decode site can occur more than once (several closure batches, or unrelated
+            # accessors with the same shape). Judge every occurrence and keep the first that
+            # resolves a TurnPayload class carrying the expected field, instead of trusting
+            # whichever occurrence happens to come first.
+            tp_cls = None
+            tp_has_4 = False
+            for occ_pos, _ in _iter_literal_windows(closure, needle_sg4, before=0, after=0, max_hits=16):
+                ctx = closure[max(0, occ_pos - 700) : min(len(closure), occ_pos + 220)]
+                m_tp = re.search(
+                    rf"_\.[A-Za-z_$][\w$]*\([^,]+,\s*((?:_\.)?[A-Za-z_$][\w$]*),\s*{ps_path[2]}\b",
+                    ctx,
+                )
+                cand_cls = m_tp.group(1) if m_tp else None
+                cand_body = _find_class_definition_body(closure, cand_cls) if cand_cls else None
+                cand_has_4 = bool(
+                    cand_body and (f",{ps_path[3]}," in cand_body or f",{ps_path[3]})" in cand_body)
+                )
+                if tp_cls is None and cand_cls:
+                    tp_cls = cand_cls
+                if cand_cls and cand_has_4:
+                    tp_cls, tp_has_4 = cand_cls, True
+                    break
+            if not tp_has_4:
+                # Some closure builds of the same release do not inline the chain; the decode
+                # is a getter on the intermediate message instead
+                # (`_.$Re=class extends _.m{...Ha(){return _.ic(this,<SG>,4)}}`). Walk up:
+                # intermediate class X decodes SG at field 4, TurnPayload T decodes X at
+                # field 4 through its own getter, and T is itself read at field ps_path[2].
+                accessor_cls = _find_getter_owner(closure, sg_cls, ps_path[-1])
+                owner_cls = (
+                    _find_getter_owner(closure, accessor_cls, ps_path[3]) if accessor_cls else None
+                )
+                if owner_cls and re.search(
+                    rf",\s*{re.escape(owner_cls)},\s*{ps_path[2]}\b", closure
+                ):
+                    tp_cls, tp_has_4 = owner_cls, True
             has_ps_svc = "ProcessSession" in closure
             ps_ok = bool(tp_cls and tp_has_4 and has_ps_svc)
             ps_obs = (
